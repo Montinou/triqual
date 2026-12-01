@@ -24,7 +24,8 @@
 // last closed commit of the phase branch: the phase tip, or the BASE of a main-checkout task whose commits no close has squashed yet), so tasks of one phase can run side by side and each lands (task-close) as soon as its review is clean. A worktree that
 // is already there is reused. `.claude/worktrees/` is appended to `.git/info/exclude` when absent. The install command is chosen
 // from the worktree's lockfile (`package-lock.json` -> `npm ci`, `pnpm-lock.yaml` -> `pnpm install --frozen-lockfile`, `yarn.lock` ->
-// `yarn install --frozen-lockfile`, none -> no install) and runs in the worktree; a run whose install succeeded leaves a marker in the
+// `yarn install --frozen-lockfile`, none -> no install), or by TRIQUAL_WORKTREE_INSTALL when that is set (a shell command run in the worktree;
+// empty means no install: a way to link or reuse the main checkout's node_modules), and runs in the worktree; a run whose install succeeded leaves a marker in the
 // worktree's git dir, so a rerun installs again only after a failed install. A task whose plan has no `Test:` path, or a `Test:`
 // path that is not a .mjs, .js or .cjs file, a glob, or a path outside the repository (one that climbs out of it), is refused (exit 3) before anything
 // is written: landing runs those files with `node --test`, and a landing that runs no test is no landing. A plan whose header has a
@@ -64,11 +65,6 @@
 
   const STEP = 'task-open';
   const USAGE = 'usage: task-open PLAN_FILE N [--worktree]';
-  const LOCKFILES = [
-    ['package-lock.json', ['npm', 'ci']],
-    ['pnpm-lock.yaml', ['pnpm', 'install', '--frozen-lockfile']],
-    ['yarn.lock', ['yarn', 'install', '--frozen-lockfile']],
-  ];
   const STARTABLE = ['pending'];
   const STARTED = ['in_progress', 'in_review', 'done'];
   let n = null;
@@ -152,18 +148,18 @@
     if (worktree) {
       const wt = common.worktreeOf(planName, n);
       common.excludeWorktrees();
-      if (!common.registeredWorktrees().includes(wt.path)) {
+      if (!common.isRegistered(wt.path)) {
         // The branch of an earlier worktree of the task is reused; a new one starts at BASE.
         const branched = common.commitOf(`refs/heads/${wt.branch}`) !== null;
         common.git(['worktree', 'add', ...(branched ? [wt.path, wt.branch] : ['-b', wt.branch, wt.path, base])]);
       }
       const marker = join(common.git(['rev-parse', '--path-format=absolute', '--git-dir'], { cwd: wt.path }), 'triqual-installed');
-      const lockfile = LOCKFILES.find(([name]) => existsSync(join(wt.path, name)));
-      if (lockfile && !existsSync(marker)) {
-        const [command, ...args] = lockfile[1];
-        const installed = common.exec(command, args, { cwd: wt.path });
-        if (installed.status !== 0) throw new ScriptError(1, `${lockfile[1].join(' ')}: ${common.firstLine(installed.stderr) || `exited ${installed.status}`}`);
-        writeFileSync(marker, `${lockfile[1].join(' ')}\n`);
+      // TRIQUAL_WORKTREE_INSTALL, else the lockfile's command (lib/platform.mjs, shared with stack.mjs phase).
+      const install = common.installPlan(wt.path);
+      if (install && !existsSync(marker)) {
+        const installed = common.runInstall(install, wt.path);
+        if (!installed.ok) throw new ScriptError(1, `${install.label}: ${installed.cause}`);
+        writeFileSync(marker, `${install.label}\n`);
       }
       workdir = wt.path;
     }

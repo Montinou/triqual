@@ -87,7 +87,7 @@ Subagent (roles:spec-reviewer):
     and verify the claims against the diff. Do not re-run the suite to
     confirm their report. Run a test only when reading the code raises a
     specific doubt that no existing run answers — and then a focused test,
-    never a package-wide suite.
+    never a package-wide suite. Run any test only through `[TEST_LOCK]` (`[TEST_LOCK] <command>`), on named test files: never a whole suite, a watch mode or a bare test runner beside other runs. Never delete a lock file; a busy lock (exit 75) goes in your report.
 
     ## Output Format
 
@@ -147,6 +147,7 @@ Subagent (roles:safety-reviewer):
 - `[FINDINGS]` — the Critical/Important findings and spec gaps from the
   previous review, copied verbatim, one per bullet
 - `[REPORT_FILE]` — the implementer's report file (the fixer appends its fix reports)
+- `[TEST_LOCK]` — `node <absolute path of this skill's scripts>/test-lock --`
 - `[FIX_BASE_SHA]` — the head the previous review saw
 - `[HEAD_SHA]` — current commit
 - `[DIFF_FILE]` — the path `node scripts/review-package PLAN_FILE FIX_BASE HEAD` printed
