@@ -2034,6 +2034,37 @@ test('the install command follows the lockfile', () => {
   }
 });
 
+test('TRIQUAL_WORKTREE_INSTALL replaces the lockfile install, empty skips it, and a failing command is an Error like a failing install', () => {
+  const custom = 'node -e "require('fs').writeFileSync('custom-install.txt', 'ok')"';
+  withRig({ planText: WT_PLAN }, (r) => {
+    const installer = fakeInstallers(r);
+    r.commit('package-lock.json', '{}
+', 'chore: lockfile');
+    startStack(r);
+    r.env.TRIQUAL_WORKTREE_INSTALL = custom;
+    const o = wtOpen(r, 1);
+    assert.deepEqual(installer.calls(), [], 'the lockfile install ran beside the custom command');
+    assert.equal(readFileSync(join(o.workdir, 'custom-install.txt'), 'utf8'), 'ok', 'the custom command did not run in the worktree');
+  });
+  withRig({ planText: WT_PLAN }, (r) => {
+    const installer = fakeInstallers(r);
+    r.commit('package-lock.json', '{}
+', 'chore: lockfile');
+    startStack(r);
+    r.env.TRIQUAL_WORKTREE_INSTALL = '';
+    wtOpen(r, 1);
+    assert.deepEqual(installer.calls(), [], 'an empty command still installed');
+  });
+  withRig({ planText: WT_PLAN }, (r) => {
+    startStack(r);
+    r.env.TRIQUAL_WORKTREE_INSTALL = 'node -e "process.exit(3)"';
+    const res = r.run('task-open', r.plan, '1', '--worktree');
+    assert.equal(res.status, 1, res.stdout + res.stderr);
+    assert.match(res.stderr, /process.exit(3).*exited 3/);
+    assert.match(r.ledger().at(-1), /^Error: task-open T1 — exit 1 — .*exited 3/);
+  });
+});
+
 // ---- worktree tasks: fix round 1 (the crash windows of the landing, the phase-branch guard, paths, timeout, stale outputs) ----
 
 // A Test file that counts its runs in <root>/ran.log, and fails while <root>/fail.flag exists.
