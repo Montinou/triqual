@@ -13,6 +13,9 @@ import { basename, dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PlanError, readPhases, readTasks } from './plan.mjs';
 import { readState, statePath, workdirOf } from '../stack.mjs';
+import { installPlan, removeNodeModules, runInstall, samePath } from './platform.mjs';
+
+export { installPlan, runInstall };
 
 import { TIERS } from './plan.mjs';
 
@@ -482,6 +485,9 @@ export function worktreeOf(planName, n) {
 // The paths `git worktree list` shows.
 export const registeredWorktrees = () => git(['worktree', 'list', '--porcelain']).split('\n').filter((l) => l.startsWith('worktree ')).map((l) => l.slice('worktree '.length));
 
+// Whether `git worktree list` shows `path`: git prints forward slashes (and any case) where join() builds backslashes on Windows.
+export const isRegistered = (path) => registeredWorktrees().some((registered) => samePath(registered, path));
+
 // Add `.claude/worktrees/` to the repository's `info/exclude` once.
 export function excludeWorktrees() {
   const file = git(['rev-parse', '--path-format=absolute', '--git-path', 'info/exclude']);
@@ -524,7 +530,7 @@ export function worktreeBase(planName, n, ledger, { cwd, tasks } = {}) {
 // untracked paths it dropped. Safe to repeat: what is already gone is skipped.
 export function removeWorktree({ branch, path }, { force = false, dropUntracked = false } = {}) {
   let dropped = [];
-  if (registeredWorktrees().includes(path)) {
+  if (isRegistered(path)) {
     if (!force && dropUntracked) {
       const changed = git(['status', '--porcelain', '--untracked-files=no'], { cwd: path });
       if (changed !== '') {
@@ -532,9 +538,11 @@ export function removeWorktree({ branch, path }, { force = false, dropUntracked 
       }
       dropped = git(['ls-files', '--others', '--exclude-standard'], { cwd: path }).split('\n').filter(Boolean);
     }
+    // node_modules goes first, through Node: on Windows `git worktree remove --force` follows a junction in it and deletes the target.
+    if (force || dropUntracked) removeNodeModules(path);
     git(['worktree', 'remove', ...(force || dropUntracked ? ['--force'] : []), path]);
   }
   if (commitOf(`refs/heads/${branch}`) !== null) git(['branch', '-D', branch]);
-  if (registeredWorktrees().includes(path)) throw new ScriptError(EXIT_OTHER, `git worktree list still shows ${path}`);
+  if (isRegistered(path)) throw new ScriptError(EXIT_OTHER, `git worktree list still shows ${path}`);
   return dropped;
 }

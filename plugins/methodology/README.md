@@ -526,6 +526,7 @@ Environment variables:
 |---|---|---|
 | `ROLE_EVAL_FILE` | `role-eval` | Names the store file. Its directory is not treated as the default directory. |
 | `TRIQUAL_TRANSCRIPTS_DIR` | `cost` | Replaces `~/.claude/projects` as the root of the transcripts it reads. |
+| `TRIQUAL_WORKTREE_INSTALL` | `task-open --worktree`, `stack.mjs phase` | A shell command run in a new task or phase worktree in place of the lockfile install (`npm ci`, `pnpm install --frozen-lockfile`, `yarn install --frozen-lockfile`). Empty means no install. Use it to link or copy the main checkout's `node_modules` instead of a full install per worktree. A failure is the same exit 1 with an `Error:` line. |
 | `TRIQUAL_LANDING_TEST_TIMEOUT_MS` | `task-close` | How long the landing's `node --test` run of a worktree task may take before it counts as a failure, in milliseconds. Default 600000. A value that is not a positive whole number is exit 2. |
 | `XDG_DATA_HOME` | `role-eval` | Replaces `~/.local/share` as the base of the store. |
 | `TRIQUAL_REGISTRY_DIR` | `migrate` | An absolute path where the repo registry `repos.json` is read from. The old `CM_REGISTRY_DIR` still works for now. |

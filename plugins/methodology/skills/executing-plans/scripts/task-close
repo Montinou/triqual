@@ -281,7 +281,7 @@
     // none of its work. When the undo died before its clean-up finished (the worktree or its branch is still there, or the marker is
     // missing), finish the clean-up first: the task goes back to be re-run sequential, as the undo meant. Either way: refuse.
     if (!resumed && undoneAt >= 0 && !window.some((l) => new RegExp(`^Prep: T${n} `).test(l))) {
-      const leftover = wtTip !== null || common.registeredWorktrees().includes(wt.path);
+      const leftover = wtTip !== null || common.isRegistered(wt.path);
       if (leftover) {
         if (!existsSync(undoneMarker)) writeFileSync(undoneMarker, `${base}\n`);
         if (state && state.status === 'in_review') common.taskMove('rework', n, plan);

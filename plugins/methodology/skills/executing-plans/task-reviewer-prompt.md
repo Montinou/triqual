@@ -143,6 +143,8 @@ Subagent (roles:spec-reviewer):
     running it. If you cannot run commands in this environment, name the
     test you would run.
 
+    Run any test only through `[TEST_LOCK]` (`[TEST_LOCK] <command>`), on named test files: never a whole suite, a watch mode or a bare test runner beside other runs. Never delete a lock file; a busy lock (exit 75) goes in your report.
+
     Warnings or other noise in the implementer's reported test output are
     findings — test output should be pristine.
 
@@ -321,6 +323,7 @@ Subagent (roles:spec-reviewer):
   item 7
 - `[TIER]` — the task's effective tier (`heavy`, `standard` or `light`), after `tier-check`
 - `[LIGHT_ITEMS]` — light tier only: the gate's findings and `Cannot verify` items, copied verbatim, one per bullet
+- `[TEST_LOCK]` — `node <absolute path of this skill's scripts>/test-lock --`
 - `[BASE_SHA]` — the BASE recorded before the task's dispatch
 - `[HEAD_SHA]` — current commit
 - `[DIFF_FILE]` — REQUIRED: the path the controller wrote the review
