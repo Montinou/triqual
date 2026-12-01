@@ -299,7 +299,7 @@ status PLAN_FILE [--tree]                                           print the st
                                                                     prints `ready` and `base`; --tree: the phases as a tree
 phase PLAN_FILE N                                                   check out phase N's branch, mark it active
 squash PLAN_FILE BASE [--phase N]                                   fold BASE..HEAD into one commit, print its sha
-done PLAN_FILE N                                                    mark phase N done
+done PLAN_FILE N                                                    mark phase N done (store mode: records its orchestrator and phase review)
 submit PLAN_FILE N [--open]                                         reconcile gh stack, submit, fill phase N's PR
 push PLAN_FILE N                                                    push a submitted phase, refresh its PR body
 ```
@@ -344,7 +344,7 @@ none). Their exit codes are 0 ok, 2 usage or a bad argument (no such plan file, 
   commits (a worktree task is landed on the phase branch instead, as soon as its review is clean, without a wait for an
   earlier task, and its `Test:` files run), makes the
   `done` move, writes the complete line, builds the `task-review` record from the saved reviewer outputs with
-  `triqual role-eval record` and writes the review progress entry. `--provider` selects the hunter model (default
+  `triqual role-eval record`, writes the review progress entry and, in store mode, records the dispatches of the attempt (the implementer, each saved reviewer output and each fix round, with their model and effort: see `triqual tasks activity`; a row that cannot be recorded is a warning, never a failure). `--provider` selects the hunter model (default
   `claude`). It prints `sha:` and `record:`. It exits 3 on a refusal, among them a landing that a conflict or a failing
   test undid. `task-open` and `task-close` also write `Opened: T<N> <time>` and `Closed: T<N> <time>` lines (UTC, to the
   second) to the ledger; `TRIQUAL_NOW`, set to a time like `2026-11-16T10:00:00Z`, replaces the clock for them and for

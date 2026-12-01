@@ -16,7 +16,9 @@
 //                                                                       `**Parent:** P1, P2`) starts at one commit that merges every parent's tip
 //   squash PLAN_FILE BASE [--phase N]                                   fold BASE..HEAD into one commit, print its sha; runs in
 //                                                                       phase N's workdir (default: the only active phase)
-//   done PLAN_FILE N                                                    mark phase N done (its worktree removed, its branch kept)
+//   done PLAN_FILE N                                                    mark phase N done (its worktree removed, its branch kept); in store
+//                                                                       mode it also records the phase's orchestrator and phase review
+//                                                                       (triqual tasks activity), and submit --open the seams review
 //   submit PLAN_FILE N [--open]                                         reconcile gh stack, submit, fill phase N's PR
 //   push PLAN_FILE N                                                    push a submitted phase, refresh its PR body
 //                                                                       (a `prs` plan: plain git push and gh pr create, no gh stack)
@@ -31,7 +33,7 @@
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join, relative } from 'node:path';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { PlanError, readPhases } from './lib/plan.mjs';
@@ -1051,7 +1053,45 @@ function cmdSquash(args) {
   return out(sha);
 }
 
-// The caller ran the Phase check; the script runs no tests.
+// --- activity records -------------------------------------------------------------------------------------------
+
+// The lines of the plan's workspace ledger; none when it cannot be read.
+function ledgerLines(ctx) {
+  try {
+    return readFileSync(join(workspaceOf(ctx), 'sdd-ledger.md'), 'utf8').split('\n');
+  } catch {
+    return [];
+  }
+}
+
+// Records the dispatches of the phase roles in the store with `triqual tasks activity`: `rows` are { unit, activity, role, count }, and
+// as many rows as the store does not hold yet for that unit and activity are added, so a repeat adds none. Store mode only; any
+// other mode, no triqual on the PATH or any failure records nothing and never fails the command. Phase roles get no role arm, so the
+// role's own settings are what ran.
+function recordActivities(ctx, rows) {
+  try {
+    const wanted = rows.filter((row) => row.count > 0);
+    if (wanted.length === 0) return;
+    const run = (args) => spawnSync('triqual', args, { cwd: ctx.cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    const paths = run(['tasks', 'paths', '--json']);
+    if (paths.error || paths.status !== 0 || JSON.parse(paths.stdout)?.mode !== 'store') return;
+    const plan = resolve(ctx.planFile);
+    const held = run(['tasks', 'activities', '--plan', plan, '--json']);
+    const have = held.status === 0 ? JSON.parse(held.stdout) : [];
+    for (const row of wanted) {
+      const already = have.filter((h) => h.task_key === row.unit && h.activity === row.activity).length;
+      for (let i = already; i < row.count; i += 1) {
+        const made = run(['tasks', 'activity', row.unit, '--activity', row.activity, '--role', row.role, '--plan', plan]);
+        if (made.status !== 0) process.stderr.write(`stack: activity record ${row.unit} ${row.activity} failed: ${oneLine(made.stderr).slice(0, 200)}\n`);
+      }
+    }
+  } catch {
+    // recording never fails the command
+  }
+}
+
+// The caller ran the Phase check; the script runs no tests. Going from active to done also records, in store mode, the phase's
+// orchestrator dispatches (one per `Orchestrator: P<n>` ledger line) and its phase review (a `Phase review: P<n> clean|fixed` line).
 function cmdDone(args) {
   const ctx = context(args[0]);
   const state = loadState(ctx);
@@ -1079,6 +1119,12 @@ function cmdDone(args) {
       entry.state = 'done';
       entry.doneAt = nowIso();
     });
+    const lines = ledgerLines(ctx);
+    const unit = `P${phase.n}`;
+    recordActivities(ctx, [
+      { unit, activity: 'orchestrate', role: 'phase-orchestrator', count: lines.filter((l) => l.startsWith(`Orchestrator: ${unit} `)).length },
+      { unit, activity: 'phase-review', role: 'final-adversarial-reviewer', count: lines.some((l) => l.trim() === `Phase review: ${unit} clean` || l.trim() === `Phase review: ${unit} fixed`) ? 1 : 0 },
+    ]);
   }
   return out(`phase ${phase.n} done`);
 }
@@ -1297,11 +1343,22 @@ function cmdSubmit(args) {
   } else if (phase.state !== 'done') {
     fail(EXIT_REFUSED, `phase ${phase.n} is ${phase.state}: only a done phase is submitted`);
   }
-  if (state.mode === 'local') return out('local mode: nothing to submit');
+  // `--open` after the seams review of a plan of several phases: record that dispatch (store mode; a repeat records nothing).
+  const recordSeams = () => {
+    if (open && state.phases.length >= 2) recordActivities(ctx, [{ unit: 'plan', activity: 'seams-review', role: 'final-adversarial-reviewer', count: 1 }]);
+  };
+  if (state.mode === 'local') {
+    recordSeams();
+    return out('local mode: nothing to submit');
+  }
   const prs = layoutOf(state) === 'prs';
   if (prs && !open) requireParentSubmitted(cwd, state, phase);
   const github = prepareGithub(ctx, state, phase);
-  if (prs) return submitPrs(ctx, state, phase, open, github);
+  if (prs) {
+    submitPrs(ctx, state, phase, open, github);
+    recordSeams();
+    return;
+  }
   const { slug, bodyFile } = github;
 
   const startedOn = currentBranch(cwd);
@@ -1324,7 +1381,8 @@ function cmdSubmit(args) {
     if (startedOn && currentBranch(cwd) !== startedOn) gitOk(['switch', '--quiet', startedOn], { cwd });
     throw e;
   }
-  return out(lines.join('\n'));
+  out(lines.join('\n'));
+  recordSeams();
 }
 
 // Pushes a submitted (draft or ready) phase again, after review fixes: the stack is reconciled and submitted without

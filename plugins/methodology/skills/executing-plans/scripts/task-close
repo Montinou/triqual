@@ -106,6 +106,14 @@
 // `<workspace>/task-<N>-closed-<attempt>`, and an attempt after the first takes only the outputs (gate, spec, hunters) saved
 // after the marker of the attempt before. A stale or missing one is an Error naming it: attempt 1's counts are never reused.
 //
+// In store mode the close also records the dispatches of this attempt with `triqual tasks activity` (role, model and effort per
+// dispatch; no LLM call is needed): the implementer (the plan's role; none for a coordinator task), each saved safety-reviewer and
+// spec-reviewer output (its round), and each `Task <N>: fix round <R>/5` line of the attempt (a `roles:review-fixer`, or the task's own
+// `roles:complex-implementer`). The model and effort are those of this attempt's `Arm:` line for the role, else the role's own
+// settings (the command reads them from the installed roles plugin). Re-reviews, briefs and the phase-level roles are not seen here.
+// Recording never fails a close: a row that cannot be recorded is a warning on stderr and is retried by a rerun. What was recorded is
+// kept in `<workspace>/task-<N>-activity-<attempt>.json`, so a rerun never records a row twice.
+//
 // Exit codes: 0 ok, 2 usage / no such plan file / bad --head / TRIQUAL_NOW not an ISO time, 3 refused (linked worktree, unknown task, no BASE, commits after the last
 // Prep, a move or the squash refused, another task's landing with no Tested: line, an undone landing), 1 any other failure. A failure appends `Error: task-close T<N> — exit <code> — <cause>` to the ledger.
 //
@@ -693,6 +701,42 @@
           ? common.exec('triqual', ['tracking', 'add', draft, '--commit', sha])
           : common.exec('triqual', ['tracking', 'write', 'entry', draft]);
         if (added.status !== 0) throw new ScriptError(EXIT_OTHER, `triqual tracking: ${added.stderr.split('\n').find((l) => l.trim() !== '')?.trim() ?? `exited ${added.status}`}`);
+      }
+    }
+    // The dispatches of this attempt, recorded in the store. Never fails the close: see the header.
+    if (optedIn && mode === 'store') {
+      try {
+        const bareRole = (role) => role.replace(/^roles:/, '');
+        const taskRole = planTask.task.role ?? 'roles:tdd-implementer';
+        const savedRounds = (role) => saved
+          .map((name) => new RegExp(`^task-${n}-${role}-r(\\d+)\\.md$`).exec(name)).filter(Boolean)
+          .filter(([name]) => !isStale(join(workspace, name))).map(([, round]) => Number(round)).sort((a, b) => a - b);
+        const fixRounds = [...new Set(window.map((l) => new RegExp(`^Task ${n}: fix round (\\d+)/`).exec(l)).filter(Boolean).map((m) => Number(m[1])))].sort((a, b) => a - b);
+        const rows = [];
+        if (taskRole !== 'coordinator') rows.push({ key: 'implement', activity: 'implement', role: bareRole(taskRole), round: null });
+        for (const [role, activity] of [['safety-reviewer', 'safety-review'], ['spec-reviewer', 'spec-review']]) {
+          for (const round of savedRounds(role)) rows.push({ key: `${activity}:${round}`, activity, role, round });
+        }
+        const fixer = taskRole === 'roles:complex-implementer' ? 'complex-implementer' : 'review-fixer';
+        for (const round of fixRounds) rows.push({ key: `fix:${round}`, activity: 'fix', role: fixer, round });
+        const markerFile = join(workspace, `task-${n}-activity-${attempt}.json`);
+        let recorded = [];
+        try { recorded = JSON.parse(readFileSync(markerFile, 'utf8')).recorded ?? []; } catch { recorded = []; }
+        for (const row of rows.filter((r) => !recorded.includes(r.key))) {
+          const arm = arms.filter((a) => a.role === row.role).at(-1);
+          const made = common.exec('triqual', ['tasks', 'activity', `T${n}`, '--activity', row.activity, '--role', row.role,
+            ...(row.round === null ? [] : ['--round', String(row.round)]),
+            ...(arm ? ['--model', arm.model, '--effort', arm.effort, '--arm', `${arm.experiment}/${arm.arm}`] : []),
+            '--plan', resolve(plan)]);
+          if (made.status !== 0) {
+            process.stderr.write(`task-close: activity record T${n} ${row.key} failed: ${common.firstLine(made.stderr) || `exited ${made.status}`}\n`);
+            continue;
+          }
+          recorded.push(row.key);
+          writeFileSync(markerFile, `${JSON.stringify({ recorded })}\n`);
+        }
+      } catch (e) {
+        process.stderr.write(`task-close: activity records skipped: ${e.message}\n`);
       }
     }
     if (worktreeTask) {

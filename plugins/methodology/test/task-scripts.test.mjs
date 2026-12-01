@@ -121,6 +121,10 @@ function rig({ store = true, local = false, planText = PLAN } = {}) {
   const rolesDir = join(home, '.claude', 'plugins', 'cache', 'triqual', 'roles', '9.9.9');
   mkdirSync(join(rolesDir, 'agents'), { recursive: true });
   writeFileSync(join(rolesDir, 'agents', 'hunter.md'), '---\nname: hunter\ndescription: "Hunts."\nmodel: claude-haiku-4-9\neffort: medium\n---\n\nBody.\n');
+  // The role definitions `triqual tasks activity` reads the model and effort from when no role arm names them.
+  for (const [role, model, effort] of [['tdd-implementer', 'sonnet', 'high'], ['complex-implementer', 'opus', 'medium'], ['safety-reviewer', 'sonnet', 'medium'], ['spec-reviewer', 'opus', 'medium'], ['review-fixer', 'sonnet', 'high'], ['phase-orchestrator', 'sonnet', 'medium'], ['final-adversarial-reviewer', 'opus', 'low']]) {
+    writeFileSync(join(rolesDir, 'agents', `${role}.md`), `---\nname: ${role}\ndescription: "Role."\nmodel: ${model}\neffort: ${effort}\n---\n\nBody.\n`);
+  }
   const installed = join(home, '.claude', 'plugins', 'installed_plugins.json');
   writeFileSync(installed, JSON.stringify({ version: 2, plugins: { 'roles@triqual': [{ scope: 'user', installPath: rolesDir, version: '9.9.9', lastUpdated: '2026-10-19T15:07:03.965Z' }] } }));
   writeFileSync(join(bin, 'triqual'), WRAPPER, { mode: 0o755 });
@@ -707,6 +711,63 @@ const ageOutputs = (r, n, secondsAgo) => {
   }
 };
 const noError = (r) => assert.deepEqual(r.ledger().filter((l) => l.startsWith('Error:')), []);
+
+test('task-close: in store mode it records the dispatches of the attempt (role settings, an Arm line wins), retries a failed row on a rerun and never records one twice', () => withRig({}, (r) => {
+  startStack(r);
+  prepared(r, 2);
+  r.appendLedger('Task 2: fix round 1/5 (1 addressed, 0 open — one; commits a..b)', 'Arm: T2 review-fixer exp-1/b opus xhigh');
+  HEAVY_OUTPUTS(r);
+  const rows = () => JSON.parse(r.triqual('tasks', 'activities', '--json').stdout).map((x) => [x.task_key, x.activity, x.role, x.round, x.model, x.effort, x.arm]);
+  const expected = [
+    ['T2', 'implement', 'tdd-implementer', null, 'sonnet', 'high', null],
+    ['T2', 'safety-review', 'safety-reviewer', 1, 'sonnet', 'medium', null],
+    ['T2', 'spec-review', 'spec-reviewer', 1, 'opus', 'medium', null],
+    ['T2', 'fix', 'review-fixer', 1, 'opus', 'xhigh', 'exp-1/b'],
+  ];
+  // A command that fails records nothing, and never fails the close.
+  r.failMove('activity');
+  const first = ok(r.run('task-close', r.plan, '2'));
+  assert.match(first.stderr, /task-close: activity record T2 implement failed/);
+  assert.deepEqual(rows(), []);
+  noError(r);
+  // The rerun is a resume of the close and records every row, once.
+  r.allowMove('activity');
+  ok(r.run('task-close', r.plan, '2'));
+  assert.deepEqual(rows(), expected);
+  ok(r.run('task-close', r.plan, '2'));
+  assert.deepEqual(rows(), expected, 'a rerun recorded a row twice');
+  assert.equal(r.ledger().at(-1).startsWith('Task 2: complete'), true, 'recording wrote to the ledger');
+}));
+
+test('stack.mjs done: in store mode it records the phase orchestrator dispatches and the phase review from the ledger, once', () => withRig({}, (r) => {
+  startStack(r);
+  r.seedLedger('Orchestrator: P1 — Phase: P1 blocked', 'Orchestrator: P1 — Phase: P1 done', 'Phase review: P1 clean');
+  const rows = () => JSON.parse(r.triqual('tasks', 'activities', '--json').stdout).map((x) => [x.task_key, x.activity, x.role, x.round, x.model, x.effort, x.arm]);
+  ok(r.run('stack.mjs', 'done', r.plan, '1'));
+  const expected = [
+    ['P1', 'orchestrate', 'phase-orchestrator', null, 'sonnet', 'medium', null],
+    ['P1', 'orchestrate', 'phase-orchestrator', null, 'sonnet', 'medium', null],
+    ['P1', 'phase-review', 'final-adversarial-reviewer', null, 'opus', 'low', null],
+  ];
+  assert.deepEqual(rows(), expected);
+  ok(r.run('stack.mjs', 'done', r.plan, '1'));
+  assert.deepEqual(rows(), expected, 'a repeat of done recorded again');
+}));
+
+test('stack.mjs done: a phase with no Orchestrator or Phase review line records nothing', () => withRig({}, (r) => {
+  startStack(r);
+  r.seedLedger('Phase: nothing here');
+  ok(r.run('stack.mjs', 'done', r.plan, '1'));
+  assert.deepEqual(r.calls().filter((c) => c.startsWith('tasks activit')), []);
+}));
+
+test('task-close: a repo that is not opted in records no activity', () => withRig({ store: false }, (r) => {
+  startStack(r);
+  prepared(r, 2);
+  HEAVY_OUTPUTS(r);
+  ok(r.run('task-close', r.plan, '2'));
+  assert.deepEqual(r.calls().filter((c) => c.startsWith('tasks activity')), []);
+}));
 
 test('task-close: builds the record, squashes, marks done, writes the complete line and the entry', () => withRig({}, (r) => {
   startStack(r);
