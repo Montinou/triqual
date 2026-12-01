@@ -400,7 +400,7 @@ function asV1(src, dest) {
   copyFileSync(src, dest);
   const d = new DatabaseSync(dest);
   try {
-    d.exec('ALTER TABLE tasks DROP COLUMN tier; ALTER TABLE tasks DROP COLUMN effective_tier; PRAGMA user_version = 1;');
+    d.exec('DROP TABLE task_activity; ALTER TABLE tasks DROP COLUMN tier; ALTER TABLE tasks DROP COLUMN effective_tier; PRAGMA user_version = 1;');
   } finally {
     d.close();
   }
@@ -483,7 +483,7 @@ test('the restore column lists match every column of a freshly migrated store', 
   try {
     const columns = (table) => store.all(`PRAGMA table_info(${table})`).map((c) => c.name);
     for (const table of Object.keys(COLUMNS)) assert.deepEqual(COLUMNS[table], columns(table), table);
-    assert.deepEqual(Object.keys(COLUMNS).sort(), ['entries', 'plans', 'status', 'task_events', 'tasks']);
+    assert.deepEqual(Object.keys(COLUMNS).sort(), ['entries', 'plans', 'status', 'task_activity', 'task_events', 'tasks']);
     assert.deepEqual(REPO_COLUMNS, columns('repos'));
   } finally {
     store.close();

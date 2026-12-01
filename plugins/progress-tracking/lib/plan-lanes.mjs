@@ -4,6 +4,8 @@ import { PlanError, readPhases, readTasks } from './plan.mjs';
 
 const RUNNER = /\b(pytest|vitest|jest|mocha|rspec|phpunit|go test|cargo test|test runner)\b/i;
 const NO_TASK = 'no ### Task heading: not a plan';
+// A `Test:` path task-open --worktree accepts: one node test file, no glob and no `..` climb.
+const NODE_TEST_FILE = (p) => /\.(mjs|js|cjs)$/.test(p) && !/[*?[\]{}]/.test(p) && !p.split('/').includes('..');
 
 const asc = (a, b) => a - b;
 const names = (phases) => phases.map((k) => `P${k}`).join(', ');
@@ -116,7 +118,14 @@ export function planLanes(text, stem, { caseExists = () => false } = {}) {
       // A closing (convergence) task reaches every other lane and, when its own lane has an earlier task, continues it.
       const continuesOwn = !withLane.some((o) => o.lane === task.lane && byId.get(o.id).index < byId.get(task.id).index)
         || deps.some((d) => d.lane === task.lane);
-      if (continuesOwn && others.every((l) => deps.some((d) => d.lane === l))) continue;
+      const closing = continuesOwn && others.every((l) => deps.some((d) => d.lane === l));
+      // Only a task with an exact node `Test:` file gets its own worktree (task-open --worktree), so a lane task without one runs
+      // serially: a test listed under Create: is no Test: path. A Landing test lifts the node-only rule.
+      if (!closing && others.length > 0 && landingTest === null && task.role !== 'coordinator' && !task.files.test.some(NODE_TEST_FILE)) {
+        const listed = task.files.create.find((p) => /(^|\/)(tests?|__tests__)\/|\.(test|spec)\./.test(p));
+        add('lane-test', n, task.id, `${task.id} (lane ${task.lane}) has no Test: path that is one .mjs, .js or .cjs file, so it cannot run beside the other lanes${listed ? `: list ${listed} as Test:, not Create:` : ''}`);
+      }
+      if (closing) continue;
       for (const dep of deps.filter((d) => d.lane !== task.lane)) {
         add('lane-depends', n, task.id, `${task.id} (lane ${task.lane}) depends on ${dep.id} (lane ${dep.lane}): put both in one lane, or make ${task.id} the closing task that depends on every lane`);
       }

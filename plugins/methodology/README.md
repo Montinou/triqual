@@ -389,7 +389,7 @@ task. The main session reads only the orchestrator's summary of at most 20 lines
 review (one `roles:final-adversarial-reviewer`, no hunters), `stack.mjs done` and `submit`. Every ready phase starts at
 once, with no pause: phases whose parents are submitted run at the same time, one orchestrator for each, each in its
 own checkout (see `references/concurrent-phases.md`); a compacted or new session resumes from the ledger. Independent
-tasks of one phase run at the same time, at most 3 implementers, one in the main checkout and the others in task
+tasks of one phase run at the same time with no cap on implementers, one in the main checkout and the others in task
 worktrees that land on the phase branch as soon as their review is clean (parallel runs need store or local tracking mode). When the
 orchestrator cannot be dispatched, or cannot dispatch (for example Codex at depth 1), the main session announces it and
 runs the phase loop itself with the same scripts.

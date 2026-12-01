@@ -25,6 +25,7 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { LOCAL_HOOK_LINES, NOT_OPTED_IN } from '../scripts/init.mjs';
 import { roleOf } from '../lib/roles.mjs';
+import { ActivityError, checkActivity, roleSettings } from '../lib/activity.mjs';
 import { resolveTrackingFor, storeTracking } from '../lib/tracking.mjs';
 import { docsDirs, loadSqlite, maybeDailySnapshot, repoKey, storePaths } from '../lib/store.mjs';
 import { writeAtomic } from '../lib/fsx.mjs';
@@ -57,6 +58,8 @@ const USAGE = `usage: triqual tasks <subcommand> [args]
   retitle T<N> "<title>" [--plan <plan.md|ledger>]
   retier T<N> <tier> --reason "<text>" [--plan <plan.md|ledger>]
   retier T<N> <tier> --redeclare --reason "<text>" --plan <plan.md|ledger>
+  activity <T<N>|P<N>|plan> --activity <what> --role <role> [--round <n>] [--model <m> --effort <e>] [--arm <experiment>/<arm>] [--plan <plan.md|ledger>]
+  activities [--plan <plan.md|ledger>] [--json]
   close [--plan <plan.md|ledger>]
   reconcile [--plan <plan.md|ledger>] [--apply] [--json]
   status [--json]
@@ -528,6 +531,47 @@ function storeRetier(st, values, [id, tier]) {
     return { before: fresh.tasks.find((x) => x.id === id), ...result };
   });
   out(retierMessage(id, tier, done.before, done.changed));
+  return 0;
+}
+
+// `activity <unit> --activity <what> --role <role> ...`: records one dispatch with the model and effort it ran under. With
+// no --model and --effort the role's own settings are read from the installed roles plugin; a role arm passes its own.
+function storeActivity(st, values, [unit]) {
+  const selected = selectStoreLedger(st, values.plan);
+  if (/^T\d+$/.test(unit) && !selected.ledger.tasks.some((x) => x.id === unit)) throw new LedgerError(`${unit} is not a task of ${selected.path}`);
+  if ((values.model === undefined) !== (values.effort === undefined)) throw new LedgerError('--model and --effort go together: give both (a role arm), or neither (the role\'s own settings)');
+  let { model, effort } = values;
+  if (model === undefined) {
+    const own = roleSettings(homedir(), values.role ?? '');
+    if (!own) throw new LedgerError(`no model and effort for ${values.role}: give --model and --effort (the installed roles plugin has no definition of it)`);
+    ({ model, effort } = own);
+  }
+  let fields;
+  try {
+    fields = checkActivity({ unit, activity: values.activity, role: values.role, round: values.round, model, effort, arm: values.arm });
+  } catch (err) {
+    if (err instanceof ActivityError) throw new LedgerError(err.message);
+    throw err;
+  }
+  const id = st.store.tx(() => st.store.addActivity(selected.planId, fields, now()));
+  out(`activity ${id}: ${fields.unit} ${fields.activity} ${fields.role} ${fields.model}/${fields.effort}`);
+  return 0;
+}
+
+// Outside store mode there is no database to hold the rows: a refusal, never a silent skip.
+function cmdActivityElsewhere() {
+  throw new LedgerError('activity is recorded in store mode only: run triqual progress-init --store');
+}
+
+// `activities [--plan] [--json]`: the recorded dispatches of the plan, oldest first.
+function storeActivities(st, { plan, json }) {
+  const selected = selectStoreLedger(st, plan);
+  const rows = st.store.activities(selected.planId);
+  if (json) {
+    out(JSON.stringify(rows.map(({ plan_id: _plan, ...row }) => row), null, 2));
+    return 0;
+  }
+  for (const r of rows) out(`${r.at} ${r.task_key} ${r.activity}${r.round === null ? '' : ` r${r.round}`} ${r.role} ${r.model}/${r.effort}${r.arm === null ? '' : ` [${r.arm}]`}`);
   return 0;
 }
 
@@ -1089,6 +1133,20 @@ const COMMANDS = {
   retitle: move('retitle', 2),
   retier: {
     positionals: [2, 2], options: { ...PLAN, reason: { type: 'string' }, redeclare: { type: 'boolean' } }, writes: true, run: cmdRetier, access: 'write', store: storeRetier,
+  },
+  activity: {
+    positionals: [1, 1],
+    options: {
+      ...PLAN, activity: { type: 'string' }, role: { type: 'string' }, round: { type: 'string' },
+      model: { type: 'string' }, effort: { type: 'string' }, arm: { type: 'string' },
+    },
+    required: ['activity', 'role'],
+    run: cmdActivityElsewhere,
+    access: 'write',
+    store: storeActivity,
+  },
+  activities: {
+    positionals: [0, 0], options: { ...PLAN, json: { type: 'boolean' } }, run: cmdActivityElsewhere, access: 'read', store: storeActivities,
   },
   close: {
     positionals: [0, 0], options: PLAN, writes: true, run: cmdTransition('close'), access: 'write', store: storeTransition('close'),

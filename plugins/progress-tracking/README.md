@@ -148,6 +148,8 @@ triqual tasks <subcommand> [args]
   retitle T<N> "<title>" [--plan <plan.md|ledger>]
   retier T<N> <tier> --reason "<text>" [--plan <plan.md|ledger>]
   retier T<N> <tier> --redeclare --reason "<text>" --plan <plan.md|ledger>
+  activity <T<N>|P<N>|plan> --activity <what> --role <role> [--round <n>] [--model <m> --effort <e>] [--arm <experiment>/<arm>] [--plan <plan.md|ledger>]
+  activities [--plan <plan.md|ledger>] [--json]
   close [--plan <plan.md|ledger>]
   status [--json]
   next [--plan <plan.md|ledger>] [--json]
@@ -251,6 +253,18 @@ It prints `created <ledger>` or `reconciled <ledger>: added ...; missing ...; re
 Repeating any other transition prints `T<N>: already <status>`, changes nothing and exits 0.
 
 Each move prints one line, `T<N>: <from> -> <to>`.
+
+#### Activity (store mode)
+
+`triqual tasks activity <unit> --activity <what> --role <role> [--round <n>] [--model <m> --effort <e>] [--arm <experiment>/<arm>] [--plan ...]` records one dispatch of a role: which role did what on a task or phase, and the model and reasoning effort it ran under.
+
+- `<unit>` is `T<N>` (the task must be in the plan), `P<N>` or `plan`.
+- `--activity` is one of `brief`, `implement`, `safety-review`, `spec-review`, `fix`, `re-review`, `phase-review`, `seams-review`, `orchestrate` or `plan`. `--role` is the role's name, with or without `roles:`. `--round` is the review or fix round. `--arm` is the `<experiment>/<arm>` of a role-arm override.
+- Give `--model` and `--effort` together (a role arm's values), or neither: the values then come from the `model:` and `effort:` lines of the role's definition in the newest installed `roles` plugin, and the command exits 2 when it finds none. The values are what the caller dispatched with, never read back from a transcript.
+- The row goes into the `task_activity` table (schema V3), is never edited, and is carried by `tracking export`, the daily snapshots and `tracking restore`. The command prints `activity <id>: <unit> <activity> <role> <model>/<effort>`.
+- Outside store mode there is no database: it exits 2 with `activity is recorded in store mode only`.
+
+`triqual tasks activities [--plan ...] [--json]` lists the plan's dispatches, oldest first, as `<time> <unit> <activity> [r<round>] <role> <model>/<effort> [<arm>]`, or as the rows with `--json`. Read-only; exits 2 outside store mode.
 
 #### Views
 
@@ -689,13 +703,13 @@ The date an entry shows is the draft's heading date. The entry is ordered by the
 - **Entries are append-only.** No command edits or deletes an entry. A correction is a new entry (`--corrects <id>` in
   store mode).
 - **Store mode needs Node 22.13 or newer** for `node:sqlite`. Committed and local repos never load it.
-- **The store schema is V2 since 0.5.0.** The two tier columns are added by an appended migration the first time a
-  0.5.0 command that writes opens the store (`tracking add`, a `tasks` transition); existing tasks read as untiered.
+- **The store schema is V3 since 0.13.0.** V2 (0.5.0) added the two tier columns and V3 adds the `task_activity` table, each by an appended migration the first time a
+  command of that version that writes opens the store (`tracking add`, a `tasks` transition); existing tasks read as untiered, and a store with no activity has an empty `task_activity`.
   Read-only opens do not migrate and refuse an older database with `has schema N, older than this triqual's ...`: the
   Stop hook, the session-start notice, the store `pre-commit`, `tasks status|next|check|render|export|line` and
   `tracking status|log`. The fix is any write, for example `triqual tracking add` (`--no-commit` if no commit follows);
   it upgrades the database in place. Do not restore a snapshot for this; since 0.5.4 the hooks no longer
-  suggest one for it. An older progress-tracking refuses the migrated store and its `pre-commit` gate would block commits in store-mode repos, so do not downgrade below 0.5.0.
+  suggest one for it. An older progress-tracking refuses the migrated store and its `pre-commit` gate would block commits in store-mode repos, so do not downgrade below 0.13.0 once a 0.13.0 command has written to the store.
 - **No tier is ever lowered, except by `--redeclare`.** `retier` refuses it, reconciling keeps the higher tier, and
   importing a snapshot keeps the higher effective tier.
 - **Store mode fails closed.** A database that cannot be read blocks the Stop hook and the `pre-commit`, and both name

@@ -560,7 +560,7 @@ export function reportLines(r) {
 
 // ---- Rebuilding from an export (--replace --from) ----
 
-export const EXPORT_TABLES = ['repos', 'entries', 'status', 'plans', 'tasks', 'task_events'];
+export const EXPORT_TABLES = ['repos', 'entries', 'status', 'plans', 'tasks', 'task_events', 'task_activity'];
 // The columns written back for each table, id and repo/plan links aside (those are remapped). A test pins them, links
 // included, to the schema.
 export const COLUMNS = {
@@ -571,6 +571,8 @@ export const COLUMNS = {
   // tier and effective_tier: an export of a V1 store lacks them and they are written back NULL.
   tasks: ['key', 'position', 'title', 'deps', 'role', 'skills', 'status', 'commits', 'reason', 'tier', 'effective_tier'],
   task_events: ['task_key', 'at', 'from_status', 'to_status', 'note'],
+  // An export of a V1 or V2 store has no task_activity rows: none are written back.
+  task_activity: ['task_key', 'at', 'activity', 'role', 'round', 'model', 'effort', 'arm'],
 };
 
 // The {table, row} records of an export's JSONL text, validated before anything is written. Throws ImportError naming
@@ -624,6 +626,9 @@ export function importRecords(store, ctx, records, name = 'the export') {
   }
   for (const row of byId(of('task_events'))) {
     insert('task_events', ['plan_id', ...COLUMNS.task_events], [mapped(planIds, row.plan_id, 'plan'), ...pick(row, COLUMNS.task_events)]);
+  }
+  for (const row of byId(of('task_activity'))) {
+    insert('task_activity', ['plan_id', ...COLUMNS.task_activity], [mapped(planIds, row.plan_id, 'plan'), ...pick(row, COLUMNS.task_activity)]);
   }
   return Object.fromEntries(EXPORT_TABLES.slice(1).map((t) => [t, of(t).length]));
 }

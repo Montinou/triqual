@@ -48,6 +48,7 @@ The workspace ledger, `sdd-ledger.md`, is append-only, one line per event, in th
 - `Ruling: <what you decided> — <why> — <what it costs if wrong>`
 - `Skipped: hunters — <cause>`
 - `Skipped: hunters and safety gate — <cause>; safety checklist runs in the spec review`
+- `Skipped: activity record T<N> <what> — <cause>` (a `triqual tasks activity` call, see Dispatch records in the skill, failed; never a stop)
 - `RateLimit: <role> <time>`
 - `Unrecorded: <record JSON>`
 - `Error: <step> T<N> — exit <code> — <first stderr line>` (written by a script before it exits non-zero, except a refusal from a linked worktree (exit 3), which writes none; `<step>` is `task-open`, `task-prep` or `task-close`); the main session writes `Error: orchestrator P<n> — exit 1 — <first line of the error>` itself when an orchestrator cannot be dispatched
