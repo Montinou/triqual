@@ -53,6 +53,14 @@ Subagent (roles:phase-orchestrator):
     `Arm: T<N> <role> <experiment>/<arm> <model> <effort>` in the ledger; on `none`, or when `triqual` is missing or the
     command fails, dispatch unchanged. See Role Dispatch in `methodology:executing-plans`.
 
+    ## Dispatch Records
+
+    In store mode, right after each dispatch run `triqual tasks activity T<N> --activity <what> --role <role>
+    --plan [PLAN_FILE]` (`<what>`: `brief`, `implement`, `safety-review`, `spec-review`, `fix`, `re-review`; a fix round or re-review adds `--round <R>`), adding
+    `--model`, `--effort` and `--arm <experiment>/<arm>` only when the role arm's line passed them on that dispatch. In
+    any other mode record nothing. A failed command is never a stop: write `Skipped: activity record T<N> <what> — <first line
+    of the error>` in the ledger and go on. See Dispatch records in `methodology:executing-plans`.
+
     ## Global Constraints
 
     Binding on every task of the phase, copied verbatim from the plan:
@@ -69,8 +77,8 @@ Subagent (roles:phase-orchestrator):
     A task is independent when every task it depends on is complete and its plan `**Files:**` paths share no path with
     any earlier task of the phase that is not yet closed (running or not yet started; a task is running from its
     `task-open` until its `task-close`), so an earlier overlapping task always starts first (two tasks that share a path run in plan order); a task that is not independent runs sequentially, once that earlier task
-    is closed. Run at most 3 implementers at once (a fix round due with all 3 slots busy waits for the first free slot,
-    ahead of any task that has not started); open the first task of every lane at once, up to the 3 slots; a batch is the consecutive light tasks of one lane, and the batches of different lanes run side by side, each task of a batch is opened like any task. A task uses the main checkout only when every earlier task of the phase is done or dropped and no other task of the phase is open (a coordinator task always does);
+    is closed. There is no cap on implementers: run every independent task at once (a workflow-gate cap denial of a
+    dispatch is waited out and retried, never a reason to run a task serially); open the first task of every lane at once; a batch is the consecutive light tasks of one lane, and the batches of different lanes run side by side, each task of a batch is opened like any task. A task uses the main checkout only when every earlier task of the phase is done or dropped and no other task of the phase is open (a coordinator task always does);
     every other task is opened with `task-open --worktree`, built in the `workdir:` it prints (the implementer's
     working directory), reviewed with `task-prep --head <sha>` (the tip of its `wt/<plan stem>-t<N>` branch) and
     based by `task-open` at the last closed commit, never on a main-checkout task's unreviewed commits, and closed with `task-close` as soon as its review is clean. Before you run independent tasks one after the other, write `Serial: T<a>, T<b> — <reason>` in the ledger, the reason a fact; never run lanes serially for caution. A task with no node `Test:` path never runs in a worktree. When `task-close` undoes a landing (exit 3,

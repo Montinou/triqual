@@ -121,8 +121,27 @@ ALTER TABLE tasks ADD COLUMN tier TEXT;
 ALTER TABLE tasks ADD COLUMN effective_tier TEXT;
 `;
 
+// V3: one row per dispatch of a role on a task or phase, with the model and reasoning effort it ran under. `task_key` is
+// `T<N>`, `P<N>` or `plan`; `activity` says what the dispatch did (see ACTIVITIES in lib/activity.mjs); `arm` is the
+// `<experiment>/<arm>` of a role-arm override, NULL when the role's own settings applied. Rows are only ever added.
+const V3 = `
+CREATE TABLE task_activity (
+  id INTEGER PRIMARY KEY,
+  plan_id INTEGER NOT NULL REFERENCES plans(id),
+  task_key TEXT NOT NULL,
+  at TEXT NOT NULL,
+  activity TEXT NOT NULL,
+  role TEXT NOT NULL,
+  round INTEGER,
+  model TEXT NOT NULL,
+  effort TEXT NOT NULL,
+  arm TEXT
+);
+CREATE INDEX task_activity_plan_task ON task_activity (plan_id, task_key);
+`;
+
 // Migration n (1-based) takes user_version n-1 to n. Append only; never edit an applied one.
-export const MIGRATIONS = [V1, V2];
+export const MIGRATIONS = [V1, V2, V3];
 export const SCHEMA_VERSION = MIGRATIONS.length;
 
 export class SchemaTooNew extends Error {

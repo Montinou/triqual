@@ -754,7 +754,7 @@ test('store keeps tiers through import', () => withTemp(({ dir, run, inStore }) 
 // Plan methodology-1.0 · T2 fix round 1: a column added to the schema cannot be dropped silently by --replace --from.
 test('the --from column lists, plus the remapped links, are every column of a freshly migrated store', () => withTemp(({ home, dbEnv }) => {
   // The id and the repository/plan links each table's insert writes itself (remapped), outside COLUMNS.
-  const LINKS = { entries: ['id', 'repo_id', 'corrects'], status: ['repo_id'], plans: ['id', 'repo_id'], tasks: ['plan_id'], task_events: ['id', 'plan_id'] };
+  const LINKS = { entries: ['id', 'repo_id', 'corrects'], status: ['repo_id'], plans: ['id', 'repo_id'], tasks: ['plan_id'], task_events: ['id', 'plan_id'], task_activity: ['id', 'plan_id'] };
   const store = openStore({ home, env: dbEnv, create: true });
   try {
     assert.deepEqual(Object.keys(COLUMNS).sort(), Object.keys(LINKS).sort());

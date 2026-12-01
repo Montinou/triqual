@@ -3,6 +3,13 @@
 What changed in each plugin, newest first. The plugin version in each entry is the one the release sets in its
 `plugin.json`; the plugins table in the [README](README.md) shows what the marketplace carries now.
 
+## methodology 1.18.0 / progress-tracking 0.13.0
+
+- progress-tracking: store schema V3 adds the `task_activity` table, one row per dispatch of a role with the model and reasoning effort it ran under. `triqual tasks activity <T<N>|P<N>|plan> --activity <what> --role <role> [--round <n>] [--model <m> --effort <e>] [--arm <experiment>/<arm>]` records one (without `--model` and `--effort` it reads the role's own settings from the installed `roles` plugin) and `triqual tasks activities [--plan] [--json]` lists them. Store mode only: elsewhere the command exits 2. The rows go with `tracking export`, the daily snapshots and `tracking restore`. The first command of this version that writes migrates the store, and an older progress-tracking then refuses it, so do not downgrade.
+- progress-tracking: `triqual plan lanes` reports `lane-test`: a task of a laned phase with no `Test:` path that is one `.mjs`, `.js` or `.cjs` file (a test listed under `Create:` is the usual cause) would be refused by `task-open --worktree` and run serially, and the checker had passed it. A closing task, a `coordinator` task and a plan with a `**Landing test:**` are not reported.
+- methodology: `executing-plans` no longer caps the implementers that run at once. The "at most 3" rule and its slot wording are gone from `references/parallel-tasks.md` and the orchestrator prompt; workflow-gate's per-model `Agent` burst cap is the only limit, and a denied dispatch is waited out and retried. The orchestrator records every dispatch with `triqual tasks activity` in store mode (see Role arms in the skill).
+- Update the plugins and run `triqual sync --yes`. Any plan checked before this release may now report `lane-test`: run `triqual plan lanes <plan.md>` on a plan you have not started and fix it before execution.
+
 ## methodology 1.17.0
 
 - methodology: role transcript replay. `triqual eval replay harvest --role <R> [--since <ISO>] [--json]` reads the past dispatches of a role from the Claude Code transcripts and keeps one replay case per dispatch whose hidden tests fail at the base commit and pass at the original one, each checked in a fresh clone that holds only those two commits, with no model call. It prints counts only, with the exclusion reason of each dispatch it did not keep. A repository is validated only when `~/.config/triqual/replay-repos.json` (or `$XDG_CONFIG_HOME/triqual/`) has an entry for it.

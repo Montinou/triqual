@@ -2157,10 +2157,9 @@ test('an earlier overlapping task always starts first: independence looks at eve
   assert.ok(entry.includes('earlier task of the phase that is not yet closed'), 'the CHANGELOG still states the running-only rule');
 });
 
-test('a fix round due while all 3 slots are busy waits for the first implementer to report, ahead of any task that has not started', () => {
-  const body = parallel();
-  assert.ok(body.includes('A fix round that is due while all 3 slots are busy waits for the first implementer to report, ahead of any task that has not started'), 'Parallel tasks does not say what a due fix round does with no free slot');
-  assert.ok(flat(PROMPT()).includes('a fix round due with all 3 slots busy waits for the first free slot, ahead of any task that has not started'), 'the orchestrator prompt does not say it');
+test('no slot rule survives: a fix round never waits for a free implementer slot', () => {
+  assert.doesNotMatch(parallel(), /slots? (are|is) busy|3 slots|first free slot/, 'Parallel tasks still has a slot rule');
+  assert.doesNotMatch(flat(PROMPT()), /slots? busy|3 slots|first free slot/, 'the orchestrator prompt still has a slot rule');
 });
 
 test('the abandon recipe for a landing that never clears moves the branch, writes the undo pair and marker, removes the worktree and reworks', () => {
@@ -2178,9 +2177,11 @@ test('the abandon recipe for a landing that never clears moves the branch, write
   assert.deepEqual([...order].sort((a, b) => a - b), order, 'the abandon steps are not in order');
 });
 
-test('at most 3 implementers at once', () => {
-  assert.ok(parallel().includes('At most 3 implementers at once'), 'Parallel tasks has no limit');
-  assert.ok(PROMPT().includes('at most 3 implementers at once'), 'the orchestrator prompt has no limit');
+test('there is no cap on implementers at once', () => {
+  assert.ok(parallel().includes('There is no cap on implementers'), 'Parallel tasks does not say there is no cap');
+  assert.ok(flat(PROMPT()).includes('There is no cap on implementers'), 'the orchestrator prompt does not say there is no cap');
+  assert.doesNotMatch(parallel(), /[Aa]t most 3 implementers/, 'Parallel tasks still caps implementers');
+  assert.doesNotMatch(flat(PROMPT()), /at most 3 implementers/, 'the orchestrator prompt still caps implementers');
   assert.doesNotMatch(skill(), /Never dispatch two implementers in parallel/, 'the sequential-only sentence is still there');
   assert.ok(flat(section(skill(), '### 2. Build')).includes('Two implementers run at once only as Parallel tasks says'), 'step 2 does not point at Parallel tasks');
 });
@@ -2397,12 +2398,12 @@ test('each task of a batch is opened like any task: in the main checkout when al
 test('the first task of every lane opens at once, and independent tasks run serially only after a Serial line', () => {
   const body = parallel();
   for (const line of [
-    'The first task of every lane is opened at once, up to the 3 slots',
+    'The first task of every lane is opened at once.',
     'get `Serial: T<a>, T<b> — <reason>` in the ledger first',
     'the main session never tells an orchestrator to run lanes serially for caution',
   ]) assert.ok(body.includes(line), `Parallel tasks lacks: ${line}`);
   for (const line of [
-    'open the first task of every lane at once, up to the 3 slots',
+    'open the first task of every lane at once;',
     'write `Serial: T<a>, T<b> — <reason>` in the ledger',
     'never run lanes serially for caution',
   ]) assert.ok(PROMPT().includes(line), `the orchestrator prompt lacks: ${line}`);

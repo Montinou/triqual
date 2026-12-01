@@ -27,7 +27,11 @@ function planText(phases, header = []) {
       if (t.deps) out.push(`**Depends on:** ${t.deps.join(', ')}`);
       if (t.role) out.push(`**Role:** ${t.role}`);
       if (t.eval !== undefined) out.push(`**Eval:** ${t.eval}`);
-      if (t.files || t.create) out.push('**Files:**', ...(t.create ?? []).map((f) => `- Create: \`${f}\``), ...(t.files ?? []).map((f) => `- Modify: \`${f}\``));
+      // Every task gets its own node Test: file unless it says `test: false` (or names another path with `test`).
+      const tests = t.test === false ? [] : [t.test ?? `test/t${n}.test.mjs`];
+      if (t.files || t.create || tests.length) {
+        out.push('**Files:**', ...(t.create ?? []).map((f) => `- Create: \`${f}\``), ...(t.files ?? []).map((f) => `- Modify: \`${f}\``), ...tests.map((f) => `- Test: \`${f}\``));
+      }
       out.push('');
     }
   });
@@ -486,4 +490,24 @@ test('the lanes help line mentions the three Eval codes', () => {
   const lanes = help.stdout.slice(help.stdout.indexOf('usage: triqual plan lanes'));
   for (const code of ['eval-missing', 'eval-plugin', 'eval-case']) assert.ok(lanes.includes(code), code);
   assert.ok(/applies to plans written after this release, so an older plan may exit 1 with eval-missing/.test(lanes.replace(/\s+/g, ' ')));
+});
+
+const TEST_LANES = (a, b) => [{ tasks: [{ lane: 'A', files: ['f1.mjs'], ...a }, { lane: 'B', files: ['f2.mjs'], ...b }, { lane: 'C', deps: ['T1', 'T2'], files: ['f3.mjs'], test: false }] }];
+
+test('lane-test: a lane task with no exact node Test: file cannot run beside the other lanes; the closing task is exempt', () => {
+  const r = lanesOf(TEST_LANES({ test: false }, {}));
+  assert.deepEqual(codes(r), [['lane-test', 1, 'T1']]);
+  assert.match(r.violations[0].message, /no Test: path that is one \.mjs, \.js or \.cjs file/);
+});
+
+test('lane-test: a test file under Create: is named in the fix, and a glob or a non-node Test: file is no Test: path', () => {
+  const created = lanesOf(TEST_LANES({ test: false, create: ['test/a.test.mjs'] }, {}));
+  assert.match(created.violations[0].message, /list test\/a\.test\.mjs as Test:, not Create:/);
+  assert.deepEqual(codes(lanesOf(TEST_LANES({ test: 'test/*.test.mjs' }, { test: 'tests/b.py' }))), [['lane-test', 1, 'T1'], ['lane-test', 1, 'T2']]);
+});
+
+test('lane-test: a Landing test lifts it, a coordinator task and a sequential phase are exempt', () => {
+  assert.deepEqual(lanesOf(TEST_LANES({ test: false }, {}), ['**Landing test:** `pytest {files}`']).violations, []);
+  assert.deepEqual(codes(lanesOf(TEST_LANES({ test: false, role: 'coordinator' }, {}))), []);
+  assert.deepEqual(lanesOf([{ sequential: 'one shared file', tasks: [{ files: ['f1.mjs'], test: false }, { deps: ['T1'], files: ['f1.mjs'], test: false }] }]).violations, []);
 });

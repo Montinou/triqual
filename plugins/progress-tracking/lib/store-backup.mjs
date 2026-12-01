@@ -36,6 +36,7 @@ export const COLUMNS = {
   plans: ['id', 'repo_id', 'path', 'spec', 'branch', 'state'],
   tasks: ['plan_id', 'key', 'position', 'title', 'deps', 'role', 'skills', 'status', 'commits', 'reason', 'tier', 'effective_tier'],
   task_events: ['id', 'plan_id', 'task_key', 'at', 'from_status', 'to_status', 'note'],
+  task_activity: ['id', 'plan_id', 'task_key', 'at', 'activity', 'role', 'round', 'model', 'effort', 'arm'],
 };
 export const REPO_COLUMNS = ['id', 'repo_key', 'git_common_dir', 'root', 'origin', 'shareable', 'created_at'];
 
@@ -108,7 +109,7 @@ const removeTemp = (tmp) => {
 function copyFromSnapshot(store) {
   return store.tx(() => {
     store.run('INSERT INTO import_guard (active) VALUES (1)');
-    for (const table of ['task_events', 'tasks', 'plans', 'status', 'entries']) store.run(`DELETE FROM main.${table}`);
+    for (const table of ['task_activity', 'task_events', 'tasks', 'plans', 'status', 'entries']) store.run(`DELETE FROM main.${table}`);
     // The snapshot's repository ids mapped onto this database's rows (same git common dir), added when absent.
     const repoIds = new Map();
     for (const r of store.all(`SELECT ${REPO_COLUMNS.join(', ')} FROM ${SNAP}.repos ORDER BY id`)) {
@@ -122,7 +123,7 @@ function copyFromSnapshot(store) {
       repoIds.set(r.id, Number(lastInsertRowid));
     }
     const counts = {};
-    for (const table of ['entries', 'status', 'plans', 'tasks', 'task_events']) {
+    for (const table of ['entries', 'status', 'plans', 'tasks', 'task_events', 'task_activity']) {
       const cols = COLUMNS[table];
       const order = cols.includes('id') ? ' ORDER BY id' : '';
       const insert = store.db.prepare(`INSERT INTO main.${table} (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`);

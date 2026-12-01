@@ -514,6 +514,24 @@ class Store {
     });
   }
 
+  // ---- Activity ----
+
+  // Adds one dispatch (validated by lib/activity.mjs) to a plan; returns its id. Rows are never edited.
+  addActivity(planId, { unit, activity, role, round, model, effort, arm }, at = nowIso()) {
+    const { lastInsertRowid } = this.run(
+      'INSERT INTO task_activity (plan_id, task_key, at, activity, role, round, model, effort, arm) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      planId, unit, at, activity, role, round ?? null, model, effort, arm ?? null,
+    );
+    return Number(lastInsertRowid);
+  }
+
+  // The plan's dispatches in the order they were recorded; `unit` keeps one task or phase.
+  activities(planId, { unit } = {}) {
+    return unit === undefined
+      ? this.all('SELECT * FROM task_activity WHERE plan_id = ? ORDER BY id', planId)
+      : this.all('SELECT * FROM task_activity WHERE plan_id = ? AND task_key = ? ORDER BY id', planId, unit);
+  }
+
   // ---- Maintenance ----
 
   // Every row of the repository, tagged by table, the repos row first: [{ table, row }].
@@ -526,6 +544,7 @@ class Store {
     take('plans', this.all('SELECT * FROM plans WHERE repo_id = ? ORDER BY id', repoId));
     take('tasks', this.all('SELECT t.* FROM tasks t JOIN plans p ON p.id = t.plan_id WHERE p.repo_id = ? ORDER BY t.plan_id, t.position', repoId));
     take('task_events', this.all('SELECT e.* FROM task_events e JOIN plans p ON p.id = e.plan_id WHERE p.repo_id = ? ORDER BY e.id', repoId));
+    take('task_activity', this.all('SELECT a.* FROM task_activity a JOIN plans p ON p.id = a.plan_id WHERE p.repo_id = ? ORDER BY a.id', repoId));
     return out;
   }
 
@@ -535,6 +554,7 @@ class Store {
   replaceRows(repoId, fn) {
     return this.tx(() => {
       this.run('INSERT INTO import_guard (active) VALUES (1)');
+      this.run('DELETE FROM task_activity WHERE plan_id IN (SELECT id FROM plans WHERE repo_id = ?)', repoId);
       this.run('DELETE FROM task_events WHERE plan_id IN (SELECT id FROM plans WHERE repo_id = ?)', repoId);
       this.run('DELETE FROM tasks WHERE plan_id IN (SELECT id FROM plans WHERE repo_id = ?)', repoId);
       this.run('DELETE FROM plans WHERE repo_id = ?', repoId);
