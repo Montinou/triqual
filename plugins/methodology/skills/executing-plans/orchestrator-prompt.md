@@ -53,14 +53,6 @@ Subagent (roles:phase-orchestrator):
     `Arm: T<N> <role> <experiment>/<arm> <model> <effort>` in the ledger; on `none`, or when `triqual` is missing or the
     command fails, dispatch unchanged. See Role Dispatch in `methodology:executing-plans`.
 
-    ## Dispatch Records
-
-    In store mode, right after each dispatch run `triqual tasks activity T<N> --activity <what> --role <role>
-    --plan [PLAN_FILE]` (`<what>`: `brief`, `implement`, `safety-review`, `spec-review`, `fix`, `re-review`; a fix round or re-review adds `--round <R>`), adding
-    `--model`, `--effort` and `--arm <experiment>/<arm>` only when the role arm's line passed them on that dispatch. In
-    any other mode record nothing. A failed command is never a stop: write `Skipped: activity record T<N> <what> — <first line
-    of the error>` in the ledger and go on. See Dispatch records in `methodology:executing-plans`.
-
     ## Global Constraints
 
     Binding on every task of the phase, copied verbatim from the plan:

@@ -263,6 +263,7 @@ Each move prints one line, `T<N>: <from> -> <to>`.
 - Give `--model` and `--effort` together (a role arm's values), or neither: the values then come from the `model:` and `effort:` lines of the role's definition in the newest installed `roles` plugin, and the command exits 2 when it finds none. The values are what the caller dispatched with, never read back from a transcript.
 - The row goes into the `task_activity` table (schema V3), is never edited, and is carried by `tracking export`, the daily snapshots and `tracking restore`. The command prints `activity <id>: <unit> <activity> <role> <model>/<effort>`.
 - Outside store mode there is no database: it exits 2 with `activity is recorded in store mode only`.
+- During a plan nobody runs it by hand: the executing-plans scripts record the dispatches they see (`task-close`: implementer, reviewers, fix rounds; `stack.mjs done` and `submit --open`: orchestrator, phase review, seams review). Re-reviews, briefs, phase-level fix rounds and the planner are not seen by a script: record those by hand if they matter.
 
 `triqual tasks activities [--plan ...] [--json]` lists the plan's dispatches, oldest first, as `<time> <unit> <activity> [r<round>] <role> <model>/<effort> [<arm>]`, or as the rows with `--json`. Read-only; exits 2 outside store mode.
 
