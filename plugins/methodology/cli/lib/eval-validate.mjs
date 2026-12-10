@@ -35,6 +35,25 @@ function labeledIds(labels) {
   return out;
 }
 
+// The usability rule of a judge from its confusion counts: >= MIN_PER_CLASS positives and negatives, and both Wilson 90%
+// lower bounds >= MIN_LOWER. -> { positives, negatives, tpr, tnr, tprCI, tnrCI, usable, reason } (reason null when usable).
+export function usability({ tp, fn, tn, fp }) {
+  const positives = tp + fn;
+  const negatives = tn + fp;
+  const tprCI = wilson(tp, positives, Z90);
+  const tnrCI = wilson(tn, negatives, Z90);
+  const lacks = [];
+  if (positives < MIN_PER_CLASS) lacks.push(`positives ${positives} < ${MIN_PER_CLASS}`);
+  if (negatives < MIN_PER_CLASS) lacks.push(`negatives ${negatives} < ${MIN_PER_CLASS}`);
+  if (positives >= MIN_PER_CLASS && tprCI[0] < MIN_LOWER) lacks.push(`TPR lower bound ${tprCI[0].toFixed(3)} < ${MIN_LOWER}`);
+  if (negatives >= MIN_PER_CLASS && tnrCI[0] < MIN_LOWER) lacks.push(`TNR lower bound ${tnrCI[0].toFixed(3)} < ${MIN_LOWER}`);
+  return {
+    positives, negatives,
+    tpr: positives === 0 ? null : tp / positives, tnr: negatives === 0 ? null : tn / negatives, tprCI, tnrCI,
+    usable: lacks.length === 0, reason: lacks.length === 0 ? null : lacks.join('; '),
+  };
+}
+
 // Judge result against the owner's label, over the labeled random-stratum sessions of `split`:
 //   positive = the session carries `category` in `labelCategories` (Map sessionId -> [category]); negative = labeled
 //   without it. A judge `fail` means the failure was found. A session with no judgment under `promptHash` (a judgment
@@ -60,20 +79,7 @@ export function validateCategory({ category, labels, sample, labelCategories, ju
     else if (result === 'pass') tn += 1;
     else fp += 1;
   }
-  const positives = tp + fn;
-  const negatives = tn + fp;
-  const tprCI = wilson(tp, positives, Z90);
-  const tnrCI = wilson(tn, negatives, Z90);
-  const lacks = [];
-  if (positives < MIN_PER_CLASS) lacks.push(`positives ${positives} < ${MIN_PER_CLASS}`);
-  if (negatives < MIN_PER_CLASS) lacks.push(`negatives ${negatives} < ${MIN_PER_CLASS}`);
-  if (positives >= MIN_PER_CLASS && tprCI[0] < MIN_LOWER) lacks.push(`TPR lower bound ${tprCI[0].toFixed(3)} < ${MIN_LOWER}`);
-  if (negatives >= MIN_PER_CLASS && tnrCI[0] < MIN_LOWER) lacks.push(`TNR lower bound ${tnrCI[0].toFixed(3)} < ${MIN_LOWER}`);
-  return {
-    tp, fn, tn, fp, positives, negatives, undecided,
-    tpr: positives === 0 ? null : tp / positives, tnr: negatives === 0 ? null : tn / negatives, tprCI, tnrCI,
-    usable: lacks.length === 0, reason: lacks.length === 0 ? null : lacks.join('; '),
-  };
+  return { tp, fn, tn, fp, undecided, ...usability({ tp, fn, tn, fp }) };
 }
 
 // How many more random-stratum sessions to sample (and label) to reach MIN_PER_CLASS in each class of the test split,
