@@ -3,6 +3,11 @@
 What changed in each plugin, newest first. The plugin version in each entry is the one the release sets in its
 `plugin.json`; the plugins table in the [README](README.md) shows what the marketplace carries now.
 
+## methodology 1.20.0
+
+- methodology: the evals can start from no labels. `triqual eval review propose` no longer requires the taxonomy's examples (at least 3 labeled sessions per category), since proposing is how the first labels are made; `check`, `judge`, `referee`, `rates` and `improve` still require them. The plugin ships `evals/taxonomy.example.json` with one category per shipped judge and code check and no examples: copy it to `<evals>/taxonomy.json`, run `triqual eval review propose --accept`, then fill each category's `examples` with three of the labeled sessions in `label-categories.jsonl` that show it.
+- Update the plugin; nothing to migrate.
+
 ## methodology 1.19.0
 
 - methodology: the dispatch records move out of the model and into the scripts, so the orchestrator and the main session make no `triqual tasks activity` call. In store mode `task-close` records the attempt's implementer (the plan's role; none for a `coordinator` task), each saved safety-reviewer and spec-reviewer output with its round, and each fix round (`review-fixer`, or the task's own `complex-implementer`); `stack.mjs done` records the phase's orchestrator dispatches (one per `Orchestrator: P<n>` ledger line) and its phase review (`Phase review: P<n> clean|fixed`), and `stack.mjs submit --open` the seams review of a plan of several phases. The model and effort are those of the attempt's `Arm:` line for the role, else the role's own settings. A row a script cannot record is a warning on stderr and never fails the command; `task-close` keeps what it recorded in `<workspace>/task-<N>-activity-<attempt>.json`, and `done` and `--open` add only what the store lacks, so a rerun records nothing twice. Not recorded by a script: re-reviews, briefs, phase-level fix rounds and re-reviews, and the planner (`writing-plans` records that one); `triqual tasks activity` still records any of them by hand. The `Dispatch Records` section of the orchestrator prompt and the `Skipped: activity record` ledger line of 1.18.0 are gone.

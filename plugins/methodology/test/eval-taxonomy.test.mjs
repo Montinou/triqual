@@ -108,3 +108,22 @@ test('a ~ pattern without a usable home fails closed: the session is excluded', 
 test('repeated example ids count once toward the 3-example minimum', () => {
   assert.throws(() => load({ categories: [category({ examples: ['s1', 's1', 's2'] })] }), (e) => e instanceof TaxonomyError && /examples/.test(e.message));
 });
+
+test('with examples: false, a category with no examples yet loads (the first labeling round)', () => {
+  const t = loadTaxonomy(write({ categories: [category({ examples: [] })] }), { labels: new Set(), examples: false });
+  assert.deepEqual(t.categories[0].examples, []);
+});
+
+test('with examples: false, examples must still be a list of strings', () => {
+  assert.throws(() => loadTaxonomy(write({ categories: [category({ examples: 'x' })] }), { labels: new Set(), examples: false }), (e) => e instanceof TaxonomyError && /examples/.test(e.message));
+});
+
+test('the shipped taxonomy.example.json loads with examples: false and carries every shipped judge and check', async () => {
+  const { readdirSync } = await import('node:fs');
+  const { CHECKS } = await import('../cli/lib/eval-checks.mjs');
+  const dir = new URL('../evals/', import.meta.url).pathname;
+  const t = loadTaxonomy(join(dir, 'taxonomy.example.json'), { labels: new Set(), examples: false });
+  const judges = readdirSync(join(dir, 'judges')).filter((f) => f.endsWith('.md')).map((f) => f.slice(0, -3)).sort();
+  assert.deepEqual(t.categories.filter((c) => c.check === 'judge').map((c) => c.id).sort(), judges);
+  assert.deepEqual(t.categories.filter((c) => c.check === 'code').map((c) => c.id).sort(), Object.keys(CHECKS).sort());
+});

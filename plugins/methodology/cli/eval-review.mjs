@@ -69,7 +69,8 @@ const USAGE = [
   '      with --paid. --accept then adds a label (review/labels.jsonl) and a category line (label-categories.jsonl)',
   '      for each proposed session that has none there; existing lines are never changed. Needs a sample. A session whose',
   '      text (its kept render in <evals>/review/renders/<id>.txt, else its transcript) is empty is skipped: no model',
-  '      call, not an error, not left; a kept render is read in place of a deleted transcript.',
+  '      call, not an error, not left; a kept render is read in place of a deleted transcript. The examples of the taxonomy',
+  '      are not required here: proposing is how the first labels are made (start from evals/taxonomy.example.json).',
   '      Last line: proposed <n>: <entry> <k>[, ...]; errors <e>; left <m>; empty <k>. Exit 0 when left is 0, else 1.',
   '  triqual eval review --help',
   '',
@@ -205,7 +206,8 @@ export async function main(argv, {
     let chain;
     let paidOnly = false;
     try {
-      taxonomy = loadTaxonomy(join(evals, 'taxonomy.json'), { labels: loadLabelCategories(join(evals, 'label-categories.jsonl')) });
+      // Proposing is how the first labels are made, so the taxonomy's examples are not required yet.
+      taxonomy = loadTaxonomy(join(evals, 'taxonomy.json'), { examples: false });
       prompt = loadReferencePrompt(referencePrompt, taxonomy);
       const loaded = loadChain(authPath(env, home));
       chain = usableChain(loaded, { paid: opts.paid === true });
