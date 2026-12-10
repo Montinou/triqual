@@ -1,9 +1,13 @@
 // Builds the Messages API request body of one slice replay from a role template, a transcript prefix (already converted by
 // lib/eval-slices-messages.mjs) and an arm, and extracts the action (text and tool_use blocks) of a response. Pure: no I/O,
-// no input is mutated, nothing of the transcript is logged. Files: lib/eval-slices-request.mjs. Exports: MAX_TOKENS,
-// buildRequest, actionOf, transcriptCwd. No exit codes (a library). node: built-ins only.
+// no input is mutated, nothing of the transcript is logged. A trailing `[...]` suffix of a model id (`[1m]`) is a Claude Code
+// notation, not an API model name: bareModel strips it, buildRequest sends the bare id and no beta header.
+// Files: lib/eval-slices-request.mjs. Exports: MAX_TOKENS, bareModel, buildRequest, actionOf, transcriptCwd. No exit codes (a library). node: built-ins only.
 
 export const MAX_TOKENS = 16000;
+
+// The model id without a trailing `[...]` suffix.
+export const bareModel = (model) => (typeof model === 'string' ? model.replace(/\[[^\]]*\]$/, '') : model);
 
 const THINKING = new Set(['thinking', 'redacted_thinking']);
 
@@ -26,7 +30,7 @@ function withCache(messages) {
 
 export function buildRequest({ template, messages, cwd, arm }) {
   return {
-    model: arm.model,
+    model: bareModel(arm.model),
     max_tokens: MAX_TOKENS,
     system: withCwd(template.system, cwd),
     tools: template.tools,
