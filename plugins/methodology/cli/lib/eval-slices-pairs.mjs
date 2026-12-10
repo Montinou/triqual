@@ -1,9 +1,10 @@
 // Pairs the arm results of the slice replay with their same-sample control results and decides the pairs that need no
 // judge. `pairsOf` builds the Pair objects of the plan's Shared Contracts; `codeCheck` returns 'same' when both turns
-// normalize to the same action, else null (the pair goes to the judge; the code check never says 'worse').
+// normalize to the same action (and, when neither turn calls a tool, say the same text), else null (the pair goes to
+// the judge; the code check never says 'worse').
 // Files: this module and test/eval-slices-pairs.test.mjs; it reads and writes nothing itself. node: built-ins only.
 import { isDeepStrictEqual } from 'node:util';
-import { normalizeAction } from './eval-slices-action.mjs';
+import { normalizeAction, turnText } from './eval-slices-action.mjs';
 import { unitKey } from './eval-slices-units.mjs';
 
 // One pair per non-control result row whose `control` row of the same slice and sample exists and whose slice has a
@@ -22,6 +23,13 @@ export const pairsOf = (results, cases) => {
   return pairs;
 };
 
-// 'same' when both turns normalize to the same { tool, target, verdict } for the pair's kind, else null.
-export const codeCheck = (pair) =>
-  isDeepStrictEqual(normalizeAction(pair.a.action, pair.kind), normalizeAction(pair.b.action, pair.kind)) ? 'same' : null;
+const hasToolUse = (turn) => Array.isArray(turn) && turn.some((b) => b?.type === 'tool_use');
+const flatText = (turn) => turnText(turn).replace(/\s+/g, ' ').trim();
+
+// 'same' when both turns normalize to the same { tool, target, verdict } for the pair's kind, else null. Two turns
+// without a tool_use always normalize alike, so they are 'same' only when their text matches up to whitespace too.
+export const codeCheck = (pair) => {
+  if (!isDeepStrictEqual(normalizeAction(pair.a.action, pair.kind), normalizeAction(pair.b.action, pair.kind))) return null;
+  if (!hasToolUse(pair.a.action) && !hasToolUse(pair.b.action) && flatText(pair.a.action) !== flatText(pair.b.action)) return null;
+  return 'same';
+};

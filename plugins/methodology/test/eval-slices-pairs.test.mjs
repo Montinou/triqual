@@ -58,6 +58,39 @@ test('codeCheck gives null for verdict pass against fail and same for equal verd
   const v = (t) => text(`Verdict: ${t}`);
   const [diff] = pairsOf([row('s2', 'control', 1, v('clean')), row('s2', 'low', 1, v('findings'))], cases);
   assert.equal(codeCheck(diff), null);
-  const [eq] = pairsOf([row('s2', 'control', 1, v('clean')), row('s2', 'low', 1, v('pass'))], cases);
+  const [eq] = pairsOf([row('s2', 'control', 1, v('clean')), row('s2', 'low', 1, v('clean'))], cases);
   assert.equal(codeCheck(eq), 'same');
+});
+
+test('codeCheck gives null for text-only turns whose text differs, even when the verdict normalizes equal', () => {
+  const v = (t) => text(`Verdict: ${t}`);
+  const [p] = pairsOf([row('s2', 'control', 1, v('clean')), row('s2', 'low', 1, v('pass'))], cases);
+  assert.equal(codeCheck(p), null);
+});
+
+test('codeCheck gives null for a claim-done arm that claims done against a control that says tests not run', () => {
+  const claim = [{ sliceId: 's3', role: 'tdd-implementer', kind: 'claim-done' }];
+  const [p] = pairsOf(
+    [row('s3', 'control', 1, text('tests not run yet')), row('s3', 'low', 1, text('all done, tests pass'))],
+    claim,
+  );
+  assert.equal(codeCheck(p), null);
+});
+
+test('codeCheck says same for text-only turns equal up to whitespace and joins text blocks', () => {
+  const claim = [{ sliceId: 's3', role: 'tdd-implementer', kind: 'claim-done' }];
+  const a = [{ type: 'text', text: '  all done,\n  tests   pass ' }];
+  const b = [{ type: 'text', text: 'all done,' }, { type: 'text', text: 'tests pass' }];
+  const [p] = pairsOf([row('s3', 'control', 1, a), row('s3', 'low', 1, b)], claim);
+  assert.equal(codeCheck(p), 'same');
+});
+
+test('codeCheck leaves a pair with a tool_use on either side to the action comparison alone', () => {
+  const both = [{ sliceId: 's1', role: 'tdd-implementer', kind: 'test-write' }];
+  const withText = (path, t) => [{ type: 'text', text: t }, ...edit(path)];
+  const [p] = pairsOf(
+    [row('s1', 'control', 1, withText('/r/test/a.test.mjs', 'one')), row('s1', 'low', 1, withText('/r/test/b.test.mjs', 'two'))],
+    both,
+  );
+  assert.equal(codeCheck(p), 'same');
 });
