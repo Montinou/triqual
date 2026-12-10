@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { Z90, bootstrapMeanPaired, bootstrapMedian, bootstrapMedianDiff, median, mulberry32, newcombe, quantile, requiredN, wilson } from '../cli/lib/eval-stats.mjs';
+import { Z90, bootstrapMeanPaired, bootstrapMedian, bootstrapMedianDiff, median, mulberry32, newcombe, quantile, requiredN, roganGladen, correctedRate, wilson } from '../cli/lib/eval-stats.mjs';
 
 const near = (a, b, msg) => assert.equal(a.toFixed(4), b.toFixed(4), msg);
 const Z95 = 1.959963984540054;
@@ -115,4 +115,38 @@ test('bootstrapMeanPaired is seeded and brackets the mean', () => {
   assert.deepEqual(a, bootstrapMeanPaired(diffs, { seed: 1 }));
   near(a.mean, 0.2);
   assert.ok(a.lower <= 0.2 && a.upper >= 0.2 && a.lower < a.upper);
+});
+
+test('roganGladen corrects an observed rate for the judge tpr and tnr', () => {
+  // (0.2 + 0.9 - 1) / (0.9 + 0.9 - 1) = 0.125; binary floating point gives 0.1250000000000001, so compare within 1e-12.
+  assert.ok(Math.abs(roganGladen(0.2, 0.9, 0.9) - 0.125) < 1e-12);
+});
+
+test('roganGladen clamps to [0, 1]', () => {
+  assert.equal(roganGladen(0.05, 0.9, 0.95), 0);
+  assert.equal(roganGladen(1, 0.6, 0.6), 1);
+});
+
+test('roganGladen is null when tpr + tnr - 1 <= 0', () => {
+  assert.equal(roganGladen(0.3, 0.5, 0.5), null);
+  assert.equal(roganGladen(0.3, 0.4, 0.5), null);
+});
+
+test('correctedRate with a perfect judge is the raw rate and its Wilson interval', () => {
+  const r = correctedRate(2, 40, 1, 1);
+  assert.equal(r.raw, 2 / 40);
+  assert.ok(Math.abs(r.rate - 0.05) < 1e-12);
+  assert.ok(Math.abs(r.ci[1] - 0.1403) < 5e-5);
+});
+
+test('correctedRate corrects both Wilson bounds the same way', () => {
+  const r = correctedRate(2, 40, 0.9, 0.9);
+  const [lo, hi] = wilson(2, 40);
+  assert.deepEqual(r.ci, [roganGladen(lo, 0.9, 0.9), roganGladen(hi, 0.9, 0.9)]);
+  assert.equal(r.rate, roganGladen(2 / 40, 0.9, 0.9));
+});
+
+test('correctedRate is null without trials or with an uninformative judge', () => {
+  assert.equal(correctedRate(0, 0, 0.9, 0.9), null);
+  assert.equal(correctedRate(2, 40, 0.5, 0.5), null);
 });

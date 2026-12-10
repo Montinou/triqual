@@ -1,4 +1,5 @@
-// The statistics of the evals: the Wilson score interval and the seeded PRNG. node: built-ins only (none needed).
+// The statistics of the evals: the Wilson score interval, the Rogan-Gladen correction of a rate for the judge's error and the
+// seeded PRNG. node: built-ins only (none needed).
 
 // The two-sided 90% quantile of the standard normal: the default z of every interval of the evals.
 export const Z90 = 1.6448536269514722;
@@ -14,6 +15,25 @@ export function wilson(k, n, z = Z90) {
   const half = (z * Math.sqrt((p * (1 - p)) / n + z2 / (4 * n * n))) / denom;
   // The bounds are exact at the ends (no success: lower 0; every trial a success: upper 1), where rounding would miss them.
   return [k === 0 ? 0 : Math.max(0, centre - half), k === n ? 1 : Math.min(1, centre + half)];
+}
+
+// The Rogan-Gladen estimate of the true rate from an observed rate `p`, given the judge's true-positive rate `tpr` and
+// true-negative rate `tnr`: (p + tnr - 1) / (tpr + tnr - 1), clamped to [0, 1]. A judge no better than chance
+// (tpr + tnr - 1 <= 0) cannot be corrected: null.
+export function roganGladen(p, tpr, tnr) {
+  const j = tpr + tnr - 1;
+  if (j <= 0) return null;
+  return Math.min(1, Math.max(0, (p + tnr - 1) / j));
+}
+
+// The corrected rate of k positives in n judged pairs: { raw: k / n, rate: the corrected rate, ci: [lower, upper] } where
+// each Wilson bound is corrected the same way; null when n is 0 or the judge cannot be corrected.
+export function correctedRate(k, n, tpr, tnr, z = Z90) {
+  if (n === 0) return null;
+  const rate = roganGladen(k / n, tpr, tnr);
+  if (rate === null) return null;
+  const [lower, upper] = wilson(k, n, z);
+  return { raw: k / n, rate, ci: [roganGladen(lower, tpr, tnr), roganGladen(upper, tpr, tnr)] };
 }
 
 // A seeded PRNG in [0, 1): the same seed gives the same sequence.
