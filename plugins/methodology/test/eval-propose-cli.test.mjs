@@ -208,3 +208,16 @@ test('an unknown flag exits 2, --accept takes no value, and --help lists propose
     assert.match(hp.out, /propose/);
   } finally { rmSync(f.base, { recursive: true, force: true }); }
 });
+
+test('propose runs on a taxonomy whose examples are not labeled yet (the first labeling round)', async () => {
+  const f = fixture();
+  try {
+    rmSync(join(f.evals, 'label-categories.jsonl'));
+    writeFileSync(join(f.evals, 'taxonomy.json'), JSON.stringify({ ...TAXONOMY, categories: TAXONOMY.categories.map((c) => ({ ...c, examples: [] })) }));
+    const { spawn } = stub();
+    const r = await run(f, ['propose', '--accept'], { spawn });
+    assert.equal(r.code, 0, r.err);
+    assert.equal(lastLine(r.out), 'proposed 2: pro 2; errors 0; left 0; empty 0');
+    assert.equal(lines(join(f.evals, 'label-categories.jsonl')).length, 2);
+  } finally { rmSync(f.base, { recursive: true, force: true }); }
+});

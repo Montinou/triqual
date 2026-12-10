@@ -16,7 +16,8 @@ const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
 
 // Reads and validates `file`: { judgeExclude?: string[], categories: [{ id, name, definition, examples, check }] }.
 // `labels` is the labeled session ids (a Set, a Map keyed by id or an array); every example must be one of them.
-export function loadTaxonomy(file, { labels } = {}) {
+// `examples: false` skips both example rules (still a list of strings): the first labeling round, before any label exists.
+export function loadTaxonomy(file, { labels, examples = true } = {}) {
   let doc;
   try { doc = JSON.parse(readFileSync(file, 'utf8')); } catch { throw new TaxonomyError('taxonomy file: unreadable or not JSON'); }
   if (!isObject(doc)) throw new TaxonomyError('taxonomy file: not an object');
@@ -34,8 +35,9 @@ export function loadTaxonomy(file, { labels } = {}) {
     if (!nonEmptyString(c.name)) throw new TaxonomyError(`${at}.name: must be a non-empty string`);
     if (!nonEmptyString(c.definition)) throw new TaxonomyError(`${at}.definition: must be a non-empty string`);
     if (!CHECKS.has(c.check)) throw new TaxonomyError(`${at}.check: must be "code" or "judge"`);
-    if (!Array.isArray(c.examples) || new Set(c.examples).size < MIN_EXAMPLES) throw new TaxonomyError(`${at}.examples: needs at least ${MIN_EXAMPLES}`);
-    if (!c.examples.every((e) => typeof e === 'string' && labeled.has(e))) throw new TaxonomyError(`${at}.examples: every example must be a labeled session id`);
+    if (!Array.isArray(c.examples) || !c.examples.every((e) => typeof e === 'string')) throw new TaxonomyError(`${at}.examples: must be a list of session ids`);
+    if (examples && new Set(c.examples).size < MIN_EXAMPLES) throw new TaxonomyError(`${at}.examples: needs at least ${MIN_EXAMPLES}`);
+    if (examples && !c.examples.every((e) => labeled.has(e))) throw new TaxonomyError(`${at}.examples: every example must be a labeled session id`);
     return { id: c.id, name: c.name, definition: c.definition, examples: [...c.examples], check: c.check };
   });
   return { categories, judgeExclude: [...judgeExclude] };
