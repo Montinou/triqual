@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import http from 'node:http';
-import { sessionView, startServer } from '../cli/lib/eval-serve.mjs';
+import { sessionView, startServer, startGuarded, pageShell, BASE_CSS, escapeHtml } from '../cli/lib/eval-serve.mjs';
 
 const AUTH = 'test-auth-0123456789';
 const HOSTILE = '<script>alert(1)</script> "quoted" </textarea>';
@@ -294,4 +294,54 @@ test('the served page is readable in the light and in the dark colour scheme', a
     assert.equal(val('html', 'color-scheme'), scheme === 'dark' ? 'dark' : 'light', `${scheme}: form controls follow the scheme`);
   }
   assert.ok(luminance(get('.msg', 'background')) < 0.2, 'dark: .msg background is dark');
+});
+
+test('startGuarded: Host, Origin and token guard every route', async () => {
+  const seen = [];
+  const g = await startGuarded({
+    port: 0,
+    token: AUTH,
+    routes: ({ method, path, req, res, send }) => {
+      seen.push(`${method} ${path}`);
+      if (method === 'GET' && path === '/x') { send.page(res, 200, (nonce) => pageShell(nonce, `<p>${escapeHtml('<hi>')}</p>`)); return; }
+      if (method === 'POST' && path === '/y') { send.readBody(req, res, (text) => send.json(res, 200, { got: text })); return; }
+      send.json(res, 404, { error: 'not found' });
+    },
+  });
+  servers.push(g);
+  const port = Number(new URL(g.url).port);
+  assert.equal(g.address().address, '127.0.0.1');
+  assert.ok(BASE_CSS.length > 0);
+
+  // GET /x passes the guard and carries a nonce'd CSP the page's inline style uses
+  const ok = await fetch(`${g.url}x`);
+  assert.equal(ok.status, 200);
+  const nonce = /script-src 'nonce-([^']+)'/.exec(ok.headers.get('content-security-policy'))?.[1];
+  assert.ok(nonce && nonce.length >= 16, 'a nonce in the CSP');
+  const html = await ok.text();
+  assert.ok(html.includes(`<style nonce="${nonce}">`));
+  assert.ok(html.includes('&lt;hi&gt;'));
+
+  // a foreign Host never reaches the routes
+  const before = seen.length;
+  assert.equal((await rawRequest(port, { path: '/x', headers: { host: 'evil.example' } })).status, 403);
+  assert.equal(seen.length, before);
+
+  // a POST with a foreign Origin, or without / with a wrong token, is refused before the routes
+  const postY = (headers) => fetch(`${g.url}y`, { method: 'POST', headers, body: 'hello' });
+  assert.equal((await postY({ origin: 'https://evil.example', 'x-triqual-token': AUTH })).status, 403);
+  assert.equal((await postY({})).status, 403);
+  assert.equal((await postY({ 'x-triqual-token': 'wrong' })).status, 403);
+  assert.equal(seen.length, before);
+
+  // a valid POST reaches the route, which reads the size-limited body
+  const good = await postY({ 'x-triqual-token': AUTH });
+  assert.equal(good.status, 200);
+  assert.deepEqual(await good.json(), { got: 'hello' });
+  const big = await fetch(`${g.url}y`, { method: 'POST', headers: { 'x-triqual-token': AUTH }, body: 'x'.repeat(20 * 1024) });
+  assert.equal(big.status, 413);
+});
+
+test('startGuarded needs a token', async () => {
+  await assert.rejects(() => startGuarded({ port: 0, token: '', routes: () => {} }), /token/);
 });
