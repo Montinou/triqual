@@ -17,7 +17,7 @@ const V1 = '2.1.100';
 const V2 = '2.1.200';
 const SHA = 'a'.repeat(40);
 const ROLE_FILE = `---\nname: ${ROLE}\nmodel: sonnet\neffort: high\n---\nbody\n`;
-const ROWS = [{ role: ROLE, task_key: 'T1', at: '2026-11-20T09:00:00Z', effort: 'low' }];
+const ROWS = [{ role: ROLE, task_key: 'T1', at: '2026-11-20T11:00:00Z', effort: 'low' }];
 const TEMPLATE = (ccVersion) => ({ v: 1, ccVersion, role: ROLE, system: 'You are the role.', tools: [{ name: 'Read', input_schema: { type: 'object' } }], capturedAt: '2026-11-01T00:00:00Z' });
 
 const text = (t) => ({ type: 'text', text: t });
@@ -310,4 +310,26 @@ test('main exits 2 on usage errors and 1 on an unreadable root or a write failur
 test('SUMMARY describes the command', () => {
   assert.equal(typeof SUMMARY, 'string');
   assert.ok(SUMMARY.length > 0);
+});
+
+test('a retried task reads each dispatch its own activity row: after the dispatch, before the next of the same role and task', () => {
+  const f = fixture();
+  try {
+    const sub = (id) => join(f.root, 'proj', 'sess', 'subagents', `agent-${id}.jsonl`);
+    writeLines(sub('abc7'), subagent({ version: V1, at: '2026-11-20T10:30:00Z' }));
+    const main = join(f.root, 'proj', 'sess.jsonl');
+    // the second attempt of T1 at 10:07; the rows are recorded when each attempt closes
+    writeLines(main, [...readFileSync(main, 'utf8').split('\n').filter((l) => l !== ''), ...dispatchLines(7, { id: 'toolu_g', task: 'T1', agentId: 'abc7' })]);
+    const rows = [
+      { role: ROLE, task_key: 'T1', at: '2026-11-20T10:05:00Z', effort: 'low' },
+      { role: ROLE, task_key: 'T1', at: '2026-11-20T10:20:00Z', effort: 'xhigh' },
+    ];
+    const spawn = () => ({ code: 0, stdout: JSON.stringify(rows) });
+    const effortOf = (d) => originalEffort({ ...d, checkout: f.checkout, spawn, git: f.git });
+    harvest(f, { effortOf });
+    assert.equal(readCase(f.paths, 'aaa1-claim-done').original.effort, 'low');
+    assert.equal(readCase(f.paths, 'abc7-claim-done').original.effort, 'xhigh');
+  } finally {
+    f.cleanup();
+  }
 });

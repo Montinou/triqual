@@ -74,8 +74,23 @@ function writeCase(file, slice) {
   writeAtomic(file, `${JSON.stringify(slice)}\n`);
 }
 
+// The time of the next dispatch after `d` of the same plan and task (the dispatches are of one role), else null.
+function nextDispatchAt(dispatches, d, plan, task) {
+  if (plan === null || task === null) return null;
+  const from = Date.parse(d.dispatchedAt);
+  let next = null;
+  for (const e of dispatches) {
+    const t = Date.parse(e.dispatchedAt);
+    if (t <= from || (next !== null && t >= next)) continue;
+    if (typeof e.prompt !== 'string' || typeof e.description !== 'string') continue;
+    if (planOf(e.prompt) === plan && taskOf(e.description) === task) next = t;
+  }
+  return next === null ? null : new Date(next).toISOString();
+}
+
 // Harvests the slices of `role` from the dispatches under `root` (at or after `since`). `paths` is slicesPaths(env, home);
-// `effortOf({ plan, task, dispatchedAt, role, firstAt }) -> { effort } | null` is asked once per dispatch, only when a slice needs it.
+// `effortOf({ plan, task, dispatchedAt, until, role, firstAt }) -> { effort } | null` is asked once per dispatch, only when a slice needs
+// it; `until` is the time of the next dispatch of the same role, plan and task (a retry), or null.
 // Returns { transcripts (dispatches with a readable subagent transcript), byKind (written and existing slices per kind),
 // excluded (per reason), written, existing, skippedLines (malformed transcript lines) }.
 export function harvestRole({ role, root, since, paths, effortOf }) {
@@ -90,7 +105,8 @@ export function harvestRole({ role, root, since, paths, effortOf }) {
   };
   const agents = new Set();
   let casesReady = false;
-  for (const d of findDispatches(root, role, { since })) {
+  const dispatches = findDispatches(root, role, { since });
+  for (const d of dispatches) {
     const agentId = d.subagentFile === null ? null : TRANSCRIPT_FILE.exec(basename(d.subagentFile))?.[1] ?? null;
     const t = agentId === null ? null : readTranscript(d.subagentFile);
     if (t === null) { result.excluded['no-transcript'] += 1; continue; }
@@ -114,10 +130,13 @@ export function harvestRole({ role, root, since, paths, effortOf }) {
       if (effort === undefined) {
         let found = null;
         try {
+          const plan = typeof d.prompt === 'string' ? planOf(d.prompt) : null;
+          const task = typeof d.description === 'string' ? taskOf(d.description) : null;
           found = effortOf({
-            plan: typeof d.prompt === 'string' ? planOf(d.prompt) : null,
-            task: typeof d.description === 'string' ? taskOf(d.description) : null,
+            plan,
+            task,
             dispatchedAt: d.dispatchedAt,
+            until: nextDispatchAt(dispatches, d, plan, task),
             role,
             firstAt: t.firstAt ?? d.dispatchedAt,
           });

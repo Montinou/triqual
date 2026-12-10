@@ -29,24 +29,38 @@ function fakeGit(map) {
   return git;
 }
 
+// Rows are written after the dispatch they describe (task-close and stack `done` record them when the task or phase closes).
+// Two attempts of T1: dispatched 10-02 and 10-04; the rows land at 10-03 (first attempt) and 10-05 (second attempt).
 const rows = [
-  { role: ROLE, task_key: 'task-1', at: '2026-10-01T00:00:00Z', effort: 'low' },
-  { role: ROLE, task_key: 'task-1', at: '2026-10-02T00:00:00Z', effort: 'medium' },
-  { role: ROLE, task_key: 'task-2', at: '2026-10-02T12:00:00Z', effort: 'max' },
-  { role: 'spec-reviewer', task_key: 'task-1', at: '2026-10-02T12:00:00Z', effort: 'xhigh' },
-  { role: ROLE, task_key: 'task-1', at: '2026-10-05T00:00:00Z', effort: 'xhigh' },
+  { role: ROLE, task_key: 'T1', at: '2026-10-01T00:00:00Z', effort: 'low' },
+  { role: ROLE, task_key: 'T1', at: '2026-10-03T00:00:00Z', effort: 'medium' },
+  { role: ROLE, task_key: 'T2', at: '2026-10-03T12:00:00Z', effort: 'max' },
+  { role: 'spec-reviewer', task_key: 'T1', at: '2026-10-03T12:00:00Z', effort: 'xhigh' },
+  { role: ROLE, task_key: 'T1', at: '2026-10-05T00:00:00Z', effort: 'xhigh' },
 ];
 
-test('activityEffort takes the latest matching row at or before the dispatch', () => {
-  assert.equal(activityEffort({ rows, role: ROLE, task: 'task-1', at: '2026-10-03T00:00:00Z' }), 'medium');
-  assert.equal(activityEffort({ rows, role: ROLE, task: 'task-1', at: '2026-10-02T00:00:00Z' }), 'medium');
+test('activityEffort uses a row recorded after the dispatch', () => {
+  assert.equal(activityEffort({ rows, role: ROLE, task: 'T2', at: '2026-10-02T00:00:00Z' }), 'max');
+  assert.equal(activityEffort({ rows: rows.slice(0, 2), role: ROLE, task: 'T1', at: '2026-10-02T00:00:00Z' }), 'medium');
 });
 
-test('activityEffort ignores other tasks, other roles and later rows', () => {
-  assert.equal(activityEffort({ rows, role: ROLE, task: 'task-1', at: '2026-09-01T00:00:00Z' }), null);
-  assert.equal(activityEffort({ rows, role: ROLE, task: 'task-3', at: '2026-12-01T00:00:00Z' }), null);
-  assert.equal(activityEffort({ rows, role: 'nobody', task: 'task-1', at: '2026-12-01T00:00:00Z' }), null);
-  assert.equal(activityEffort({ rows: 'nope', role: ROLE, task: 'task-1', at: '2026-12-01T00:00:00Z' }), null);
+test('activityEffort of a retried attempt reads the row between its dispatch and the next dispatch of the same role and task', () => {
+  const first = { rows, role: ROLE, task: 'T1', at: '2026-10-02T00:00:00Z', until: '2026-10-04T00:00:00Z' };
+  assert.equal(activityEffort(first), 'medium');
+  assert.equal(activityEffort({ rows, role: ROLE, task: 'T1', at: '2026-10-04T00:00:00Z' }), 'xhigh');
+  // with no later dispatch the latest row after the dispatch wins
+  assert.equal(activityEffort({ rows, role: ROLE, task: 'T1', at: '2026-10-02T00:00:00Z' }), 'xhigh');
+  // a row stamped at the next dispatch's instant belongs to that dispatch
+  const edge = [{ role: ROLE, task_key: 'T1', at: '2026-10-04T00:00:00Z', effort: 'high' }];
+  assert.equal(activityEffort({ ...first, rows: edge }), null);
+});
+
+test('activityEffort ignores rows before the dispatch, other tasks, other roles and bad input', () => {
+  assert.equal(activityEffort({ rows, role: ROLE, task: 'T1', at: '2026-12-01T00:00:00Z' }), null);
+  assert.equal(activityEffort({ rows, role: ROLE, task: 'T3', at: '2026-09-01T00:00:00Z' }), null);
+  assert.equal(activityEffort({ rows, role: 'nobody', task: 'T1', at: '2026-09-01T00:00:00Z' }), null);
+  assert.equal(activityEffort({ rows: 'nope', role: ROLE, task: 'T1', at: '2026-09-01T00:00:00Z' }), null);
+  assert.equal(activityEffort({ rows, role: ROLE, task: 'T1', at: 'garbage' }), null);
 });
 
 test('loadActivities runs triqual tasks activities and parses the JSON array', () => {
@@ -85,7 +99,7 @@ test('originalEffort: the activity row wins over the role file', () => {
   const git = fakeGit({ [LOG_KEY]: SHA, [SHOW_KEY]: ROLE_FILE });
   const spawn = () => ({ code: 0, stdout: JSON.stringify(rows) });
   const got = originalEffort({
-    plan: '/p/plan.md', task: 'task-1', dispatchedAt: '2026-10-03T00:00:00Z', role: ROLE, firstAt: BEFORE,
+    plan: '/p/plan.md', task: 'T1', dispatchedAt: '2026-10-02T00:00:00Z', until: '2026-10-04T00:00:00Z', role: ROLE, firstAt: BEFORE,
     checkout: '/co', spawn, git,
   });
   assert.deepEqual(got, { effort: 'medium', source: 'activity' });
@@ -96,7 +110,7 @@ test('originalEffort: with no rows the role file at the commit before firstAt gi
   const git = fakeGit({ [LOG_KEY]: SHA, [SHOW_KEY]: ROLE_FILE });
   const spawn = () => ({ code: 1, stdout: '' });
   const got = originalEffort({
-    plan: '/p/plan.md', task: 'task-1', dispatchedAt: '2026-10-03T00:00:00Z', role: ROLE, firstAt: BEFORE,
+    plan: '/p/plan.md', task: 'T1', dispatchedAt: '2026-10-03T00:00:00Z', role: ROLE, firstAt: BEFORE,
     checkout: '/co', spawn, git,
   });
   assert.deepEqual(got, { effort: 'high', source: 'role-file' });
@@ -107,7 +121,7 @@ test('originalEffort: no plan skips the activities; nothing found is null', () =
   const spawn = () => { spawned += 1; return { code: 0, stdout: '[]' }; };
   const git = fakeGit({ [LOG_KEY]: '' });
   const got = originalEffort({
-    plan: null, task: 'task-1', dispatchedAt: BEFORE, role: ROLE, firstAt: BEFORE, checkout: '/co', spawn, git,
+    plan: null, task: 'T1', dispatchedAt: BEFORE, role: ROLE, firstAt: BEFORE, checkout: '/co', spawn, git,
   });
   assert.equal(got, null);
   assert.equal(spawned, 0);
