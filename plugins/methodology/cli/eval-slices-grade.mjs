@@ -21,15 +21,16 @@
 import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { callMessages, apiChain } from './lib/eval-api.mjs';
+import { apiChain } from './lib/eval-api.mjs';
 import { appendPrivate } from './lib/eval-ask.mjs';
-import { ChainExhausted, LIMIT_NOTE, PAID_NOTE, authPath, loadChain, usableChain, withChain } from './lib/eval-auth.mjs';
+import { ChainExhausted, LIMIT_NOTE, PAID_NOTE, authPath, loadChain, usableChain } from './lib/eval-auth.mjs';
 import { CHARS_PER_TOKEN, EST_JUDGE_OUTPUT_TOKENS, EST_JUDGE_TURN_CHARS, priceUsage } from './lib/eval-slices-budget.mjs';
 import { readCases, tailOf, uniqueResults } from './lib/eval-slices-cases.mjs';
 import { loadSliceJudge, judgePair } from './lib/eval-slices-judge.mjs';
 import { codeCheck, pairsOf } from './lib/eval-slices-pairs.mjs';
 import { slicesPaths } from './lib/eval-slices-paths.mjs';
 import { runUnits, unitKey } from './lib/eval-slices-units.mjs';
+import { clip, finite, judgeCaller, verdictRow } from './lib/eval-slices-verdicts.mjs';
 import { mulberry32 } from './lib/eval-stats.mjs';
 import { readJsonl } from './lib/eval-store.mjs';
 
@@ -54,10 +55,7 @@ const USAGE = [
   '',
 ].join('\n');
 
-const clip = (s) => (s.length > 40 ? `${s.slice(0, 40)}...` : s);
 const usd = (x) => String(Number(x.toFixed(4)));
-const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
-const finite = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
 
 const VALUE_FLAGS = ['budget', 'concurrency', 'seed'];
 
@@ -93,10 +91,6 @@ function numbers(opts) {
   }
   return out;
 }
-
-const rowOf = (pair, fields, at) => ({
-  pairId: pair.pairId, sliceId: pair.sliceId, role: pair.role, kind: pair.kind, arm: pair.arm, sample: pair.sample, ...fields, at,
-});
 
 export async function main(argv, deps = {}) {
   const { env = process.env, stdout = process.stdout, stderr = process.stderr, fetch = globalThis.fetch, sleep, now = () => new Date() } = deps;
@@ -143,7 +137,7 @@ export async function main(argv, deps = {}) {
   try {
     for (const p of ungraded) {
       if (codeCheck(p) === 'same') {
-        const row = rowOf(p, { decidedBy: 'code', verdict: 'same', newDefect: false, promptHash: null, model: null, usd: 0 }, now().toISOString());
+        const row = verdictRow(p, { decidedBy: 'code', verdict: 'same', newDefect: false, promptHash: null, model: null, usd: 0 }, now().toISOString());
         appendPrivate(paths.verdicts, row);
         graded.set(p.pairId, row);
       } else toJudge.push(p);
@@ -186,24 +180,7 @@ export async function main(argv, deps = {}) {
   const swaps = new Map(toJudge.map((p) => [p.pairId, rand() < 0.5]));
   say(`seed ${seed}`);
 
-  const runner = withChain(usable, (request, entry) => callMessages(request, entry, { fetch, home, sleep }));
-  // Every priced response counts: a response without usage is charged at the estimate for its call.
-  const priceOf = (request, response) => {
-    const u = response?.usage;
-    const chars = JSON.stringify(request.messages).length;
-    const usage = isObject(u) ? u : { input_tokens: chars / CHARS_PER_TOKEN, output_tokens: EST_JUDGE_OUTPUT_TOKENS };
-    const cost = priceUsage(usage, judge.model);
-    return Number.isFinite(cost) ? Math.max(0, cost) : 0;
-  };
-  const call = async (request) => {
-    let res;
-    try { res = (await runner.run(request)).result; } catch (err) {
-      if (err instanceof ChainExhausted) return { limit: true };
-      throw err;
-    }
-    if (res?.response === undefined) return { error: typeof res?.error === 'string' ? res.error : 'judge call failed' };
-    return { response: res.response, usd: priceOf(request, res.response) };
-  };
+  const call = judgeCaller({ usable, judge, fetch, home, sleep });
 
   // Every outcome is handed to runUnits as a response, so its usd is priced and counted against the budget, errors and limits included.
   const attempt = async (pair) => {
@@ -220,7 +197,7 @@ export async function main(argv, deps = {}) {
       reasons.add(clip(String(outcome.error)));
       return;
     }
-    const row = rowOf(pair, {
+    const row = verdictRow(pair, {
       decidedBy: 'judge', verdict: outcome.verdict, newDefect: outcome.newDefect, promptHash: judge.hash, model: judge.model, usd: finite(outcome.usd),
     }, now().toISOString());
     appendPrivate(paths.verdicts, row);
