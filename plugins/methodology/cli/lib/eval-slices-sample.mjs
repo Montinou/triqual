@@ -5,6 +5,7 @@
 import { readFileSync } from 'node:fs';
 import { EFFORTS } from './role-eval.mjs';
 import { mulberry32 } from './eval-stats.mjs';
+import { bareModel } from './eval-slices-request.mjs';
 
 export class ArmsError extends Error {
   constructor(message) {
@@ -62,10 +63,11 @@ export function armUnits(arms, k) {
   return units;
 }
 
-// Whether the case was recorded at the control arm's model and effort.
+// Whether the case was recorded at the control arm's model and effort; a trailing `[...]` suffix (`[1m]`) of either model is ignored,
+// because the request sends the bare id.
 export function matchesControl(sliceCase, arms) {
   const o = sliceCase?.original;
-  return Boolean(o) && o.model === arms.control.model && o.effort === arms.control.effort;
+  return Boolean(o) && bareModel(o.model) === bareModel(arms.control.model) && o.effort === arms.control.effort;
 }
 
 // Up to perKind cases of each kind: a seeded Fisher-Yates shuffle of the cases sorted by sliceId, then the first perKind.

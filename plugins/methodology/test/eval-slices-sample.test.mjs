@@ -87,3 +87,13 @@ test('matchesControl is false for a case recorded at another model or effort', (
   assert.equal(matchesControl({ original: { model: 'opus', effort: 'high' } }, arms), false);
   assert.equal(matchesControl({}, arms), false);
 });
+
+test('matchesControl compares models without a trailing [..] suffix', () => {
+  const id = 'claude-sonnet-5-5';
+  const long = { original: { model: `${id}[1m]`, effort: 'high' } };
+  assert.equal(matchesControl(long, { control: { model: `${id}[1m]`, effort: 'high' } }), true);
+  assert.equal(matchesControl(long, { control: { model: id, effort: 'high' } }), true);
+  assert.equal(matchesControl({ original: { model: id, effort: 'high' } }, { control: { model: `${id}[1m]`, effort: 'high' } }), true);
+  assert.equal(matchesControl(long, { control: { model: 'claude-opus-5-5[1m]', effort: 'high' } }), false);
+  assert.equal(matchesControl(long, { control: { model: `${id}[1m]`, effort: 'low' } }), false);
+});

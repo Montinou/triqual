@@ -2,6 +2,8 @@
 // [--dry-run]`: replays a seeded sample of the slice cases of role <R> (cli/eval-slices-harvest.mjs) once per arm and sample, through
 // the Messages API with the credential chain, under a budget, and appends one row per finished unit to <evals>/slices/results.jsonl:
 // { sliceId, arm, sample, action, usage, usd, at } (mode 0600; a torn last line is skipped on read and the next row starts a fresh line).
+// --budget bounds THIS invocation only: a rerun starts its spending at 0 (the round cap is enforced by `slices round`, which passes the
+// budget left). Every run prints `recorded usd <x>`, the usd already recorded for the sampled units, before it starts.
 // Units already in results.jsonl are skipped, so a rerun redoes only what is missing; slices with some but not all of their units
 // recorded are sampled first (per kind), so a rerun without --seed finishes them before it starts new slices. The run calls the paid API, so it refuses to start
 // without --paid; only chain entries with an API key or token are used (`skipped oauth <n>` counts the others). A case is excluded, and
@@ -46,6 +48,7 @@ const USAGE = [
   '      arm also runs as control-b) and appends one row per finished unit to <evals dir>/slices/results.jsonl. Units already there are skipped.',
   '      The run calls the paid API, so it needs --paid; only chain entries with an API key or token are used.',
   `      --budget is in USD (default ${DEFAULT_BUDGET}); an estimate above it cuts --per-kind. --concurrency defaults to ${DEFAULT_CONCURRENCY}.`,
+  '      --budget bounds this invocation only: a rerun starts at 0 USD; `recorded usd <x>` (printed on every run) is what the sampled units already cost.',
   '      Without --seed the seed is the epoch second, printed. Slices with some but not all units recorded are sampled first, so a rerun finishes them.',
   '      --dry-run prints the sample and the estimate and requests nothing.',
   `      Excluded cases are counted by reason: ${EXCLUDE_REASONS.join(', ')}.`,
@@ -175,7 +178,8 @@ export async function main(argv, deps = {}) {
   const byId = new Map(eligible.map((s) => [s.sliceId, s]));
   // A seed that is the epoch second differs on every run, so a rerun must not depend on it to find unfinished work: within each kind,
   // the slices with result rows for some but not all of their units come first, then the seeded shuffle fills the places up to n.
-  const done = new Set(readJsonl(paths.results).rows.map((r) => unitKey(r)));
+  const rows = readJsonl(paths.results).rows;
+  const done = new Set(rows.map((r) => unitKey(r)));
   const units = armUnits(arms, num.k);
   const isPartial = (sliceId) => {
     const n = units.filter((u) => done.has(unitKey({ sliceId, arm: u.arm, sample: u.sample }))).length;
@@ -201,6 +205,8 @@ export async function main(argv, deps = {}) {
   const est = estimate({ slices: sample, arms, k: num.k });
   say(`seed ${seed}`);
   if (perKind < wanted) say(`per-kind ${perKind} (cut from ${wanted} to fit the budget)`);
+  const sampled = new Set(sample.flatMap((s) => units.map((u) => unitKey({ sliceId: s.sliceId, arm: u.arm, sample: u.sample }))));
+  say(`recorded usd ${usd(rows.filter((r) => sampled.has(unitKey(r))).reduce((t, r) => t + (Number.isFinite(r.usd) ? r.usd : 0), 0))}`);
 
   if (opts.dryRun) {
     for (const kind of kinds) say(`${kind} ${sample.filter((s) => s.kind === kind).length}`);

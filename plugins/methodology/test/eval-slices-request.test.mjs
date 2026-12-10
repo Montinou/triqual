@@ -68,3 +68,9 @@ test('transcriptCwd returns the first string cwd or null', () => {
   assert.equal(transcriptCwd(['{}', 'x']), null);
   assert.equal(transcriptCwd([]), null);
 });
+
+test('a [1m] model suffix is not sent: the body carries the bare id and no beta header field', () => {
+  const body = buildRequest({ template: { system: 's', tools }, messages: msgs(), cwd: '/c', arm: { model: 'claude-opus-5-5[1m]', effort: 'high' } });
+  assert.equal(body.model, 'claude-opus-5-5');
+  assert.equal(buildRequest({ template: { system: 's', tools }, messages: msgs(), cwd: '/c', arm }).model, 'claude-opus-5-5');
+});

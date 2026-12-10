@@ -152,6 +152,27 @@ test('a rerun makes no request: every unit is recorded', async () => {
   assert.equal(readJsonl(s.results).rows.length, 6);
 });
 
+test('every run prints what the sampled units already cost: recorded usd, dry-run included; --budget bounds the invocation only', async () => {
+  const s = setup();
+  const first = await s.run(s.base);
+  assert.equal(first.code, 0, first.err);
+  assert.match(first.out, /^recorded usd 0$/m);
+  const spent = readJsonl(s.results).rows.reduce((t, r) => t + r.usd, 0);
+  assert.ok(spent > 0);
+  const text = String(Number(spent.toFixed(4)));
+  const again = await s.run(s.base);
+  assert.match(again.out, new RegExp(`^recorded usd ${text.replace('.', '\\.')}$`, 'm'));
+  const dry = await s.run(s.base.filter((a) => a !== '--paid').concat('--dry-run'));
+  assert.match(dry.out, new RegExp(`^recorded usd ${text.replace('.', '\\.')}$`, 'm'));
+  // Only the sampled units count: rows of a slice outside the sample are not summed.
+  const one = await s.run([...s.base.filter((a) => a !== '--paid'), '--per-kind', '1', '--dry-run', '--seed', '1']);
+  assert.match(one.out, /^recorded usd [\d.]+$/m);
+  assert.ok(Number(/^recorded usd ([\d.]+)$/m.exec(one.out)[1]) <= Number(text));
+  // The usage text says what --budget bounds.
+  const help = await s.run(['--help']);
+  assert.match(help.out, /--budget bounds this invocation only/);
+});
+
 test('a torn last line of results.jsonl: that unit runs again and its row starts on a fresh line', async () => {
   const s = setup();
   assert.equal((await s.run(s.base)).code, 0);
