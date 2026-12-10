@@ -18,16 +18,15 @@
 // failed write; 2 usage (also an unreadable judge prompt or a judge model without a price).
 // Files: <evals>/slices/{cases,results.jsonl,verdicts.jsonl}, evals/slices/judge.md (deps.judgeFile overrides it), the eval-auth file.
 // node: built-ins and the eval libraries only. main() is exported for tests and runs only when this file is the entry point.
-import { readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { callMessages, apiChain } from './lib/eval-api.mjs';
 import { appendPrivate } from './lib/eval-ask.mjs';
 import { ChainExhausted, LIMIT_NOTE, PAID_NOTE, authPath, loadChain, usableChain, withChain } from './lib/eval-auth.mjs';
 import { CHARS_PER_TOKEN, EST_JUDGE_OUTPUT_TOKENS, EST_JUDGE_TURN_CHARS, priceUsage } from './lib/eval-slices-budget.mjs';
-import { loadSliceJudge, judgePair, renderTail } from './lib/eval-slices-judge.mjs';
-import { toMessages } from './lib/eval-slices-messages.mjs';
+import { readCases, tailOf, uniqueResults } from './lib/eval-slices-cases.mjs';
+import { loadSliceJudge, judgePair } from './lib/eval-slices-judge.mjs';
 import { codeCheck, pairsOf } from './lib/eval-slices-pairs.mjs';
 import { slicesPaths } from './lib/eval-slices-paths.mjs';
 import { runUnits, unitKey } from './lib/eval-slices-units.mjs';
@@ -95,29 +94,6 @@ function numbers(opts) {
   return out;
 }
 
-// Every case of <dir> whose content names its own file; unreadable or foreign files are not cases.
-function readCases(dir) {
-  let names;
-  try { names = readdirSync(dir).filter((n) => n.endsWith('.json')).sort(); } catch { return []; }
-  const cases = [];
-  for (const name of names) {
-    let c;
-    try { c = JSON.parse(readFileSync(join(dir, name), 'utf8')); } catch { continue; }
-    if (!isObject(c) || c.sliceId !== name.slice(0, -'.json'.length) || typeof c.role !== 'string' || typeof c.kind !== 'string') continue;
-    cases.push(c);
-  }
-  return cases;
-}
-
-// The rendered tail of the conversation before the decision turn of `c`, or null when the transcript cannot be read or cut.
-function tailOf(c) {
-  if (typeof c?.transcript !== 'string' || !Number.isInteger(c.cutIndex) || c.cutIndex < 0) return null;
-  let lines;
-  try { lines = readFileSync(c.transcript, 'utf8').split('\n').filter((l) => l !== ''); } catch { return null; }
-  if (c.cutIndex >= lines.length) return null;
-  return renderTail(toMessages(lines, c.cutIndex).messages);
-}
-
 const rowOf = (pair, fields, at) => ({
   pairId: pair.pairId, sliceId: pair.sliceId, role: pair.role, kind: pair.kind, arm: pair.arm, sample: pair.sample, ...fields, at,
 });
@@ -146,13 +122,7 @@ export async function main(argv, deps = {}) {
   const seed = num.seed ?? Math.floor(now().getTime() / 1000);
   const cases = readCases(paths.cases);
   const caseById = new Map(cases.map((c) => [c.sliceId, c]));
-  const results = [];
-  const seen = new Set();
-  for (const r of readJsonl(paths.results).rows) {
-    if (typeof r.sliceId !== 'string' || typeof r.arm !== 'string' || !Array.isArray(r.action) || seen.has(unitKey(r))) continue;
-    seen.add(unitKey(r));
-    results.push(r);
-  }
+  const results = uniqueResults(readJsonl(paths.results).rows);
   const pairs = pairsOf(results, cases);
 
   // The verdict of every pair that counts as graded: a code row, or a judge row under the current prompt hash.
