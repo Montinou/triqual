@@ -1,9 +1,10 @@
 // Tallies the verdicts of the slice replay per role, arm and kind, for `triqual eval slices report`.
-// tally({ verdicts, results, promptHash }) -> [{ role, arm, kind, slices, pairs, ties, same, worse, newDefect, usd }]: one row per
+// tally({ verdicts, results, promptHash }) -> [{ role, arm, kind, slices, pairs, ties, same, worse, newDefect, usd, runs, k }]: one row per
 // (role, arm, kind) and one pooled row per (role, arm) with kind null, sorted by role, arm and kind (the pooled row last).
 // Counted verdicts are the code rows and the judge rows under `promptHash`, the last one per pairId; `pairs` excludes ties, and
 // `worse`, `same` and `newDefect` count within `pairs`. `usd` sums the result rows of the arm (the `control` row has its own rows
-// and no pairs); `slices` counts distinct sliceId over those result rows and the counted verdicts. A result row has no role or kind,
+// and no pairs); `runs` counts those result rows and `k` is the most result rows any one slice of the row has (the samples per slice
+// when no unit errored); `slices` counts distinct sliceId over those result rows and the counted verdicts. A result row has no role or kind,
 // so they come from the verdict rows of its slice (any hash); a result row of a slice without verdicts is not tallied.
 // No file is read or written here. node: built-ins only.
 
@@ -22,7 +23,7 @@ export function tally({ verdicts, results, promptHash }) {
   const rowFor = (role, arm, kind) => {
     const key = JSON.stringify([role, arm, kind]);
     if (!rows.has(key)) {
-      rows.set(key, { role, arm, kind, ids: new Set(), pairs: 0, ties: 0, same: 0, worse: 0, newDefect: 0, usd: 0 });
+      rows.set(key, { role, arm, kind, ids: new Set(), pairs: 0, ties: 0, same: 0, worse: 0, newDefect: 0, usd: 0, runs: 0, byRuns: new Map() });
     }
     return rows.get(key);
   };
@@ -42,10 +43,10 @@ export function tally({ verdicts, results, promptHash }) {
     const m = meta.get(r.sliceId);
     if (!m) continue;
     const usd = typeof r.usd === 'number' && Number.isFinite(r.usd) ? r.usd : 0;
-    each(m.role, r.arm, m.kind, (row) => { row.ids.add(r.sliceId); row.usd += usd; });
+    each(m.role, r.arm, m.kind, (row) => { row.ids.add(r.sliceId); row.usd += usd; row.runs += 1; row.byRuns.set(r.sliceId, (row.byRuns.get(r.sliceId) ?? 0) + 1); });
   }
 
   return [...rows.values()]
-    .map(({ ids, ...row }) => ({ role: row.role, arm: row.arm, kind: row.kind, slices: ids.size, pairs: row.pairs, ties: row.ties, same: row.same, worse: row.worse, newDefect: row.newDefect, usd: row.usd }))
+    .map(({ ids, byRuns, ...row }) => ({ role: row.role, arm: row.arm, kind: row.kind, slices: ids.size, pairs: row.pairs, ties: row.ties, same: row.same, worse: row.worse, newDefect: row.newDefect, usd: row.usd, runs: row.runs, k: Math.max(0, ...byRuns.values()) }))
     .sort((a, b) => cmp(a.role, b.role) || cmp(a.arm, b.arm) || (a.kind === null) - (b.kind === null) || cmp(a.kind ?? '', b.kind ?? ''));
 }
