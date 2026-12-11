@@ -33,11 +33,11 @@ test('tally counts per kind and pooled for an arm, ignoring a judge row under an
   const rows = tally({ verdicts, results, promptHash: H });
   const R = 'tdd-implementer';
   assert.deepEqual(pick(rows, R, 'low', 'test-write'),
-    { role: R, arm: 'low', kind: 'test-write', slices: 2, pairs: 3, ties: 0, same: 1, worse: 1, newDefect: 1, usd: 1 });
+    { role: R, arm: 'low', kind: 'test-write', slices: 2, pairs: 3, ties: 0, same: 1, worse: 1, newDefect: 1, usd: 1, runs: 4, k: 2 });
   assert.deepEqual(pick(rows, R, 'low', 'claim-done'),
-    { role: R, arm: 'low', kind: 'claim-done', slices: 1, pairs: 1, ties: 1, same: 0, worse: 1, newDefect: 0, usd: 1 });
+    { role: R, arm: 'low', kind: 'claim-done', slices: 1, pairs: 1, ties: 1, same: 0, worse: 1, newDefect: 0, usd: 1, runs: 2, k: 2 });
   assert.deepEqual(pick(rows, R, 'low', null),
-    { role: R, arm: 'low', kind: null, slices: 3, pairs: 4, ties: 1, same: 1, worse: 2, newDefect: 1, usd: 2 });
+    { role: R, arm: 'low', kind: null, slices: 3, pairs: 4, ties: 1, same: 1, worse: 2, newDefect: 1, usd: 2, runs: 6, k: 2 });
 });
 
 test('a tie counts in ties and not in pairs, worse or newDefect', () => {
@@ -51,9 +51,9 @@ test('a tie counts in ties and not in pairs, worse or newDefect', () => {
 test('the control row has usd and slices but no pairs', () => {
   const rows = tally({ verdicts, results, promptHash: H });
   assert.deepEqual(pick(rows, 'tdd-implementer', 'control', 'test-write'),
-    { role: 'tdd-implementer', arm: 'control', kind: 'test-write', slices: 2, pairs: 0, ties: 0, same: 0, worse: 0, newDefect: 0, usd: 1.5 });
+    { role: 'tdd-implementer', arm: 'control', kind: 'test-write', slices: 2, pairs: 0, ties: 0, same: 0, worse: 0, newDefect: 0, usd: 1.5, runs: 3, k: 2 });
   assert.deepEqual(pick(rows, 'tdd-implementer', 'control', null),
-    { role: 'tdd-implementer', arm: 'control', kind: null, slices: 3, pairs: 0, ties: 0, same: 0, worse: 0, newDefect: 0, usd: 2.5 });
+    { role: 'tdd-implementer', arm: 'control', kind: null, slices: 3, pairs: 0, ties: 0, same: 0, worse: 0, newDefect: 0, usd: 2.5, runs: 5, k: 2 });
 });
 
 test('the last counted verdict per pairId wins, code rows count whatever the hash, rows are sorted', () => {
