@@ -7,7 +7,8 @@
 // ungraded pairs' rows itself, so the overlap errs toward spending less), validate and report.
 // For every pooled row of the report with decision `non-inferior`, a `usdPerSlice` strictly below control's, the control's model in
 // the roles file and an effort other than control's, proposeEffort (lib/eval-slices-pr.mjs) opens a draft PR (from = control's
-// effort, to = the arm's) citing the report file. A null `usdPerSlice` on either side is "not cheaper": never a proposal.
+// effort, to = the arm's) citing the report file; a proposal origin already has or an earlier round already pushed is skipped, prints
+// `[pr] <label>: skipped (<why>)` and is not a failure. A null `usdPerSlice` on either side is "not cheaper": never a proposal.
 // state.json ({ v: 1, lastRoundAt, counts }: the round's start and the new dispatches per role since the last round) is written when
 // the report was written. Each step runs in-process with the round's deps and its output is captured; the round prints one line per
 // step (`[harvest]`, `[run]`, `[grade]`, `[validate]`, `[report]`, `[pr]`: the step's last line, or its exit code) and
@@ -67,10 +68,6 @@ const realRun = (cmd, args, { cwd } = {}) => {
   return { status: r.error ? null : r.status, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
 };
 const realGit = (cwd, args) => spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8', timeout: TIMEOUT_MS });
-const realSpawn = (bin, args) => {
-  const r = spawnSync(bin, args, { encoding: 'utf8', timeout: TIMEOUT_MS });
-  return { code: r.error ? null : r.status, stdout: r.stdout ?? '' };
-};
 
 function parseArgs(argv) {
   const opts = { paid: false, help: false, budget: DEFAULT_BUDGET };
@@ -213,7 +210,9 @@ export async function main(argv, deps = {}) {
             checkout, role, from: arms.control.effort, to: arm.effort, reportFile, run, now,
             rows: pooled.filter((r) => r.arm === 'control' || r.arm === 'control-b' || r.arm === row.arm),
           });
-        if (res.error) { failed = true; say(`[pr] ${label}: ${res.error}`); } else { prs += 1; say(`[pr] ${label}: ${res.url}`); }
+        if (res.error) { failed = true; say(`[pr] ${label}: ${res.error}`); }
+        else if (res.skipped) say(`[pr] ${label}: skipped (${res.skipped})`);
+        else { prs += 1; say(`[pr] ${label}: ${res.url}`); }
       }
     }
     try {

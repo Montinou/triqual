@@ -1,12 +1,21 @@
 // Opens a draft pull request that changes the `effort:` of one role file, citing the slices report that justifies it.
+// Before anything is created it fetches origin's default branch and skips (`{ skipped }`) a change origin already has
+// ("already applied") or a branch an earlier round pushed for it ("already proposed"), so a round never repeats a proposal.
 // Everything runs in a temporary git worktree of origin's default branch, so the user's working tree is never touched; the
-// worktree is removed in every outcome. `run(cmd, args, { cwd }) -> { status, stdout, stderr }` is injected (git and gh).
-// It never merges. Files: plugins/roles/agents/<role>.md (in the temporary worktree only). node: built-ins only.
+// worktree is removed in every outcome, and the local branch too when the push did not succeed. `run(cmd, args, { cwd }) ->
+// { status, stdout, stderr }` is injected (git and gh). It never merges. Files: plugins/roles/agents/<role>.md (in the temporary worktree only). node: built-ins only.
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const roleFile = (role) => join('plugins', 'roles', 'agents', `${role}.md`);
+
+// The value of the frontmatter `effort:` line of `text`, or null when there is none.
+function getEffort(text) {
+  const m = /^---\r?\n([\s\S]*?)\r?\n---(?=\r?\n|$)/.exec(text);
+  const line = m && /^effort:[ \t]*([^\r\n]*)/m.exec(m[1]);
+  return line ? line[1].trim() : null;
+}
 
 // `text` with the value of the frontmatter `effort:` line replaced by `effort`; throws when the frontmatter has none.
 export function setEffort(text, effort) {
@@ -32,34 +41,50 @@ export function prBody({ reportFile, rows }) {
 
 const stamp = (now) => new Date(typeof now === 'function' ? now() : now).toISOString().slice(0, 10).replace(/-/g, '');
 
-// Branch, commit, push and open a draft PR for `role` effort from -> to. -> { branch, url } | { error } (step name and exit status only).
+// Branch, commit, push and open a draft PR for `role` effort from -> to. -> { branch, url } | { skipped } | { error } (step name and
+// exit status only, never stderr text).
 export function proposeEffort({ checkout, role, from, to, reportFile, rows, run, now }) {
-  const step = (cmd, args, cwd) => {
-    const r = run(cmd, args, { cwd });
-    return r && r.status === 0 ? r : null;
-  };
-  const fail = (what, r) => ({ error: `${what} failed${r && r.status != null ? ` (exit ${r.status})` : ''}` });
+  const at = (r) => (r && r.status != null ? r.status : 'none');
+  const fail = (what, r) => ({ error: `${what} failed (exit ${at(r)})` });
+  const ok = (r) => r && r.status === 0;
   const sym = run('git', ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'], { cwd: checkout });
-  const base = (sym && sym.status === 0 ? String(sym.stdout).trim().replace(/^origin\//, '') : '') || 'main';
+  const base = (ok(sym) ? String(sym.stdout).trim().replace(/^origin\//, '') : '') || 'main';
+  const fetched = run('git', ['fetch', 'origin', base], { cwd: checkout });
+  if (!ok(fetched)) return fail('git fetch', fetched);
+  const shown = run('git', ['show', `origin/${base}:plugins/roles/agents/${role}.md`], { cwd: checkout });
+  if (!ok(shown)) return fail('git show', shown);
+  if (getEffort(String(shown.stdout)) === to) return { skipped: 'already applied' };
+  const remote = run('git', ['ls-remote', '--heads', 'origin', `eval-slices/${role}-effort-${to}-*`], { cwd: checkout });
+  if (!ok(remote)) return fail('git ls-remote', remote);
+  if (String(remote.stdout).trim() !== '') return { skipped: 'already proposed' };
   const branch = `eval-slices/${role}-effort-${to}-${stamp(now)}`;
   const title = `perf(roles): ${role} effort ${from} -> ${to}`;
   const tmp = mkdtempSync(join(tmpdir(), 'triqual-effort-'));
+  let created = false;
+  let pushed = false;
   try {
     const add = run('git', ['worktree', 'add', '-b', branch, tmp, `origin/${base}`], { cwd: checkout });
-    if (!add || add.status !== 0) return fail('git worktree add', add);
+    if (!ok(add)) return fail('git worktree add', add);
+    created = true;
     const file = join(tmp, roleFile(role));
     try {
       writeFileSync(file, setEffort(readFileSync(file, 'utf8'), to));
     } catch (err) {
       return { error: `role file: ${err.message}` };
     }
-    if (!step('git', ['-C', tmp, 'commit', '-am', title], checkout)) return fail('git commit');
-    if (!step('git', ['-C', tmp, 'push', '-u', 'origin', branch], checkout)) return fail('git push');
-    const pr = step('gh', ['pr', 'create', '--draft', '--base', base, '--head', branch, '--title', title, '--body', prBody({ reportFile, rows })], checkout);
-    if (!pr) return fail('gh pr create');
+    const commit = run('git', ['-C', tmp, 'commit', '-am', title], { cwd: checkout });
+    if (!ok(commit)) return fail('git commit', commit);
+    const push = run('git', ['-C', tmp, 'push', '-u', 'origin', branch], { cwd: checkout });
+    if (!ok(push)) return fail('git push', push);
+    pushed = true;
+    const pr = run('gh', ['pr', 'create', '--draft', '--base', base, '--head', branch, '--title', title, '--body', prBody({ reportFile, rows })], { cwd: checkout });
+    if (!ok(pr)) return fail('gh pr create', pr);
     return { branch, url: String(pr.stdout).trim().split('\n').pop() };
   } finally {
     try { run('git', ['worktree', 'remove', '--force', tmp], { cwd: checkout }); } catch { /* the temp dir is removed below */ }
     rmSync(tmp, { recursive: true, force: true });
+    try { run('git', ['worktree', 'prune'], { cwd: checkout }); } catch { /* nothing to prune */ }
+    // A branch that never reached origin is ours alone: delete it so the next round can create it again.
+    if (created && !pushed) try { run('git', ['branch', '-D', branch], { cwd: checkout }); } catch { /* left behind */ }
   }
 }
