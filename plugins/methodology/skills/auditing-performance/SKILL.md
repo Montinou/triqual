@@ -75,9 +75,12 @@ Two replays calibrate the roles, each for its own roles:
   `triqual eval slices harvest`, `run`, `grade`, `report`). Each arm replays the role's next turn at its decision
   points against the control, a code check or a pairwise judge grades the pairs, and the report gives each role and
   arm a decision with the noise floor. A change of a role's model or effort cites the slices report file
-  (`<evals>/slices/reports/<at>.json`) and the rows its decision used; the round opens that draft PR itself. Before the
-  first paid round, calibrate the judge once: `triqual eval review serve --slices` (the owner labels pairs blind), then
-  `triqual eval slices validate`, which must report the judge usable.
+  (`<evals>/slices/reports/<at>.json`) and the rows its decision used. `round` itself pushes a branch and opens a draft
+  effort PR citing the report file for each non-inferior cheaper arm, and never merges. An audit opens no PRs when it
+  runs the steps alone (`harvest`, `run`, `grade`, `validate`, `report`; `run` and `grade` still spend the paid budget):
+  run `round` only when the owner asked for effort PRs. Before the first paid round, calibrate the judge once:
+  `triqual eval review serve --slices` (the owner labels pairs blind), then `triqual eval slices validate`, which must
+  report the judge usable.
 - Reviewer roles (spec-reviewer, hunters, final-adversarial-reviewer): the diff-only reviewer replay. Sample commits,
   give each setting's reviewer the diff only, and have one judge score the pooled findings; the two prompts are
   `references/replay-review-prompt.md` and `references/replay-judge-prompt.md`, and the script is `scripts/replay.mjs`.

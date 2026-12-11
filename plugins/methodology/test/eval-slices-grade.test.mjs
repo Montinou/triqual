@@ -285,3 +285,38 @@ test('usage errors exit 2', async () => {
   assert.match(help.out, /triqual eval slices grade/);
   assert.ok(!existsSync(s.verdicts));
 });
+
+test('--judge-budget is the judge spend cap as is: the ungraded result rows are not subtracted', async () => {
+  // the same rows as the --budget 0.75 case, which leaves nothing; as a judge budget 0.75 is the cap itself.
+  const s = setup();
+  const r = await s.run(['--paid', '--seed', '1', '--judge-budget', '0.75']);
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.calls.length, 2);
+  assert.match(r.lastLine, /^grade: pairs 2, code 1, judged 1, ties 0, errors 0; usd [\d.]+ of 0\.75$/);
+  // --budget is unchanged: 0.75 still leaves nothing.
+  const t = setup();
+  const b = await t.run(['--paid', '--seed', '1', '--budget', '0.75']);
+  assert.equal(b.code, 1);
+  assert.equal(b.calls.length, 0);
+  assert.match(b.lastLine, /of 0$/);
+});
+
+test('--judge-budget 0 fits no judge call, and the spend still stops at the cap', async () => {
+  const s = setup();
+  const r = await s.run(['--paid', '--seed', '1', '--judge-budget', '0']);
+  assert.equal(r.code, 1);
+  assert.equal(r.calls.length, 0);
+  assert.match(r.err, /fits no judge call/);
+  assert.match(r.lastLine, /of 0$/);
+});
+
+test('--judge-budget and --budget together, or a bad --judge-budget, exit 2', async () => {
+  const s = setup();
+  const both = await s.run([...s.base, '--budget', '5', '--judge-budget', '5']);
+  assert.equal(both.code, 2);
+  assert.match(both.err, /--judge-budget/);
+  assert.equal(both.calls.length, 0);
+  assert.equal((await s.run([...s.base, '--judge-budget', 'x'])).code, 2);
+  assert.equal((await s.run([...s.base, '--judge-budget', '-1'])).code, 2);
+  assert.ok(!existsSync(s.verdicts));
+});

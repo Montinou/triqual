@@ -1,25 +1,25 @@
 // Harvests the decision points of a role's subagent transcripts into slice cases: one <cases>/<agentId>-<kind>.json per decision
 // point (cutIndex, Claude Code version, original model and effort, the normalized recorded turn). Transcripts are untrusted input:
 // the agent id that names a case file is taken from the transcript's file name and must be hex, and the Claude Code version that
-// names a template directory must be a plain version word. A dispatch is excluded, not written, when it has no readable transcript
+// names a template directory must be x.y.z and the template must read as run reads it (readTemplate). A dispatch is excluded, not written, when it has no readable transcript
 // (no-transcript), when no template exists for its version (no-template), when no effort source answers (no-effort), and a slice
 // when its prefix exceeds the model's context (context). no-transcript, no-template and no-effort count dispatches, context counts
 // slices. An existing case is never rewritten; an unparsable (torn) one is written again. Reads transcripts and templates; writes only
 // <cases> (directory 0700, files 0600, each through writeAtomic after the file exists). Nothing of a transcript is logged or returned.
 // Files: this module. node: built-ins and the eval libraries only.
 import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { basename, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { ensureDir } from './eval-paths.mjs';
 import { findDispatches, planOf, taskOf } from './eval-role-transcripts.mjs';
 import { KINDS, normalizeAction } from './eval-slices-action.mjs';
 import { decisionPoints } from './eval-slices-decisions.mjs';
 import { toMessages } from './eval-slices-messages.mjs';
+import { readTemplate } from './eval-slices-template.mjs';
 import { writeAtomic } from './fsx.mjs';
 
 export const EXCLUDE_REASONS = ['no-transcript', 'no-template', 'context', 'no-effort'];
 
 const TRANSCRIPT_FILE = /^agent-([0-9a-f]+)\.jsonl$/;
-const VERSION = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const CHARS_PER_TOKEN = 3.5;
 
 // The context window in tokens: 1 000 000 for a model id ending `[1m]`, else 200 000.
@@ -52,15 +52,10 @@ function modelAt(t, cutIndex) {
   return typeof m === 'string' && m !== '<synthetic>' ? m : t.firstModel;
 }
 
-// The template of a Claude Code version for the role, or null: the version is a plain word (never a path) and the file parses to an object.
+// The template of a Claude Code version for the role, or null: exactly what the run reads (readTemplate of lib/eval-slices-template.mjs
+// under the same x.y.z version rule of templateFile), so a case is harvested only when run can replay it.
 function loadTemplate(paths, version, role) {
-  if (typeof version !== 'string' || !VERSION.test(version)) return null;
-  try {
-    const tpl = JSON.parse(readFileSync(join(paths.templates, version, `${role}.json`), 'utf8'));
-    return tpl && typeof tpl === 'object' && !Array.isArray(tpl) ? tpl : null;
-  } catch {
-    return null;
-  }
+  try { return readTemplate(dirname(paths.root), version, role); } catch { return null; }
 }
 
 // Whether the case file already holds a case of this slice (a missing, empty or torn file does not).

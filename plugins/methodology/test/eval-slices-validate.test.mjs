@@ -194,3 +194,48 @@ test('an unknown argument is a usage error', async () => {
   assert.equal(r.code, 2);
   assert.equal(r.calls.length, 0);
 });
+
+// Two gold pairs to judge: samples 1 and 2 of the same slice.
+const TWO = () => setup({
+  gold: [goldRow(PAIR, 'worse'), goldRow('s1|control-b|2', 'worse')],
+  rows: [...ROWS, { ...row('control', tool('/w/test/a.test.mjs')), sample: 2 }, { ...row('control-b', tool('/w/src/a.mjs')), sample: 2 }],
+});
+
+test('--budget stops the judge calls once the spend reached it and reports the partial run as not usable', async () => {
+  const s = TWO();
+  // the first pair (two calls) costs more than 0.0001 USD, so the second pair is never started.
+  const r = await s.run(['--paid', '--budget', '0.0001']);
+  assert.equal(r.code, 1);
+  assert.equal(r.calls.length, 2);
+  assert.equal(readJsonl(s.verdicts).rows.length, 1);
+  assert.match(r.err, /budget of 0\.0001 USD/);
+  assert.match(r.lastLine, /: unusable \(budget reached\)$/);
+  assert.ok(!r.out.includes(KEY) && !r.err.includes(KEY));
+});
+
+test('--budget 0 makes no call; a budget that covers every pair judges them all and the run is as without it', async () => {
+  const z = TWO();
+  const none = await z.run(['--paid', '--budget', '0']);
+  assert.equal(none.code, 1);
+  assert.equal(none.calls.length, 0);
+  assert.match(none.lastLine, /: unusable \(budget reached\)$/);
+
+  const s = TWO();
+  const r = await s.run(['--paid', '--budget', '5']);
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.calls.length, 4);
+  assert.equal(readJsonl(s.verdicts).rows.length, 2);
+  assert.doesNotMatch(r.lastLine, /budget reached/);
+});
+
+test('--budget does not matter when every gold pair is already judged; a bad value is a usage error', async () => {
+  const s = TWO();
+  s.addVerdicts([verdictRow(PAIR, 'worse', s.hash()), verdictRow('s1|control-b|2', 'worse', s.hash())]);
+  const r = await s.run(['--budget', '0']);
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.calls.length, 0);
+  assert.doesNotMatch(r.lastLine, /budget reached/);
+  assert.equal((await s.run(['--budget', 'x'])).code, 2);
+  assert.equal((await s.run(['--budget'])).code, 2);
+  assert.equal((await s.run(['--budget', '-1'])).code, 2);
+});

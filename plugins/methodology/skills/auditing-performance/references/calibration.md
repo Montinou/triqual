@@ -81,6 +81,6 @@ Both T8 runs missed the same three tests (a custom exclude never lifts the clien
 
 ## Repeat
 
-For `review-fixer`, `safety-reviewer` and `tdd-implementer`, repeat with slice replay: `triqual eval slices round --budget <usd> --paid` (after the one-time `triqual eval review serve --slices` and `triqual eval slices validate`), and compare its report's decisions with the settings above.
+For `review-fixer`, `safety-reviewer` and `tdd-implementer`, repeat with slice replay (after the one-time `triqual eval review serve --slices` and `triqual eval slices validate`) and compare its report's decisions with the settings above. `triqual eval slices round --budget <usd> --paid` itself pushes branches and opens a draft effort PR citing the report file for each non-inferior cheaper arm, and never merges. An audit opens no PRs when it runs the steps alone (`harvest`, `run`, `grade`, `validate`, `report`; `run` and `grade` still spend the paid budget): run `round` only when the owner asked for effort PRs.
 
 For the reviewer roles, run the diff-only replay again after the first two plans execute under these settings: `node scripts/replay.mjs sample` (from this skill's directory), `package`, give each setting's reviewer `replay-review-prompt.md` and one judge `replay-judge-prompt.md` (ids prefixed by setting), then `score`; compare the tier mix, fix rounds and escapes with the 2026-10-28 baseline.

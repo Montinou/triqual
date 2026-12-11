@@ -1,4 +1,4 @@
-// `triqual eval slices grade [--budget <usd>] [--concurrency <c>] [--seed <s>] [--paid]`: gives every pair of an arm turn and its
+// `triqual eval slices grade [--budget <usd> | --judge-budget <usd>] [--concurrency <c>] [--seed <s>] [--paid]`: gives every pair of an arm turn and its
 // control turn (pairsOf of lib/eval-slices-pairs.mjs, built from <evals>/slices/results.jsonl and the cases) a verdict row in
 // <evals>/slices/verdicts.jsonl: { pairId, sliceId, role, kind, arm, sample, decidedBy, verdict, newDefect, promptHash, model, usd, at }.
 // A pair whose two turns normalize to the same action is decided by code: verdict 'same', promptHash and model null, usd 0, newDefect
@@ -8,7 +8,8 @@
 // prompt hash are skipped, so a rerun makes no call for them and a changed judge prompt re-judges. A judge reply that is not the
 // expected JSON, a failed call or a limit writes no row for that pair (the next run redoes it) and the command exits 1.
 // Budget: --budget (default 50 USD) minus the usd of the result rows (counted once each) of the pairs still ungraded when the command
-// starts is the judge budget; the spend is the sum of the usd of every judge outcome, a pair that ended on an error or a limit
+// starts is the judge budget (--judge-budget <usd>, exclusive with --budget, is the judge budget itself, used as is: the round passes
+// the budget it has left, and the usd of its ungraded rows is already spent, so it is not subtracted again); the spend is the sum of the usd of every judge outcome, a pair that ended on an error or a limit
 // included, and the run starts no pair once the spend has reached it (the pair in flight finishes, so it can be overshot). A judge
 // budget below the floor of one judge call stops before any call. Code rows need no money and are written without --paid; the judge
 // calls need --paid and an entry of the chain with an API key or token. Prints counts, ids and verdicts only: never transcript text,
@@ -42,12 +43,13 @@ const JUDGE_FILE = fileURLToPath(new URL('../evals/slices/judge.md', import.meta
 
 const USAGE = [
   'usage:',
-  '  triqual eval slices grade [--budget <usd>] [--concurrency <c>] [--seed <s>] [--paid]',
+  '  triqual eval slices grade [--budget <usd> | --judge-budget <usd>] [--concurrency <c>] [--seed <s>] [--paid]',
   '      Gives every arm/control pair of <evals dir>/slices/results.jsonl a verdict row in <evals dir>/slices/verdicts.jsonl. Pairs whose two',
   "      turns normalize to the same action are decided by code ('same', no model call, no --paid needed); the others are judged twice, the",
   '      turns in opposite orders. Pairs with a code row or a judge row under the current judge prompt hash are skipped.',
   `      The judge calls the paid API, so they need --paid; only chain entries with an API key or token are used.`,
   `      --budget is in USD (default ${DEFAULT_BUDGET}); what the result rows of the still ungraded pairs cost is taken off it, the rest is the judge budget.`,
+  '      --judge-budget <usd> (not with --budget) is the judge budget itself: the spend cap of the judge calls, nothing is taken off it.',
   `      --concurrency defaults to ${DEFAULT_CONCURRENCY}. Without --seed the seed is the epoch second, printed (it draws which order is asked first).`,
   '      A judge reply that is not the expected JSON writes no row; the pair is redone by the next run and the command exits 1.',
   '      Last line: `grade: pairs <n>, code <c>, judged <j>, ties <t>, errors <e>; usd <x> of <judge budget>`.',
@@ -57,7 +59,7 @@ const USAGE = [
 
 const usd = (x) => String(Number(x.toFixed(4)));
 
-const VALUE_FLAGS = ['budget', 'concurrency', 'seed'];
+const VALUE_FLAGS = ['budget', 'judge-budget', 'concurrency', 'seed'];
 
 function parseArgs(argv) {
   const opts = { paid: false, help: false };
@@ -76,7 +78,8 @@ function parseArgs(argv) {
 
 // The numbers of the command line, or { error }.
 function numbers(opts) {
-  const out = { budget: DEFAULT_BUDGET, concurrency: DEFAULT_CONCURRENCY, seed: null };
+  const out = { budget: DEFAULT_BUDGET, judgeBudget: null, concurrency: DEFAULT_CONCURRENCY, seed: null };
+  if (opts.budget !== undefined && opts['judge-budget'] !== undefined) return { error: '--budget and --judge-budget cannot be used together' };
   if (opts.concurrency !== undefined) {
     out.concurrency = /^\d+$/.test(opts.concurrency) ? Number(opts.concurrency) : NaN;
     if (!Number.isSafeInteger(out.concurrency) || out.concurrency < 1) return { error: '--concurrency must be an integer >= 1' };
@@ -84,6 +87,10 @@ function numbers(opts) {
   if (opts.budget !== undefined) {
     out.budget = /^\d+(\.\d+)?$/.test(opts.budget) ? Number(opts.budget) : NaN;
     if (!Number.isFinite(out.budget)) return { error: '--budget must be a number of USD >= 0' };
+  }
+  if (opts['judge-budget'] !== undefined) {
+    out.judgeBudget = /^\d+(\.\d+)?$/.test(opts['judge-budget']) ? Number(opts['judge-budget']) : NaN;
+    if (!Number.isFinite(out.judgeBudget)) return { error: '--judge-budget must be a number of USD >= 0' };
   }
   if (opts.seed !== undefined) {
     if (!/^\d+$/.test(opts.seed) || !Number.isSafeInteger(Number(opts.seed))) return { error: '--seed must be a non-negative integer' };
@@ -130,7 +137,7 @@ export async function main(argv, deps = {}) {
   // The judge budget: what is left of --budget after the result rows (each once) of the pairs still ungraded.
   const counted = new Map();
   for (const p of ungraded) for (const r of [p.a, p.b]) counted.set(unitKey(r), finite(r.usd));
-  const judgeBudget = Math.max(0, num.budget - [...counted.values()].reduce((t, x) => t + x, 0));
+  const judgeBudget = num.judgeBudget ?? Math.max(0, num.budget - [...counted.values()].reduce((t, x) => t + x, 0));
 
   // Code decisions cost nothing: written first, whatever happens to the judge calls.
   const toJudge = [];

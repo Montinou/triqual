@@ -20,3 +20,13 @@ test('no mention of the retired whole-task replay or its gaps remains', () => {
     }
   }
 });
+
+test('both files say what round does with PRs and when an audit may run it', () => {
+  for (const [name, text] of [['SKILL.md', SKILL], ['references/calibration.md', CALIBRATION]]) {
+    const flat = text.replace(/\s+/g, ' ');
+    assert.ok(flat.includes('never merges'), `${name} must say round never merges`);
+    assert.ok(flat.includes('only when the owner asked for effort PRs'), `${name} must say when round may run`);
+    assert.ok(flat.includes('draft effort PR citing the report file'), `${name} must say round opens the draft PR`);
+    assert.ok(flat.includes('opens no PRs when it runs the steps alone'), `${name} must say the steps alone open no PRs`);
+  }
+});
