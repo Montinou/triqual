@@ -140,7 +140,7 @@ function wrappedSkill(pluginRoot, dataDir) {
 // else, or one without a directory, never gets it.
 function evalsLine(env, home, dataDir, cwd) {
   try {
-    if (env.TRIQUAL_REPLAY === '1') return null; // a replayed agent's session (lib/eval-replay-run.mjs) is not told about the evals
+    if (env.TRIQUAL_REPLAY === '1') return null; // a replayed agent's session is not told about the evals
     if (evalsCheckout(cwd, home) === null) return null;
     const evals = evalsDir(env, home);
     const slices = slicesNotice({ evals, rolesFile: sliceRolesPath(env, home), root: transcriptsRoot(env, home), now: Date.now() });

@@ -1,13 +1,12 @@
 // The role-transcript helpers: role dispatches and subagent activity read from Claude Code transcripts (untrusted input: every line is
-// parsed defensively and every agent id is checked before it becomes a path), the shell-command word splitting they and the replay text
-// rewriting share, the files a Bash command writes, and the task and plan names of a dispatch. eval-replay-transcripts.mjs and
-// eval-replay-text.mjs re-export them until S8 removes the replay modules. node: built-ins and the eval libraries only.
+// parsed defensively and every agent id is checked before it becomes a path), the files a Bash command writes (through the module's own
+// shell-command word splitting), and the task and plan names of a dispatch. node: built-ins and the eval libraries only.
 import { existsSync, readFileSync } from 'node:fs';
 import { basename, dirname, join, posix } from 'node:path';
 import { mainTranscripts, sessionSignals } from './eval-sessions.mjs';
 import { PRICES, subagentTranscripts } from './eval-plans.mjs';
 
-export const ENV_WORD = /^\w+=/;
+const ENV_WORD = /^\w+=/;
 const DISPATCH_TOOLS = new Set(['Agent', 'Task']);
 const AGENT_ID = /^[0-9a-f]+$/;
 const AGENT_ID_TEXT = /agentId: ([0-9a-f]+)/;
@@ -146,7 +145,7 @@ export function subagentActivity(file) {
 
 // Splits text at the positions where `at(i)` returns a separator length (> 0) outside single and double quotes. A backslash
 // outside single quotes escapes the next character. The pieces are trimmed and the empty ones dropped.
-export function splitOutsideQuotes(text, at) {
+function splitOutsideQuotes(text, at) {
   const pieces = [];
   let quote = '';
   let from = 0;
@@ -168,7 +167,7 @@ export function splitOutsideQuotes(text, at) {
 }
 
 // Separators: && || ; newline | and a background &; a & inside a redirection (2>&1, &>) is not a separator.
-export function separatorLength(text, i) {
+function separatorLength(text, i) {
   const ch = text[i];
   if ((ch === '&' || ch === '|') && text[i + 1] === ch) return 2;
   if (ch === ';' || ch === '\n' || ch === '|') return 1;
@@ -177,7 +176,7 @@ export function separatorLength(text, i) {
 }
 
 // The words of a segment with their start offsets; a quoted part stays inside its word, quotes included.
-export function words(segment) {
+function words(segment) {
   const out = [];
   let start = -1;
   let quote = '';
@@ -199,7 +198,7 @@ export function words(segment) {
 }
 
 // One shell word without its quotes: a single-quoted word is literal, a double-quoted one keeps \" and \\ unescaped.
-export function unquote(raw) {
+function unquote(raw) {
   if (raw.length >= 2 && raw[0] === "'" && raw.endsWith("'")) return raw.slice(1, -1);
   if (raw.length >= 2 && raw[0] === '"' && raw.endsWith('"')) return raw.slice(1, -1).replace(/\\(["\\])/g, '$1');
   return raw;
