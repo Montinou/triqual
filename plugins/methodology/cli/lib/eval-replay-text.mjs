@@ -1,5 +1,10 @@
-// Pure text rewriting for replay cases: test commands, work-path placeholders, prompts and commit references. No I/O except the injected exists(). node: built-ins only.
+// Pure text rewriting for replay cases: test commands, work-path placeholders, prompts and commit references. No I/O except the injected exists().
+// The shell-word helpers, bashWritesOf, taskOf and planOf live in eval-role-transcripts.mjs until S8 removes the replay modules; bashWritesOf,
+// taskOf and planOf are re-exported from here. node: built-ins and the eval libraries only.
 import { posix } from 'node:path';
+import { ENV_WORD, separatorLength, splitOutsideQuotes, unquote, words } from './eval-role-transcripts.mjs';
+
+export { bashWritesOf, taskOf, planOf } from './eval-role-transcripts.mjs';
 
 export const TEST_RUNNERS = ['node --test', 'npm test', 'npm run test', 'pnpm test', 'yarn test', 'bun test', 'vitest', 'jest', 'pytest', 'go test', 'cargo test'];
 
@@ -7,73 +12,11 @@ export const TEST_RUNNERS = ['node --test', 'npm test', 'npm run test', 'pnpm te
 const UNSAFE_RUNNER = /`|\$\(|[<>]/;
 const FD_DUP = /\d*>&\d+/g;
 const SHELLS = new Set(['sh', 'bash', 'zsh']);
-const ENV_WORD = /^\w+=/;
 const SAFE_DIR = /^[\w@+./-]+$/;
 const SEG = '\\.?[\\w@+-](?:[\\w@+.-]*[\\w@+-])?';
 // An absolute path token; the lookbehind keeps it from starting inside a relative path or after a {{PLACEHOLDER}}.
 const ABS_PATH = new RegExp(`(?<![\\w@+./}-])\\/(?:${SEG}\\/)*${SEG}`, 'g');
 const COMMIT_SHA = /\[[^\]\s]+(?: \([^)]*\))? ([0-9a-f]{7,40})\]/;
-
-// Splits text at the positions where `at(i)` returns a separator length (> 0) outside single and double quotes. A backslash
-// outside single quotes escapes the next character. The pieces are trimmed and the empty ones dropped.
-function splitOutsideQuotes(text, at) {
-  const pieces = [];
-  let quote = '';
-  let from = 0;
-  for (let i = 0; i < text.length; i += 1) {
-    const ch = text[i];
-    if (quote === "'") { if (ch === "'") quote = ''; continue; }
-    if (ch === '\\') { i += 1; continue; }
-    if (quote === '"') { if (ch === '"') quote = ''; continue; }
-    if (ch === "'" || ch === '"') { quote = ch; continue; }
-    const len = at(i);
-    if (len > 0) {
-      pieces.push(text.slice(from, i));
-      i += len - 1;
-      from = i + 1;
-    }
-  }
-  pieces.push(text.slice(from));
-  return pieces.map((p) => p.trim()).filter(Boolean);
-}
-
-// Separators: && || ; newline | and a background &; a & inside a redirection (2>&1, &>) is not a separator.
-function separatorLength(text, i) {
-  const ch = text[i];
-  if ((ch === '&' || ch === '|') && text[i + 1] === ch) return 2;
-  if (ch === ';' || ch === '\n' || ch === '|') return 1;
-  if (ch === '&' && text[i - 1] !== '<' && text[i - 1] !== '>') return 1;
-  return 0;
-}
-
-// The words of a segment with their start offsets; a quoted part stays inside its word, quotes included.
-function words(segment) {
-  const out = [];
-  let start = -1;
-  let quote = '';
-  for (let i = 0; i <= segment.length; i += 1) {
-    const ch = segment[i];
-    const space = ch === undefined || (quote === '' && /\s/.test(ch));
-    if (space) {
-      if (start >= 0) out.push({ raw: segment.slice(start, i), start });
-      start = -1;
-      continue;
-    }
-    if (start < 0) start = i;
-    if (quote === "'") { if (ch === "'") quote = ''; } else if (quote === '"') {
-      if (ch === '\\') i += 1; else if (ch === '"') quote = '';
-    } else if (ch === '\\') i += 1;
-    else if (ch === "'" || ch === '"') quote = ch;
-  }
-  return out;
-}
-
-// One shell word without its quotes: a single-quoted word is literal, a double-quoted one keeps \" and \\ unescaped.
-function unquote(raw) {
-  if (raw.length >= 2 && raw[0] === "'" && raw.endsWith("'")) return raw.slice(1, -1);
-  if (raw.length >= 2 && raw[0] === '"' && raw.endsWith('"')) return raw.slice(1, -1).replace(/\\(["\\])/g, '$1');
-  return raw;
-}
 
 // True when the text starts with a test runner.
 function startsWithRunner(text) {
@@ -248,43 +191,6 @@ function subjectOf(args, commands) {
   return null;
 }
 
-// The absolute paths a Bash command writes: the target of `>` or `>>` (a fd prefix such as `2>` included) and the files `tee` takes,
-// outside quotes and heredoc bodies. A relative path resolves against the cwd of the call, or the last `cd` before it in the same
-// command. A target with a variable, command substitution or glob is unknown and left out.
-const HEREDOC_BODY = /(<<-?\s*(['"]?)(\w+)\2[^\n]*)\n[\s\S]*?\n[ \t]*\3[ \t]*(?=\n|$)/g;
-const REDIRECT = /^\d*>>?(.*)$/s;
-export function bashWritesOf(command, cwd) {
-  const text = command.replace(HEREDOC_BODY, '$1');
-  const out = new Set();
-  let dir = typeof cwd === 'string' && posix.isAbsolute(cwd) ? cwd : null;
-  const add = (raw) => {
-    const target = unquote(raw);
-    if (target === '' || /[$`*?]/.test(target) || target.startsWith('&') || target === '/dev/null') return;
-    if (posix.isAbsolute(target)) out.add(posix.normalize(target));
-    else if (dir !== null) out.add(posix.resolve(dir, target));
-  };
-  for (const segment of splitOutsideQuotes(text, (i) => separatorLength(text, i))) {
-    const ws = words(segment.replace(/^[({\s]+/, ''));
-    let i = 0;
-    while (i < ws.length && ENV_WORD.test(ws[i].raw)) i += 1;
-    const head = ws[i] === undefined ? '' : unquote(ws[i].raw);
-    if (head === 'cd' && ws[i + 1] !== undefined) {
-      const to = unquote(ws[i + 1].raw);
-      if (posix.isAbsolute(to)) dir = posix.normalize(to);
-      else if (dir !== null) dir = posix.resolve(dir, to);
-      continue;
-    }
-    for (let j = i; j < ws.length; j += 1) {
-      const m = REDIRECT.exec(ws[j].raw);
-      if (m === null) {
-        if (head === 'tee' && j > i && !ws[j].raw.startsWith('-')) add(ws[j].raw);
-      } else if (m[1] !== '') add(m[1]);
-      else if (ws[j + 1] !== undefined) { add(ws[j + 1].raw); j += 1; }
-    }
-  }
-  return [...out];
-}
-
 // Per successful `git commit` command: the shas the commit's own output prints (`[branch abc1234] msg`), else the subject of the
 // commit's message. A sha another command echoed (`git rev-parse HEAD`) is never taken: it may name another commit.
 export function commitRefsOf(bashes) {
@@ -340,16 +246,4 @@ export function commitDirsOf(bashes) {
     }
   }
   return [...dirs];
-}
-
-// The plan task id of a task description, e.g. "T7 fix round 1 fixer" -> "T7".
-export function taskOf(description) {
-  const m = /^T(\d+)\b/.exec(description);
-  return m ? `T${m[1]}` : null;
-}
-
-// The plan file name (without .md) mentioned in a prompt.
-export function planOf(prompt) {
-  const m = /\d{4}-\d{2}-\d{2}-[a-z0-9]+(?:-[a-z0-9]+)+/.exec(prompt);
-  return m ? m[0] : null;
 }
