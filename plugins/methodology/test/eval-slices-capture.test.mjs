@@ -182,3 +182,24 @@ test('usage errors exit 2: unknown argument, unknown role, invalid role name, mi
     assert.match(help.out, /eval slices capture/);
   } finally { rmSync(fx.root, { recursive: true, force: true }); }
 });
+
+test('the capture child keeps the loopback recorder out of the proxy: NO_PROXY and no_proxy hold 127.0.0.1 and localhost beside an existing entry', async () => {
+  for (const [label, parent, expectUpper, expectLower] of [
+    ['with an existing entry', { HTTPS_PROXY: 'http://proxy.invalid:3128', NO_PROXY: 'corp.example,127.0.0.1', no_proxy: 'other.example' }, 'corp.example,127.0.0.1,localhost', 'other.example,127.0.0.1,localhost'],
+    ['with none', { HTTPS_PROXY: 'http://proxy.invalid:3128' }, '127.0.0.1,localhost', '127.0.0.1,localhost'],
+  ]) {
+    const fx = fixture();
+    try {
+      fx.env = { ...fx.env, ...parent };
+      const calls = [];
+      const spawn = async (bin, args, opts) => { calls.push({ args, env: opts.env }); return { stdout: args.includes('--version') ? '9.9.9 (Claude Code)' : '' }; };
+      const r = await run(fx, ['--bin', fx.bin], { spawn });
+      assert.equal(r.code, 1, 'the fake child records nothing, so the role is missed');
+      const child = calls.find((c) => !c.args.includes('--version'));
+      assert.equal(child.env.NO_PROXY, expectUpper, label);
+      assert.equal(child.env.no_proxy, expectLower, label);
+      assert.equal(child.env.HTTPS_PROXY, 'http://proxy.invalid:3128', 'the proxy variables themselves are kept');
+      assert.match(child.env.ANTHROPIC_BASE_URL, /^http:\/\/127\.0\.0\.1:\d+$/);
+    } finally { rmSync(fx.root, { recursive: true, force: true }); }
+  }
+});

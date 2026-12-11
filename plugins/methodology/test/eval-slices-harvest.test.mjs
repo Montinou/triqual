@@ -333,3 +333,24 @@ test('a retried task reads each dispatch its own activity row: after the dispatc
     f.cleanup();
   }
 });
+
+test('a malformed template file and a version that is not x.y.z both count as no-template, like run', () => {
+  const f = fixture();
+  try {
+    // B reads a template of the right version whose body is a JSON object but not a template; A reads a valid template under a
+    // version word that run (templateFile) refuses.
+    writeFileSync(join(f.paths.templates, V1, `${ROLE}.json`), JSON.stringify({ hello: 'world' }));
+    const r1 = harvest(f);
+    assert.equal(r1.excluded['no-template'], 5, 'the four dispatches of V1 and the V2 one have no usable template');
+    assert.equal(r1.written, 0);
+
+    const g = fixture();
+    try {
+      writeLines(join(g.root, 'proj', 'sess', 'subagents', 'agent-aaa1.jsonl'), subagent({ version: 'nightly', at: '2026-11-20T10:30:00Z' }));
+      g.addTemplate('nightly');
+      const r2 = harvest(g);
+      assert.ok(!casesOf(g.paths).some((n) => n.startsWith('aaa1-')), 'a template under a non-x.y.z version is not used');
+      assert.equal(r2.excluded['no-template'], 2, 'aaa1 (nightly) and ccc3 (no template)');
+    } finally { g.cleanup(); }
+  } finally { f.cleanup(); }
+});

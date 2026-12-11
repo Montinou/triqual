@@ -340,7 +340,7 @@ test('a failing step exits 1 and the later steps still run', async () => {
   assert.equal(reportFiles(s).length, 1);
 });
 
-test('grade gets the budget left after every result row appended this round, paired or not', async () => {
+test('grade gets the judge budget left after every result row appended this round, paired or not', async () => {
   const s = setup();
   const graded = [];
   const steps = {
@@ -353,9 +353,9 @@ test('grade gets the budget left after every result row appended this round, pai
   };
   await main(['--budget', '1', '--paid'], { ...s.deps, steps });
   assert.equal(graded.length, 1);
-  const budget = Number(graded[0][graded[0].indexOf('--budget') + 1]);
-  assert.ok(budget <= 0.4 + 1e-9, `grade budget ${budget} exceeds 1 - 0.6`);
-  assert.ok(budget >= 0);
+  assert.ok(!graded[0].includes('--budget'), 'the round passes the judge budget itself, never --budget (grade would subtract the ungraded rows again)');
+  const budget = Number(graded[0][graded[0].indexOf('--judge-budget') + 1]);
+  assert.ok(Math.abs(budget - 0.4) < 1e-9, `grade judge budget ${budget} is not 1 - 0.6`);
 });
 
 test('grade gets a zero budget, never a negative one, when the runs spent more than the round budget', async () => {
@@ -369,7 +369,7 @@ test('grade gets a zero budget, never a negative one, when the runs spent more t
     grade: async (argv) => { graded.push(argv); return 0; },
   };
   await main(['--budget', '1', '--paid'], { ...s.deps, steps });
-  assert.equal(Number(graded[0][graded[0].indexOf('--budget') + 1]), 0);
+  assert.equal(Number(graded[0][graded[0].indexOf('--judge-budget') + 1]), 0);
 });
 
 test('an invalid entry exits 2 and leaves every existing arms file byte-identical, earlier roles included', async () => {
@@ -403,4 +403,73 @@ test('an invalid entry creates no arms file for any role when none existed', asy
   rmSync(s.paths.arms, { recursive: true, force: true });
   assert.equal(await main(['--paid'], s.deps), 2);
   assert.ok(!existsSync(s.paths.arms) || readdirSync(s.paths.arms).length === 0);
+});
+
+const append = (file, row) => writeFileSync(file, `${readFileSync(file, 'utf8')}${JSON.stringify(row)}\n`);
+const argAfter = (argv, flag) => Number(argv[argv.indexOf(flag) + 1]);
+
+test('the judge gets B - S through the real grade even when earlier rounds left ungraded pairs whose rows cost more than the rest', async () => {
+  const s = setup();
+  // an earlier round left one ungraded pair that needs the judge: a case with a transcript, a control and a differing arm row of 1 USD each.
+  mkdirSync(s.paths.cases, { recursive: true });
+  const rec = (o) => JSON.stringify({ cwd: '/w', version: '2.1.100', timestamp: '2026-11-20T10:00:00Z', ...o });
+  const transcript = join(s.root, 'agent-xxx1.jsonl');
+  writeFileSync(transcript, [
+    rec({ type: 'user', message: { role: 'user', content: 'implement the task' } }),
+    rec({ type: 'assistant', message: { id: 'm1', role: 'assistant', content: [{ type: 'text', text: 'plan' }] } }),
+    rec({ type: 'user', message: { role: 'user', content: 'go on' } }),
+    rec({ type: 'assistant', message: { id: 'm2', role: 'assistant', content: [{ type: 'text', text: 'decision' }] } }),
+  ].join('\n') + '\n');
+  writeFileSync(join(s.paths.cases, 'old.json'), JSON.stringify({ v: 1, sliceId: 'old', role: ROLE, kind: 'test-write', transcript, cutIndex: 3, ccVersion: '2.1.100', original: { model: 'm', effort: 'high' } }));
+  const tool = (path) => [{ type: 'tool_use', id: 'tu', name: 'Write', input: { file_path: path } }];
+  append(s.paths.results, { sliceId: 'old', arm: 'control', sample: 1, action: tool('/w/test/a.test.mjs'), usage: null, usd: 1, at: AT });
+  append(s.paths.results, { sliceId: 'old', arm: 'low', sample: 1, action: tool('/w/src/a.mjs'), usd: 1, at: AT });
+  const verdictsBefore = readFileSync(s.paths.verdicts, 'utf8').split('\n').filter((l) => l !== '').length;
+  const judgeCalls = [];
+  s.deps.fetch = async (url, init) => {
+    judgeCalls.push(JSON.parse(init.body).model);
+    return {
+      status: 200, headers: { get: () => null },
+      text: async () => JSON.stringify({ id: 'm', type: 'message', role: 'assistant', model: JUDGE.model, usage: { input_tokens: 1000, output_tokens: 100 }, content: [{ type: 'text', text: JSON.stringify({ worse: false, newDefect: false }) }] }),
+    };
+  };
+  const steps = { run: async () => 0, harvest: async () => 0 };
+  // B = 2.01 and S = 0: the two ungraded rows (2 USD) would leave 0.01, below one judge call, if grade subtracted them again.
+  await main(['--budget', '2.01', '--paid'], { ...s.deps, steps });
+  assert.equal(judgeCalls.length, 2, `${s.text()}\n${s.errText()}`);
+  assert.match(s.text(), /\[grade\] grade: pairs \d+, code \d+, judged \d+, ties \d+, errors 0; usd [\d.]+ of 2\.01\n/);
+  assert.equal(readFileSync(s.paths.verdicts, 'utf8').split('\n').filter((l) => l !== '').length, verdictsBefore + 1);
+});
+
+test('validate gets the budget left after the run rows and the judge spend of this round, never a negative one', async () => {
+  const s = setup();
+  const seen = {};
+  const steps = {
+    run: async () => { append(s.paths.results, { sliceId: 'new', arm: 'control', sample: 1, action: [], usage: null, usd: 0.6, at: AT }); return 0; },
+    grade: async (argv, d) => {
+      seen.grade = argv;
+      // a judge verdict row of 0.3 USD, as a judged pair of this round
+      append(s.paths.verdicts, { pairId: 'new|low|1', sliceId: 'new', role: ROLE, kind: 'test-write', arm: 'low', sample: 1, decidedBy: 'judge', verdict: 'same', newDefect: false, promptHash: JUDGE.hash, model: JUDGE.model, usd: 0.3, at: AT });
+      d.stdout.write('grade: pairs 1, code 0, judged 1, ties 0, errors 0; usd 0.3 of 0.4\n');
+      return 0;
+    },
+    validate: async (argv) => { seen.validate = argv; return 0; },
+  };
+  await main(['--budget', '1', '--paid'], { ...s.deps, steps });
+  assert.ok(Math.abs(argAfter(seen.grade, '--judge-budget') - 0.4) < 1e-9);
+  assert.ok(Math.abs(argAfter(seen.validate, '--budget') - 0.1) < 1e-9, `validate budget ${seen.validate}`);
+  assert.ok(seen.validate.includes('--paid'));
+
+  const t = setup();
+  const seenT = {};
+  await main(['--budget', '1', '--paid'], {
+    ...t.deps,
+    steps: {
+      run: async () => { append(t.paths.results, { sliceId: 'new', arm: 'control', sample: 1, action: [], usage: null, usd: 0.6, at: AT }); return 0; },
+      // the judge spent 0.7 although 0.4 was left: error outcomes cost money without a verdict row, so only the printed spend knows it
+      grade: async (argv, d) => { d.stdout.write('grade: pairs 1, code 0, judged 0, ties 0, errors 1; usd 0.7 of 0.4\n'); return 1; },
+      validate: async (argv) => { seenT.validate = argv; return 0; },
+    },
+  });
+  assert.equal(argAfter(seenT.validate, '--budget'), 0);
 });

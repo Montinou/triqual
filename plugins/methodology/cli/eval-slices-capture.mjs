@@ -2,8 +2,9 @@
 // For every role it starts the loopback recorder (lib/eval-slices-recorder.mjs), spawns `claude -p` against it (the recorder
 // is its API base, the key a dummy, so no request leaves the machine and no API cost is incurred), and stores the captured
 // system prompt and tools as <evals>/slices/templates/<ccVersion>/<role>.json (lib/eval-slices-template.mjs, redacted).
-// The child gets the credential-stripped environment of lib/eval-auth.mjs plus ANTHROPIC_BASE_URL, ANTHROPIC_API_KEY=capture-dummy
-// and CLAUDE_CONFIG_DIR, an empty temp directory as cwd and as config dir (both removed afterwards), and the roles plugin as
+// The child gets the credential-stripped environment of lib/eval-auth.mjs plus ANTHROPIC_BASE_URL, ANTHROPIC_API_KEY=capture-dummy,
+// CLAUDE_CONFIG_DIR and NO_PROXY/no_proxy extended with 127.0.0.1,localhost (so a proxied host cannot route the child around
+// the loopback recorder), an empty temp directory as cwd and as config dir (both removed afterwards), and the roles plugin as
 // --plugin-dir. Roles default to every *.md of the roles plugin's agents directory; a role body is its file without front matter.
 // Prints `<role> <ccVersion> captured|missed` per role, then `captured <k> of <n>`; never prompt text, template content or a secret.
 // Exit codes: 0 every role captured; 1 a role missed, no roles, or the claude version unreadable; 2 usage.
@@ -39,6 +40,13 @@ const USAGE = [
   '  triqual eval slices capture --help',
   '',
 ].join('\n');
+
+// The value of NO_PROXY/no_proxy with the loopback hosts of the recorder added once (an existing entry is kept, in its place).
+const LOOPBACK = ['127.0.0.1', 'localhost'];
+const withLoopback = (value) => {
+  const parts = typeof value === 'string' ? value.split(',').map((p) => p.trim()).filter((p) => p !== '') : [];
+  return [...parts, ...LOOPBACK.filter((h) => !parts.includes(h))].join(',');
+};
 
 const clip = (s) => (s.length > 40 ? `${s.slice(0, 40)}...` : s);
 
@@ -101,7 +109,10 @@ export async function main(argv, {
       const recorder = await startRecorder({ role, roleBody, agentPrompt: AGENT_PROMPT });
       try {
         const args = ['-p', MAIN_PROMPT, '--exclude-dynamic-system-prompt-sections', '--plugin-dir', pluginDir];
-        const childEnvironment = { ...base, ANTHROPIC_BASE_URL: recorder.url, ANTHROPIC_API_KEY: DUMMY_KEY, CLAUDE_CONFIG_DIR: temp() };
+        const childEnvironment = {
+          ...base, ANTHROPIC_BASE_URL: recorder.url, ANTHROPIC_API_KEY: DUMMY_KEY, CLAUDE_CONFIG_DIR: temp(),
+          NO_PROXY: withLoopback(base.NO_PROXY), no_proxy: withLoopback(base.no_proxy),
+        };
         try {
           await spawn(bin, args, { env: childEnvironment, cwd: temp(), timeoutMs: captureTimeoutMs, detached: true });
         } catch { /* a child that cannot run leaves the role missed */ }

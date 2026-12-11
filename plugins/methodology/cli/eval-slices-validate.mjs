@@ -1,4 +1,4 @@
-// `triqual eval slices validate [--paid]`: re-validates the slice judge against the owner's gold labels (<evals>/slices/gold.jsonl,
+// `triqual eval slices validate [--budget <usd>] [--paid]`: re-validates the slice judge against the owner's gold labels (<evals>/slices/gold.jsonl,
 // written by the calibration page, never by this command). Every gold pair that has no judge row under the current prompt hash is
 // judged (lib/eval-slices-judge.mjs, two Messages API calls through the credential chain, the turns in opposite orders, which one
 // first alternates with the pair's position) and the verdict row is appended to <evals>/slices/verdicts.jsonl in the schema of
@@ -9,7 +9,9 @@
 // transcript is not judged and counts as undecided. Judge calls need --paid and an entry of the chain with an API key or token. A
 // judge reply that is not the expected JSON, a failed call or a usage limit writes no row for that pair and the command exits 1
 // (a limit stops the run; the line is still printed from what is known). Prints counts, the hash, the model and rates only: never
-// transcript text, judge output or a secret.
+// transcript text, judge output or a secret. --budget <usd> caps the judge spend of the run (the sum of the usd of the judge outcomes,
+// errors included): no pair is started once the spend has reached it (the pair in flight finishes, so it can be overshot); a run
+// stopped that way is partial, prints `unusable (budget reached)` whatever the counts say, and exits 1. Without --budget there is no cap.
 // Exit codes: 0 computed (usable or not, or --help); 1 a judge error, a limit, no gold file or rows, no usable credential entry,
 // a missing --paid or a failed write; 2 usage (also an unreadable judge prompt or a judge model without a price).
 // Files: <evals>/slices/{cases,results.jsonl,gold.jsonl (read only),verdicts.jsonl}, evals/slices/judge.md (deps.judgeFile
@@ -36,11 +38,13 @@ const JUDGE_FILE = fileURLToPath(new URL('../evals/slices/judge.md', import.meta
 
 const USAGE = [
   'usage:',
-  '  triqual eval slices validate [--paid]',
+  '  triqual eval slices validate [--budget <usd>] [--paid]',
   '      Judges every pair of <evals dir>/slices/gold.jsonl that has no judge verdict under the current judge prompt hash (two calls per',
   '      pair, appended to <evals dir>/slices/verdicts.jsonl), then prints the judge hash, model, TPR and TNR with Wilson 90% intervals,',
   '      the class counts and whether the judge is usable. gold.jsonl is never written. The judge calls the paid API, so they need --paid;',
-  '      pairs already judged under the hash cost nothing. A judge reply that is not the expected JSON writes no row and exits 1.',
+  '      pairs already judged under the hash cost nothing.',
+  '      --budget <usd> caps the judge spend of the run: no pair is started once it is reached, and that partial run is reported as unusable (exit 1).',
+  '      A judge reply that is not the expected JSON writes no row and exits 1.',
   '  triqual eval slices validate --help',
   '',
 ].join('\n');
@@ -55,11 +59,19 @@ export async function main(argv, deps = {}) {
   const fail = (s) => stderr.write(`triqual eval slices validate: ${s}\n`);
   const usage = (m) => { stderr.write(`triqual eval slices validate: ${m}\n${USAGE}`); return 2; };
 
-  const opts = { paid: false, help: false };
-  for (const arg of argv) {
+  const opts = { paid: false, help: false, budget: null };
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
     if (arg === '--paid') opts.paid = true;
     else if (arg === '--help' || arg === '-h') opts.help = true;
-    else return usage(`unknown argument ${clip(arg)}`);
+    else {
+      const m = /^--budget(?:=(.*))?$/s.exec(arg);
+      if (!m) return usage(`unknown argument ${clip(arg)}`);
+      const value = m[1] ?? argv[++i];
+      if (value === undefined || value === '' || (m[1] === undefined && value.startsWith('--'))) return usage('--budget needs a value');
+      if (!/^\d+(\.\d+)?$/.test(value) || !Number.isFinite(Number(value))) return usage('--budget must be a number of USD >= 0');
+      opts.budget = Number(value);
+    }
   }
   if (opts.help) { stdout.write(USAGE); return 0; }
 
@@ -82,6 +94,7 @@ export async function main(argv, deps = {}) {
   const toJudge = [...new Set(gold.map((g) => g.pairId))].filter((id) => !judged.has(id) && pairById.has(id)).map((id) => pairById.get(id));
 
   let failed = false;
+  let budgetStopped = false;
   if (toJudge.length > 0) {
     if (!opts.paid) { fail(PAID_NOTE); return 1; }
     let chain;
@@ -95,11 +108,14 @@ export async function main(argv, deps = {}) {
     const reasons = new Set();
     let errors = 0;
     let limited = false;
+    let spent = 0;
     try {
       for (const [i, pair] of toJudge.entries()) {
+        if (opts.budget !== null && spent >= opts.budget) { budgetStopped = true; break; }
         const tail = tailOf(caseById.get(pair.sliceId));
         if (tail === null) { errors += 1; reasons.add('transcript unreadable'); continue; }
         const outcome = await judgePair({ judge, tail, a: pair.a.action, b: pair.b.action, swapFirst: i % 2 === 1, call });
+        spent += finite(outcome.usd);
         if (outcome.limit) { limited = true; break; }
         if (outcome.error !== undefined) { errors += 1; reasons.add(clip(String(outcome.error))); continue; }
         appendPrivate(paths.verdicts, verdictRow(pair, {
@@ -113,11 +129,12 @@ export async function main(argv, deps = {}) {
     }
     if (reasons.size > 0) fail(`judge errors: ${[...reasons].slice(0, 3).join('; ')}`);
     if (limited) fail(LIMIT_NOTE);
-    failed = errors > 0 || limited;
+    if (budgetStopped) fail(`the budget of ${opts.budget} USD was reached`);
+    failed = errors > 0 || limited || budgetStopped;
   }
 
   const r = validateJudge({ gold, verdicts: verdictRows(), promptHash: judge.hash });
-  const verdict = r.usable ? 'usable' : `unusable (${r.reason})`;
+  const verdict = budgetStopped ? 'unusable (budget reached)' : r.usable ? 'usable' : `unusable (${r.reason})`;
   say(`judge ${judge.hash.slice(0, 12)} ${judge.model}: TPR ${rate(r.tpr, r.tprCI)}, TNR ${rate(r.tnr, r.tnrCI)}; positives ${r.positives}, negatives ${r.negatives}, undecided ${r.undecided}: ${verdict}`);
   return failed ? 1 : 0;
 }

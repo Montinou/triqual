@@ -3,8 +3,10 @@
 // Per role: harvest (cli/eval-slices-harvest.mjs), write <evals>/slices/arms/<role>.json (0600) and run (cli/eval-slices-run.mjs) with
 // the budget left. The round's spent is the sum of `usd` of the result rows appended to results.jsonl since the round started (rows
 // are counted by position, so rows of earlier rounds never count); a role is skipped, and its line says so, when nothing is left.
-// Then, once, grade (it gets the budget left after every result row of this round, paired or not: it also subtracts the cost of the
-// ungraded pairs' rows itself, so the overlap errs toward spending less), validate and report.
+// Then, once, grade (`--judge-budget` = what is left after every result row of this round, paired or not; never `--budget`, which
+// grade would reduce again by the rows of every ungraded pair, this round's and earlier rounds', down to a judge budget of 0),
+// validate (`--budget` = what is left after the run rows and the judge spend of grade, so the gold re-judging stays inside the
+// round's cap; a validate cut by it is a partial run and reads as unusable) and report.
 // For every pooled row of the report with decision `non-inferior`, a `usdPerSlice` strictly below control's, the control's model in
 // the roles file and an effort other than control's, proposeEffort (lib/eval-slices-pr.mjs) opens a draft PR (from = control's
 // effort, to = the arm's) citing the report file; a proposal origin already has or an earlier round already pushed is skipped, prints
@@ -51,7 +53,7 @@ const USAGE = [
   '  triqual eval slices round [--budget <usd>] [--paid]',
   '      Runs one round over the roles of <config>/slice-roles.json ({ "<role>": { "arms": { "control": { model, effort }, ... } } }):',
   '      per role it harvests, writes <evals dir>/slices/arms/<role>.json and runs the replay with the budget left; then it grades,',
-  '      validates the judge and writes the report once. For each cheaper arm of the control\'s model that the report calls non-inferior',
+  '      validates the judge (within the budget left) and writes the report once. For each cheaper arm of the control\'s model that the report calls non-inferior',
   '      it opens a draft pull request that changes the role\'s effort and cites the report file. It never merges.',
   `      --budget is in USD (default ${DEFAULT_BUDGET}) for the whole round (runs and judge). The paid steps need --paid.`,
   '      Prints one line per step and `round: prs <n>, report <file>`. Exit 0 report written and no step failed, 1 a step failed, 2 usage.',
@@ -124,8 +126,12 @@ function loadRoles(rolesFile, armsFile) {
   return { roles };
 }
 
-// The usd of the result rows after the first `from` rows.
+// The usd of the rows after the first `from` rows.
 const spentSince = (file, from) => readJsonl(file).rows.slice(from).reduce((t, r) => t + (typeof r.usd === 'number' && Number.isFinite(r.usd) ? r.usd : 0), 0);
+
+// The `usd <x>` of the last line of grade (`...; usd <x> of <judge budget>`), or 0: it counts the outcomes that wrote no row too.
+const GRADE_SPEND = /; usd ([0-9]+(?:\.[0-9]+)?) of /;
+const printedSpend = (line) => Number(GRADE_SPEND.exec(line ?? '')?.[1] ?? 0);
 
 export async function main(argv, deps = {}) {
   const { env = process.env, stdout = process.stdout, stderr = process.stderr, now = () => new Date(), cwd = process.cwd() } = deps;
@@ -147,7 +153,9 @@ export async function main(argv, deps = {}) {
   const previous = readState(paths.state);
   const counts = countNewDispatches({ root: transcriptsRoot(env, home), since: previous?.lastRoundAt ?? null, roles: [...roles.keys()] });
   const startRows = readJsonl(paths.results).rows.length;
+  const startVerdicts = readJsonl(paths.verdicts).rows.length;
   let failed = false;
+  let lastLine = '';
 
   // One step of the round, in-process with the round's deps and a captured stdout; prints its last line (or `show`).
   const step = async (label, name, argv2, { show, extra } = {}) => {
@@ -163,6 +171,7 @@ export async function main(argv, deps = {}) {
       out.push(`failed: ${err?.code ?? err?.name ?? 'error'}\n`);
     }
     const last = out.join('').split('\n').filter((l) => l.trim() !== '').at(-1) ?? 'no output';
+    lastLine = last;
     say(`[${label}] ${show ? show(code) : last}${code === 0 ? '' : ` (exit ${code})`}`);
     if (code !== 0) failed = true;
     return code;
@@ -178,8 +187,10 @@ export async function main(argv, deps = {}) {
     }
     await step('run', 'run', ['--role', role, '--arms', file, '--budget', left.toFixed(6), ...paid]);
   }
-  await step('grade', 'grade', ['--budget', Math.max(0, opts.budget - spentSince(paths.results, startRows)).toFixed(6), ...paid]);
-  await step('validate', 'validate', [...paid]);
+  const runSpent = spentSince(paths.results, startRows);
+  await step('grade', 'grade', ['--judge-budget', Math.max(0, opts.budget - runSpent).toFixed(6), ...paid]);
+  const gradeSpent = Math.max(printedSpend(lastLine), spentSince(paths.verdicts, startVerdicts));
+  await step('validate', 'validate', ['--budget', Math.max(0, opts.budget - runSpent - gradeSpent).toFixed(6), ...paid]);
 
   let reportAt = null;
   const reportCode = await step('report', 'report', [], { extra: { now: () => (reportAt = now()) }, show: (code) => (code === 0 ? 'written' : 'not written') });
