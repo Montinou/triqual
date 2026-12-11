@@ -194,6 +194,71 @@ test('buildReport: ties are counted apart and judge rows under another hash are 
   assert.equal(pooled.worseRaw, 0.05);
 });
 
+// A judge with tpr = tnr = 0.9: 20 gold positives (18 judged worse) and 20 gold negatives (18 judged not-worse).
+function ninetyGold() {
+  const gold = [];
+  const verdicts = [];
+  for (let i = 0; i < 40; i += 1) {
+    const positive = i < 20;
+    const sliceId = `g90-${i}`;
+    const pairId = `${sliceId}|control-b|1`;
+    const agrees = positive ? i < 18 : i < 38;
+    gold.push({ pairId, label: positive ? 'worse' : 'fine', at: AT });
+    verdicts.push({
+      pairId, sliceId, role: 'gold-role', kind: 'test-write', arm: 'control-b', sample: 1, decidedBy: 'judge',
+      verdict: positive === agrees ? 'worse' : 'not-worse', newDefect: false, promptHash: HASH, model: JUDGE.model, usd: 0.1, at: AT,
+    });
+  }
+  return { gold, verdicts };
+}
+
+// `arm` of `role`: `code` code-decided same pairs, then `judged` judge-decided pairs of which the first `worse` are worse.
+function mixedArm(arm, { code, judged, worse, role = 'mix-role' }) {
+  const verdicts = [];
+  const results = [];
+  for (let i = 0; i < code + judged; i += 1) {
+    const sliceId = `${role}-${i}`;
+    const byCode = i < code;
+    verdicts.push({
+      pairId: `${sliceId}|${arm}|1`, sliceId, role, kind: 'test-write', arm, sample: 1, decidedBy: byCode ? 'code' : 'judge',
+      verdict: byCode ? 'same' : (i - code < worse ? 'worse' : 'not-worse'), newDefect: false,
+      promptHash: byCode ? null : HASH, model: byCode ? null : JUDGE.model, usd: 0, at: AT,
+    });
+    results.push({ sliceId, arm, sample: 1, action: [], usage: null, usd: 0.5, at: AT });
+  }
+  return { verdicts, results };
+}
+
+test('buildReport: the corrected worse rate and its bounds are over the judge-graded pairs, scaled to all pairs', () => {
+  // 40 pairs: 20 code-decided same, 20 judged with 6 worse; judge tpr = tnr = 0.9. Hand computed: judged rate 6/20 = 0.3, corrected
+  // (0.3 + 0.9 - 1) / 0.8 = 0.25; Wilson 90% of 6/20 = [0.16385, 0.48383] -> corrected [0.0798, 0.4798]; all scaled by 20/40.
+  const low = mixedArm('low', { code: 20, judged: 20, worse: 6 });
+  const base = mixedArm('control-b', { code: 20, judged: 20, worse: 6 });
+  const g = ninetyGold();
+  const report = buildReport({ verdicts: [...low.verdicts, ...base.verdicts, ...g.verdicts], results: [...low.results, ...base.results], gold: g.gold, judge: JUDGE, at: AT });
+  near(report.judge.tpr, 0.9);
+  near(report.judge.tnr, 0.9);
+  const pooled = row(report, 'mix-role/low/all');
+  assert.equal(pooled.pairs, 40);
+  assert.equal(pooled.worseRaw, 6 / 40);
+  near(pooled.worse, 0.125);
+  assert.ok(Math.abs(pooled.worseCI[0] - 0.0399) < 0.0005, `lower ${pooled.worseCI[0]}`);
+  assert.ok(Math.abs(pooled.worseCI[1] - 0.2399) < 0.0005, `upper ${pooled.worseCI[1]}`);
+  near(pooled.floor, 0.125);
+  near(row(report, 'mix-role/control-b/all').worse, 0.125);
+});
+
+test('buildReport: an arm whose pairs were all decided by code has a worse rate of 0 and bounds [0, 0]', () => {
+  const low = mixedArm('low', { code: 5, judged: 0, worse: 0 });
+  const g = perfectGold();
+  const report = buildReport({ verdicts: [...low.verdicts, ...g.verdicts], results: low.results, gold: g.gold, judge: JUDGE, at: AT });
+  const pooled = row(report, 'mix-role/low/all');
+  assert.equal(pooled.pairs, 5);
+  assert.equal(pooled.worseRaw, 0);
+  assert.equal(pooled.worse, 0);
+  assert.deepEqual(pooled.worseCI, [0, 0]);
+});
+
 // ---- the command
 
 function setup({ withGold = true, lowPairs = 40, rows = true } = {}) {
