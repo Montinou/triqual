@@ -2,7 +2,8 @@
 // refresh repeats, with no CLI call and no TTY. Both follow Claude's enabled state (user-scope enabledPlugins) and use
 // the user-scope installs only. Each function edits the given manifest entry; the caller holds the manifest lock.
 import {
-  existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, symlinkSync, unlinkSync,
+  existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, rmdirSync, symlinkSync,
+  unlinkSync,
 } from 'node:fs';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { randomBytes } from 'node:crypto';
@@ -29,16 +30,40 @@ export function linkState(path) {
   return { kind: 'link', text, abs: resolve(dirname(path), text), dangling: !existsSync(path) };
 }
 
-// Points `path` at `target` in one rename, replacing a link that is there.
-export function placeLink(target, path) {
+const LINK_FS = { renameSync, unlinkSync, rmdirSync, lstatSync };
+
+// Points `path` at `target` in one rename, replacing a link that is there. Windows refuses to rename onto an existing
+// directory link (EPERM, also EEXIST or ENOTEMPTY): there the old link alone is removed (a directory symlink or junction
+// with rmdir, never its target) and the rename is tried once more, so the swap is not atomic on Windows. Anything at
+// `path` that is not a link is never removed.
+export function placeLink(target, path, fsOps = LINK_FS) {
   const tmp = join(dirname(path), `.${basename(path)}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
   symlinkSync(target, tmp);
   try {
-    renameSync(tmp, path);
+    replaceAt(tmp, path, fsOps);
   } catch (err) {
-    try { unlinkSync(tmp); } catch { /* already gone */ }
+    try { unlinkSync(tmp); } catch { try { rmdirSync(tmp); } catch { /* already gone */ } }
     throw err;
   }
+}
+
+// Renames `tmp` onto `path`; on EPERM, EEXIST or ENOTEMPTY with a link at `path`, removes that link and renames again.
+export function replaceAt(tmp, path, fsOps = LINK_FS) {
+  try {
+    fsOps.renameSync(tmp, path);
+    return;
+  } catch (err) {
+    if (!['EPERM', 'EEXIST', 'ENOTEMPTY'].includes(err.code)) throw err;
+    let st;
+    try { st = fsOps.lstatSync(path); } catch { throw err; }
+    if (!st.isSymbolicLink()) throw err;
+    try {
+      fsOps.unlinkSync(path);
+    } catch {
+      fsOps.rmdirSync(path);
+    }
+  }
+  fsOps.renameSync(tmp, path);
 }
 
 // True when `abs` lies in the cache of a plugin the supersedes patterns name: `<name>@*` matches any marketplace's

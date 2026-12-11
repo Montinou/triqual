@@ -3,6 +3,11 @@
 What changed in each plugin, newest first. The plugin version in each entry is the one the release sets in its
 `plugin.json`; the plugins table in the [README](README.md) shows what the marketplace carries now.
 
+## methodology 1.20.1
+
+- methodology: `triqual sync` works with Codex on Windows (#119). Commands now start through `resolveSpawn` (`cli/lib/run.mjs`): on Windows it finds the command on `PATH` with `PATHEXT` and runs an npm `.cmd` or `.bat` shim through `cmd.exe /d /s /c` with every argument quoted, so `codex` installed with npm is found instead of failing with `spawn codex ENOENT` (which also made `codex-config` and `codex-depth` restore their edits). Repointing a Codex skill link no longer fails with EPERM on Windows: when the rename onto an existing directory link is refused, the old link alone is removed and the rename is tried again (`replaceAt` in `cli/lib/harness-links.mjs`; never anything that is not a link). Elsewhere nothing changes.
+- Update the plugin and run `triqual sync` again; stale skill links (for example ones still pointing at an older methodology version) are repointed.
+
 ## methodology 1.20.0
 
 - methodology: the evals can start from no labels. `triqual eval review propose` no longer requires the taxonomy's examples (at least 3 labeled sessions per category), since proposing is how the first labels are made; `check`, `judge`, `referee`, `rates` and `improve` still require them. The plugin ships `evals/taxonomy.example.json` with one category per shipped judge and code check and no examples: copy it to `<evals>/taxonomy.json`, run `triqual eval review propose --accept`, then fill each category's `examples` with three of the labeled sessions in `label-categories.jsonl` that show it.
