@@ -1,5 +1,6 @@
 // Builds the report of the slice replay: per role, arm and kind the counts of `slices grade` verdicts, the agreement and `new defect`
-// rates, the `worse` rate corrected for the judge's error (Rogan-Gladen, Wilson 90% bounds), the cost per slice, the noise floor and,
+// rates, the `worse` rate corrected for the judge's error (Rogan-Gladen, Wilson 90% bounds, over the judge-graded pairs and scaled by
+// their share of all pairs: code-decided `same` pairs are certain negatives the judge never graded), the cost per slice, the noise floor and,
 // on the pooled row of each arm other than `control` and `control-b`, the non-inferiority decision. Pure: it reads and writes
 // nothing and prints nothing; rows and ids only, never transcript or judge text. Report shape (Shared Contracts of the plan):
 //   { v: 1, at, judge: { promptHash, model, tpr, tnr, tprCI, tnrCI, usable, reason }, rows: [row] }
@@ -19,19 +20,28 @@ const BASELINES = new Set(['control', 'control-b']);
 export function buildReport({ verdicts, results, gold, judge, at }) {
   const v = validateJudge({ gold, verdicts, promptHash: judge.hash });
   const judgeOut = { promptHash: judge.hash, model: judge.model, tpr: v.tpr, tnr: v.tnr, tprCI: v.tprCI, tnrCI: v.tnrCI, usable: v.usable, reason: v.reason };
-  const correct = (k, n) => (v.usable && n > 0 && v.tpr !== null && v.tnr !== null ? correctedRate(k, n, v.tpr, v.tnr) : null);
+  // The judge's error only touches the pairs it graded: the code-decided `same` pairs are certain negatives. So the rate is corrected
+  // over the judged pairs and scaled by their share of all pairs; with no judged pair it is 0 and its bounds [0, 0].
+  const correct = (t) => {
+    if (!v.usable || t.pairs === 0 || v.tpr === null || v.tnr === null) return null;
+    if (t.judgePairs === 0) return { rate: 0, ci: [0, 0] };
+    const c = correctedRate(t.judgeWorse, t.judgePairs, v.tpr, v.tnr);
+    if (c === null) return null;
+    const share = t.judgePairs / t.pairs;
+    return { rate: c.rate * share, ci: [c.ci[0] * share, c.ci[1] * share] };
+  };
   const rate = (k, n) => (n > 0 ? k / n : null);
 
   const tallies = tally({ verdicts, results, promptHash: judge.hash });
   const baseline = new Map();
   for (const t of tallies) {
     if (t.arm === 'control-b' && t.kind === null) {
-      baseline.set(t.role, { floor: correct(t.worse, t.pairs)?.rate ?? null, newDefect: rate(t.newDefect, t.pairs) });
+      baseline.set(t.role, { floor: correct(t)?.rate ?? null, newDefect: rate(t.newDefect, t.pairs) });
     }
   }
 
   const rows = tallies.map((t) => {
-    const c = correct(t.worse, t.pairs);
+    const c = correct(t);
     const base = baseline.get(t.role) ?? { floor: null, newDefect: null };
     const row = {
       id: `${t.role}/${t.arm}/${t.kind ?? 'all'}`,
