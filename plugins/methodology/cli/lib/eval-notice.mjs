@@ -54,8 +54,10 @@ function newestReportAt(reports) {
 
 // The `evals: a slices round is due (...)` line, or null: null when `rolesFile` (slice-roles.json) is absent or unreadable, a
 // state.json is there but corrupt, or nothing is due. `root` is the transcripts root, scanned only for transcripts newer than the
-// last round and only when the report's age does not already make a round due. `now` is a Date or epoch ms. Never throws.
-export function slicesNotice({ evals, rolesFile, root, now } = {}) {
+// last round and only when the report's age does not already make a round due. The scan is incremental (<evals>/slices/scan.json) and
+// reads at most READ_BUDGET bytes per call (`readBudget`, `readRange`: injectable for tests); a call that runs out of budget before
+// any role reaches 30 says nothing and the next call goes on. `now` is a Date or epoch ms. Never throws.
+export function slicesNotice({ evals, rolesFile, root, now, readBudget, readRange } = {}) {
   try {
     const roles = Object.keys(JSON.parse(readFileSync(rolesFile, 'utf8')));
     const paths = slicesPaths({ TRIQUAL_EVALS_DIR: evals }, '');
@@ -70,7 +72,9 @@ export function slicesNotice({ evals, rolesFile, root, now } = {}) {
     }
     let due = roundDue({ state, lastReportAt, counts: {}, now });
     if (!due.due && roles.length > 0) {
-      const counts = countNewDispatches({ root, since: state?.lastRoundAt ?? lastReportAt, roles, limit: DUE_DISPATCHES });
+      const counts = countNewDispatches({
+        root, since: state?.lastRoundAt ?? lastReportAt, roles, limit: DUE_DISPATCHES, cacheFile: join(paths.root, 'scan.json'), readBudget, readRange,
+      });
       due = roundDue({ state, lastReportAt, counts, now });
     }
     return due.due ? `evals: a slices round is due (${due.reason}): run triqual eval slices round` : null;

@@ -185,6 +185,57 @@ test('a failed PR step is a failed round (exit 1) but the report and the state a
   assert.ok(!s.text().includes('SECRET-STDERR') && !s.errText().includes('SECRET-STDERR'));
 });
 
+// proposeEffort's pre-checks answer through `run`: `show` is what the role file at origin prints, `remote` what ls-remote prints.
+const withOrigin = (s, { show = '---\nname: x\neffort: high\n---\n', remote = '' } = {}) => {
+  s.deps.run = (cmd, args, opts) => {
+    if (cmd === 'git' && args[0] === 'show') return { status: 0, stdout: show, stderr: '' };
+    if (cmd === 'git' && args[0] === 'ls-remote') return { status: 0, stdout: remote, stderr: '' };
+    return s.fake.run(cmd, args, opts);
+  };
+};
+
+test('a proposal origin already has is printed as its own skip line and is not a failure (exit 0, state written)', async () => {
+  const s = setup();
+  withOrigin(s, { show: '---\nname: x\neffort: low\n---\n' });
+  const code = await main(['--paid'], s.deps);
+  assert.equal(code, 0, `${s.text()}\n${s.errText()}`);
+  assert.ok(s.text().includes(`[pr] ${ROLE} effort high -> low: skipped (already applied)`), s.text());
+  assert.ok(s.text().includes('round: prs 0, report '));
+  assert.equal(s.fake.prs().length, 0);
+  assert.ok(existsSync(s.paths.state));
+});
+
+test('a proposal an earlier round already pushed is skipped as already proposed: exit 0, no PR, no worktree', async () => {
+  const s = setup();
+  withOrigin(s, { remote: 'abc\trefs/heads/eval-slices/x-effort-low-20261201\n' });
+  const calls = [];
+  const inner = s.deps.run;
+  s.deps.run = (cmd, args, opts) => (calls.push([cmd, ...args]), inner(cmd, args, opts));
+  const code = await main(['--paid'], s.deps);
+  assert.equal(code, 0, `${s.text()}\n${s.errText()}`);
+  assert.ok(s.text().includes(`[pr] ${ROLE} effort high -> low: skipped (already proposed)`), s.text());
+  assert.ok(s.text().includes('round: prs 0, report '));
+  assert.equal(calls.some((c) => c[0] === 'gh' || c[1] === 'worktree'), false);
+});
+
+test('a skip does not hide a real failure of another step: the round still exits 1', async () => {
+  const s = setup();
+  withOrigin(s, { remote: 'abc\trefs/heads/eval-slices/x-effort-low-20261201\n' });
+  s.deps.steps = { validate: async () => 1 };
+  assert.equal(await main(['--paid'], s.deps), 1);
+  assert.ok(s.text().includes('skipped (already proposed)'));
+});
+
+test('an arm with the same effort as control opens no PR and runs no git or gh at all', async () => {
+  const s = setup({ arms: { control: CONTROL, same: { model: CONTROL.model, effort: CONTROL.effort } } });
+  const calls = [];
+  const inner = s.deps.run;
+  s.deps.run = (cmd, args, opts) => (calls.push([cmd, ...args]), inner(cmd, args, opts));
+  await main(['--paid'], s.deps);
+  assert.equal(calls.length, 0);
+  assert.equal(s.fake.prs().length, 0);
+});
+
 test('state.json is written with lastRoundAt and the per-role dispatch counts, mode 0600', async () => {
   const s = setup();
   const project = join(s.env.TRIQUAL_TRANSCRIPTS_DIR, 'proj');
