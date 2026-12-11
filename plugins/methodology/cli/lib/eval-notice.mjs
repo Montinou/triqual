@@ -1,8 +1,10 @@
 // The session-start line about the evals improve loop. node: built-ins only. Reads at most the newest round report in
 // <evals>/rounds/ and <evals>/revisions.jsonl; never throws, and returns null when there is nothing to say.
 // evalsCheckout says whether a session's directory is in a checkout of this repository, the only place the line is for.
-import { readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { dirname, join, sep } from 'node:path';
+import { slicesPaths } from './eval-slices-paths.mjs';
+import { countNewDispatches, DUE_DISPATCHES, readState, roundDue } from './eval-slices-state.mjs';
 
 const isStrings = (value) => Array.isArray(value) && value.every((item) => typeof item === 'string');
 
@@ -37,6 +39,45 @@ export function evalsNotice({ evals } = {}) {
       if (pending.length > 0) lines.push(`evals: ${pending.length} judge(s) below the bar (${pending.join(', ')}): run methodology:improving-evals`);
     }
     return lines.length > 0 ? lines.join('\n') : null;
+  } catch {
+    return null;
+  }
+}
+
+// The time of the newest report file name (<at>.json, `:` written as `-`), as an ISO string, or null.
+function newestReportAt(reports) {
+  const names = readdirSync(reports).filter((name) => /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}(\.\d+)?Z\.json$/.test(name)).sort();
+  if (names.length === 0) return null;
+  const at = names[names.length - 1].slice(0, -'.json'.length);
+  return at.replace(/T(\d{2})-(\d{2})-(\d{2})/, 'T$1:$2:$3');
+}
+
+// The `evals: a slices round is due (...)` line, or null: null when `rolesFile` (slice-roles.json) is absent or unreadable, a
+// state.json is there but corrupt, or nothing is due. `root` is the transcripts root, scanned only for transcripts newer than the
+// last round and only when the report's age does not already make a round due. The scan is incremental (<evals>/slices/scan.json) and
+// reads at most READ_BUDGET bytes per call (`readBudget`, `readRange`: injectable for tests); a call that runs out of budget before
+// any role reaches 30 says nothing and the next call goes on. `now` is a Date or epoch ms. Never throws.
+export function slicesNotice({ evals, rolesFile, root, now, readBudget, readRange } = {}) {
+  try {
+    const roles = Object.keys(JSON.parse(readFileSync(rolesFile, 'utf8')));
+    const paths = slicesPaths({ TRIQUAL_EVALS_DIR: evals }, '');
+    let lastReportAt = null;
+    try {
+      lastReportAt = newestReportAt(paths.reports);
+    } catch { /* no reports directory: no report yet */ }
+    let state = null;
+    if (existsSync(paths.state)) {
+      state = readState(paths.state);
+      if (state === null) return null;
+    }
+    let due = roundDue({ state, lastReportAt, counts: {}, now });
+    if (!due.due && roles.length > 0) {
+      const counts = countNewDispatches({
+        root, since: state?.lastRoundAt ?? lastReportAt, roles, limit: DUE_DISPATCHES, cacheFile: join(paths.root, 'scan.json'), readBudget, readRange,
+      });
+      due = roundDue({ state, lastReportAt, counts, now });
+    }
+    return due.due ? `evals: a slices round is due (${due.reason}): run triqual eval slices round` : null;
   } catch {
     return null;
   }

@@ -1,5 +1,7 @@
 // `triqual eval review sample [--n 100] [--seed <int>] [--force]` and `triqual eval review serve [--port <n>]`: the
-// human labeling of sessions. `sample` refreshes the sessions store, draws a stratified sample of the interactive
+// human labeling of sessions. `serve --slices [--port <n>]` serves instead the blind pairwise calibration page of slice replay
+// (lib/eval-serve-slices.mjs): the owner labels a gold set of judge-graded pairs, appended to <evals>/slices/gold.jsonl; it needs
+// no sample, draws <evals>/slices/calibration.jsonl from verdicts.jsonl on its first start, and prints its URL and the gold path. `sample` refreshes the sessions store, draws a stratified sample of the interactive
 // sessions (half random, a quarter by cost, the rest outliers) and writes <evals>/review/sample.jsonl, printing the
 // rows per stratum and the seed; an existing sample is kept unless --force. `serve` starts the loopback review page
 // (lib/eval-serve.mjs, 127.0.0.1 only, Host and Origin checked) over that sample, appends the labels to
@@ -32,6 +34,8 @@ import { transcriptQuiet } from './lib/eval-renders.mjs';
 import { drawSample, moreRandom, SampleExists, writeSample } from './lib/eval-sample.mjs';
 import { readJsonl, refreshSessions } from './lib/eval-store.mjs';
 import { startServer } from './lib/eval-serve.mjs';
+import { startSlicesServer } from './lib/eval-serve-slices.mjs';
+import { slicesPaths } from './lib/eval-slices-paths.mjs';
 import { TaxonomyError, loadLabelCategories, loadTaxonomy } from './lib/eval-taxonomy.mjs';
 
 export const SUMMARY = 'draw the stratified review sample (sample), serve the local labeling page (serve), propose labels with a model (propose)';
@@ -61,6 +65,12 @@ const USAGE = [
   '      good/bad labels to <evals>/review/labels.jsonl. Binds to 127.0.0.1 only, checks the Host and Origin',
   '      headers, and requires a per-run token (embedded in the page) on every label POST. Prints the URL;',
   '      runs until SIGINT.',
+  '  triqual eval review serve --slices [--port <n>]',
+  '      Serves the blind calibration page of slice replay instead: judge-graded pairs, one at a time, as the',
+  '      conversation tail and two turns A and B (nothing says how either was produced), asking "Is B worse than A?".',
+  '      Appends { pairId, label, at } to <evals>/slices/gold.jsonl once per pair. The first start draws the set from',
+  '      <evals>/slices/verdicts.jsonl into calibration.jsonl (kept afterwards). Needs no sample. Same guards as',
+  '      serve; prints the URL and the gold path; runs until SIGINT.',
   '  triqual eval review propose [--accept] [--paid]',
   '      A model reads each session of the sample (the redacted rendering; never a session under a judgeExclude',
   '      pattern of <evals>/taxonomy.json) and proposes the good/bad label and the failure categories present,',
@@ -232,10 +242,24 @@ export async function main(argv, {
     return result.left > 0 ? 1 : 0;
   }
 
-  const { opts, error } = parse(rest, { port: 'value' });
+  const { opts, error } = parse(rest, { port: 'value', slices: 'bool' });
   if (error) return usage(error);
   const port = opts.port === undefined ? 0 : Number(opts.port);
   if (!/^\d+$/.test(String(opts.port ?? 0)) || port > 65535) return usage('--port needs a port number, 0 to 65535');
+  if (opts.slices === true) {
+    const paths = slicesPaths(env, home);
+    let server;
+    try {
+      server = await startSlicesServer({ paths, port, token: randomBytes(16).toString('hex') });
+    } catch (err) {
+      stderr.write(`triqual eval review: the server could not start: ${err?.code ?? err?.message ?? 'error'}\n`);
+      return 1;
+    }
+    stdout.write(`Calibration page: ${server.url}\nGold labels are appended to ${paths.gold}. Ctrl-C stops the server.\n`);
+    await (until ?? stopOnSignal());
+    await server.close();
+    return 0;
+  }
   try {
     readFileSync(sampleFile);
   } catch {

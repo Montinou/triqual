@@ -5,8 +5,6 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as role from '../cli/lib/eval-role-transcripts.mjs';
-import * as oldTranscripts from '../cli/lib/eval-replay-transcripts.mjs';
-import * as oldText from '../cli/lib/eval-replay-text.mjs';
 
 const { findDispatches, subagentActivity, taskOf, planOf } = role;
 
@@ -159,12 +157,4 @@ test('bashWritesOf lists the absolute paths a command writes', () => {
   assert.deepEqual(role.bashWritesOf('echo x > /b/a.md && echo y >> "/b/c.md"', '/w'), ['/b/a.md', '/b/c.md']);
   assert.deepEqual(role.bashWritesOf('cd /b && echo x | tee -a t.md', '/w'), ['/b/t.md']);
   assert.deepEqual(role.bashWritesOf('echo x > $HOME/a.md; cat a 2>&1', '/w'), []);
-});
-
-test('old modules re-export the moved functions', () => {
-  assert.equal(oldTranscripts.findDispatches, role.findDispatches);
-  assert.equal(oldTranscripts.subagentActivity, role.subagentActivity);
-  assert.equal(oldText.bashWritesOf, role.bashWritesOf);
-  assert.equal(oldText.taskOf, role.taskOf);
-  assert.equal(oldText.planOf, role.planOf);
 });

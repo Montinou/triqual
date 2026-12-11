@@ -72,9 +72,7 @@ Both T8 runs missed the same three tests (a custom exclude never lifts the clien
 
 ## Standing gaps (what this calibration could not answer)
 
-- Fixer: no replay; no per-run cost or turn data to size a budget.
-- Safety gate model and effort: not replayed.
-- Implementer effort: one run per cell, one cell blocked.
+- Fixer, safety gate and implementer settings: this calibration had no fixer or safety-gate data and one implementer run per cell (one blocked); slice replay (`triqual eval slices round`) now covers these three roles.
 - Planted-defect recall (judge recall on seeded defects): not run; the seeder exists.
 - Light-tier escape severity: 0.81 findings per task reach the phase review; their severity split is not in the store.
 - The judge is Opus: it may favour Opus findings; no second judge model was used.
@@ -83,4 +81,6 @@ Both T8 runs missed the same three tests (a custom exclude never lifts the clien
 
 ## Repeat
 
-Run the replay again after the first two plans execute under these settings: `node scripts/replay.mjs sample` (from this skill's directory), `package`, give each setting's reviewer `replay-review-prompt.md` and one judge `replay-judge-prompt.md` (ids prefixed by setting), then `score`; compare the tier mix, fix rounds and escapes with the 2026-10-28 baseline.
+For `review-fixer`, `safety-reviewer` and `tdd-implementer`, repeat with slice replay: `triqual eval slices round --budget <usd> --paid` (after the one-time `triqual eval review serve --slices` and `triqual eval slices validate`), and compare its report's decisions with the settings above.
+
+For the reviewer roles, run the diff-only replay again after the first two plans execute under these settings: `node scripts/replay.mjs sample` (from this skill's directory), `package`, give each setting's reviewer `replay-review-prompt.md` and one judge `replay-judge-prompt.md` (ids prefixed by setting), then `score`; compare the tier mix, fix rounds and escapes with the 2026-10-28 baseline.

@@ -1,8 +1,9 @@
 // The loopback review page of `triqual eval`: shows one sampled session at a time (the owner's messages, tool use,
-// cost, context curve, stalls) and appends the owner's good/bad label to a labels file. It binds 127.0.0.1 only and
-// refuses a request whose Host is not 127.0.0.1:<port> or localhost:<port> (DNS rebinding), a POST whose Origin is
-// another site, and a POST without the per-run token header (CSRF). Transcript text is untrusted: every string that
-// reaches the HTML goes through escapeHtml, and the page's CSP allows only its own nonce'd script.
+// cost, context curve, stalls) and appends the owner's good/bad label to a labels file. startGuarded is the shared
+// guard of every such page: it binds 127.0.0.1 only and refuses a request whose Host is not 127.0.0.1:<port> or
+// localhost:<port> (DNS rebinding), a POST whose Origin is another site, and a POST without the per-run token header
+// (CSRF), before any route runs. Transcript text is untrusted: every string that reaches the HTML goes through
+// escapeHtml, and a page's CSP allows only its own nonce'd script and style.
 // node: built-ins only. Consumes sample.jsonl rows { sessionId, project, file, stratum, usd, turns } by format.
 import { createServer } from 'node:http';
 import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
@@ -89,7 +90,7 @@ export function sessionView(file) {
   return { firstPrompt: ownerMessages[0] ?? '', ownerMessages, toolCounts: Object.fromEntries(tools), usd, ctxCurve, stalls };
 }
 
-const CSS = `html{color-scheme:light}body{font:15px/1.5 system-ui,sans-serif;max-width:56rem;margin:1.5rem auto;padding:0 1rem;background:#fff;color:#1a1a1a}
+export const BASE_CSS = `html{color-scheme:light}body{font:15px/1.5 system-ui,sans-serif;max-width:56rem;margin:1.5rem auto;padding:0 1rem;background:#fff;color:#1a1a1a}
 h1{font-size:1.1rem}.meta{color:#666}.msg{background:#f3f3f5;border-radius:6px;padding:.6rem .8rem;margin:.5rem 0;white-space:pre-wrap;overflow-wrap:anywhere}
 button{font:inherit;padding:.4rem .9rem;margin-right:.4rem;cursor:pointer}textarea{width:100%;min-height:4rem;font:inherit;box-sizing:border-box}
 svg{width:100%;height:60px}polyline{fill:none;stroke:currentColor;stroke-width:1.5}.status{min-height:1.5rem}
@@ -124,9 +125,9 @@ const spark = (curve) => {
   return `<svg viewBox="0 0 300 60" preserveAspectRatio="none" role="img" aria-label="context size per turn"><polyline points="${pts}"/></svg>`;
 };
 
-const shell = (nonce, inner, attrs = '') => `<!doctype html>
+export const pageShell = (nonce, inner, attrs = '') => `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Session review</title><style nonce="${nonce}">${CSS}</style></head>
+<title>Session review</title><style nonce="${nonce}">${BASE_CSS}</style></head>
 <body${attrs}>${inner}</body></html>`;
 
 function sessionPage(row, view, error, token, nonce, index, total, labeled) {
@@ -140,45 +141,39 @@ ${error ? `<p class="meta">transcript unreadable: ${escapeHtml(error)}</p>` : ''
 <p><button id="good" type="button">Good (g)</button><button id="bad" type="button">Bad (b)</button> <span class="meta">note: n</span></p>
 <textarea id="note" maxlength="${MAX_NOTE}" placeholder="note (optional)"></textarea><p id="status" class="status" role="status"></p>
 <script nonce="${nonce}">${SCRIPT}</script>`;
-  return shell(nonce, inner, ` data-session="${escapeHtml(row.sessionId)}" data-auth="${escapeHtml(token)}"`);
+  return pageShell(nonce, inner, ` data-session="${escapeHtml(row.sessionId)}" data-auth="${escapeHtml(token)}"`);
 }
 
-const donePage = (nonce, total) => shell(nonce, `<h1>All ${total} sessions are labeled.</h1>`);
+const donePage = (nonce, total) => pageShell(nonce, `<h1>All ${total} sessions are labeled.</h1>`);
 
 const digest = (s) => createHash('sha256').update(String(s)).digest();
 
-export async function startServer({ sampleFile, labelsFile, port = 0, token }) {
-  if (typeof token !== 'string' || token.length === 0) throw new Error('startServer needs a token');
+// The guarded loopback server. routes({ method, path, req, res, send }) runs only for a request that passed the
+// Host check and, for a POST, the Origin and x-triqual-token checks. `send` holds the response helpers:
+// send.json(res, status, obj, extra), send.page(res, status, build(nonce)) with a nonce'd CSP, send.raw(...), and
+// send.readBody(req, res, then(text)), which refuses a body over MAX_BODY with 413.
+export async function startGuarded({ port = 0, token, routes }) {
+  if (typeof token !== 'string' || token.length === 0) throw new Error('startGuarded needs a token');
+  if (typeof routes !== 'function') throw new Error('startGuarded needs routes');
   const tokenDigest = digest(token);
-  const rows = jsonLines(sampleFile).filter((r) => r !== null && typeof r === 'object' && typeof r.sessionId === 'string');
-  const byId = new Map(rows.map((r) => [r.sessionId, r]));
-  const labeledIds = () => new Set(jsonLines(labelsFile).filter((l) => typeof l?.sessionId === 'string').map((l) => l.sessionId));
   let allowedHosts = new Set();
   let allowedOrigins = new Set();
 
-  const send = (res, status, type, text, extra = {}) => {
+  const raw = (res, status, type, text, extra = {}) => {
     res.writeHead(status, { 'content-type': type, 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer', ...extra });
     res.end(text);
   };
-  const sendJson = (res, status, obj, extra) => send(res, status, 'application/json; charset=utf-8', JSON.stringify(obj), extra);
-  const sendPage = (res, status, build) => {
+  const json = (res, status, obj, extra) => raw(res, status, 'application/json; charset=utf-8', JSON.stringify(obj), extra);
+  const page = (res, status, build) => {
     const nonce = randomBytes(16).toString('base64');
-    send(res, status, 'text/html; charset=utf-8', build(nonce), {
+    raw(res, status, 'text/html; charset=utf-8', build(nonce), {
       'content-security-policy': `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
     });
   };
 
-  const showSession = (res, row) => {
-    let view = { firstPrompt: '', ownerMessages: [], toolCounts: {}, usd: 0, ctxCurve: [], stalls: { stopHookBlocks: 0, toolErrors: 0 } };
-    let error = '';
-    try { view = sessionView(row.file); } catch (e) { error = e?.code ?? 'error'; }
-    const done = labeledIds();
-    sendPage(res, 200, (nonce) => sessionPage(row, view, error, token, nonce, rows.findIndex((r) => r.sessionId === row.sessionId), rows.length, done.has(row.sessionId)));
-  };
-
   const readBody = (req, res, then) => {
     if (Number(req.headers['content-length']) > MAX_BODY) {
-      sendJson(res, 413, { error: 'body too large' }, { connection: 'close' });
+      json(res, 413, { error: 'body too large' }, { connection: 'close' });
       return;
     }
     const chunks = [];
@@ -187,55 +182,26 @@ export async function startServer({ sampleFile, labelsFile, port = 0, token }) {
     req.on('data', (c) => {
       if (over) return;
       size += c.length;
-      if (size > MAX_BODY) { over = true; chunks.length = 0; sendJson(res, 413, { error: 'body too large' }, { connection: 'close' }); return; }
+      if (size > MAX_BODY) { over = true; chunks.length = 0; json(res, 413, { error: 'body too large' }, { connection: 'close' }); return; }
       chunks.push(c);
     });
     req.on('end', () => { if (!over) then(Buffer.concat(chunks).toString('utf8')); });
     req.on('error', () => { /* the client went away */ });
   };
-
-  const postLabel = (req, res) => {
-    const origin = req.headers.origin;
-    if (origin !== undefined && !allowedOrigins.has(origin)) { sendJson(res, 403, { error: 'foreign origin' }); return; }
-    const given = req.headers['x-triqual-token'];
-    if (typeof given !== 'string' || !timingSafeEqual(digest(given), tokenDigest)) { sendJson(res, 403, { error: 'bad token' }); return; }
-    readBody(req, res, (text) => {
-      let b;
-      try { b = JSON.parse(text); } catch { sendJson(res, 400, { error: 'invalid JSON' }); return; }
-      if (b === null || typeof b !== 'object' || Array.isArray(b)) { sendJson(res, 400, { error: 'invalid body' }); return; }
-      if (!LABELS.has(b.label)) { sendJson(res, 400, { error: 'label must be good or bad' }); return; }
-      const note = b.note ?? '';
-      if (typeof note !== 'string' || note.length > MAX_NOTE) { sendJson(res, 400, { error: `note must be a string of at most ${MAX_NOTE} characters` }); return; }
-      if (typeof b.sessionId !== 'string' || !byId.has(b.sessionId)) { sendJson(res, 404, { error: 'unknown session' }); return; }
-      // Read, check and append run in one synchronous step, so two requests cannot both append the same id.
-      if (labeledIds().has(b.sessionId)) { sendJson(res, 200, { already: true }); return; }
-      mkdirSync(dirname(labelsFile), { recursive: true, mode: 0o700 });
-      // A torn last line (no final newline) would swallow this label: start a fresh line first.
-      const lead = endsMidLine(labelsFile) ? '\n' : '';
-      appendFileSync(labelsFile, `${lead}${JSON.stringify({ sessionId: b.sessionId, label: b.label, note, at: new Date().toISOString() })}\n`, { mode: 0o600 });
-      sendJson(res, 200, { ok: true });
-    });
-  };
+  const send = { raw, json, page, readBody };
 
   const server = createServer((req, res) => {
     try {
-      if (!allowedHosts.has(req.headers.host)) { sendJson(res, 403, { error: 'foreign host' }); return; }
-      const path = (req.url ?? '/').split('?')[0];
-      if (req.method === 'POST' && path === '/label') { postLabel(req, res); return; }
-      if (req.method !== 'GET') { sendJson(res, 405, { error: 'method not allowed' }, { allow: 'GET, POST' }); return; }
-      if (path === '/') {
-        const done = labeledIds();
-        const next = rows.find((r) => !done.has(r.sessionId));
-        if (next) showSession(res, next); else sendPage(res, 200, (nonce) => donePage(nonce, rows.length));
-        return;
+      if (!allowedHosts.has(req.headers.host)) { json(res, 403, { error: 'foreign host' }); return; }
+      if (req.method === 'POST') {
+        const origin = req.headers.origin;
+        if (origin !== undefined && !allowedOrigins.has(origin)) { json(res, 403, { error: 'foreign origin' }); return; }
+        const given = req.headers['x-triqual-token'];
+        if (typeof given !== 'string' || !timingSafeEqual(digest(given), tokenDigest)) { json(res, 403, { error: 'bad token' }); return; }
       }
-      const m = /^\/session\/([^/]+)$/.exec(path);
-      let id = null;
-      try { id = m ? decodeURIComponent(m[1]) : null; } catch { /* malformed escape: no such session */ }
-      if (id !== null && byId.has(id)) { showSession(res, byId.get(id)); return; }
-      sendJson(res, 404, { error: 'not found' });
+      routes({ method: req.method, path: (req.url ?? '/').split('?')[0], req, res, send });
     } catch {
-      if (!res.headersSent) sendJson(res, 500, { error: 'internal error' }); else res.end();
+      if (!res.headersSent) json(res, 500, { error: 'internal error' }); else res.end();
     }
   });
 
@@ -256,4 +222,57 @@ export async function startServer({ sampleFile, labelsFile, port = 0, token }) {
       server.closeAllConnections();
     }),
   };
+}
+
+export async function startServer({ sampleFile, labelsFile, port = 0, token }) {
+  if (typeof token !== 'string' || token.length === 0) throw new Error('startServer needs a token');
+  const rows = jsonLines(sampleFile).filter((r) => r !== null && typeof r === 'object' && typeof r.sessionId === 'string');
+  const byId = new Map(rows.map((r) => [r.sessionId, r]));
+  const labeledIds = () => new Set(jsonLines(labelsFile).filter((l) => typeof l?.sessionId === 'string').map((l) => l.sessionId));
+
+  const showSession = (res, row, send) => {
+    let view = { firstPrompt: '', ownerMessages: [], toolCounts: {}, usd: 0, ctxCurve: [], stalls: { stopHookBlocks: 0, toolErrors: 0 } };
+    let error = '';
+    try { view = sessionView(row.file); } catch (e) { error = e?.code ?? 'error'; }
+    const done = labeledIds();
+    send.page(res, 200, (nonce) => sessionPage(row, view, error, token, nonce, rows.findIndex((r) => r.sessionId === row.sessionId), rows.length, done.has(row.sessionId)));
+  };
+
+  // The guard has already checked the Origin and the token of this POST.
+  const postLabel = (req, res, send) => {
+    send.readBody(req, res, (text) => {
+      let b;
+      try { b = JSON.parse(text); } catch { send.json(res, 400, { error: 'invalid JSON' }); return; }
+      if (b === null || typeof b !== 'object' || Array.isArray(b)) { send.json(res, 400, { error: 'invalid body' }); return; }
+      if (!LABELS.has(b.label)) { send.json(res, 400, { error: 'label must be good or bad' }); return; }
+      const note = b.note ?? '';
+      if (typeof note !== 'string' || note.length > MAX_NOTE) { send.json(res, 400, { error: `note must be a string of at most ${MAX_NOTE} characters` }); return; }
+      if (typeof b.sessionId !== 'string' || !byId.has(b.sessionId)) { send.json(res, 404, { error: 'unknown session' }); return; }
+      // Read, check and append run in one synchronous step, so two requests cannot both append the same id.
+      if (labeledIds().has(b.sessionId)) { send.json(res, 200, { already: true }); return; }
+      mkdirSync(dirname(labelsFile), { recursive: true, mode: 0o700 });
+      // A torn last line (no final newline) would swallow this label: start a fresh line first.
+      const lead = endsMidLine(labelsFile) ? '\n' : '';
+      appendFileSync(labelsFile, `${lead}${JSON.stringify({ sessionId: b.sessionId, label: b.label, note, at: new Date().toISOString() })}\n`, { mode: 0o600 });
+      send.json(res, 200, { ok: true });
+    });
+  };
+
+  const routes = ({ method, path, req, res, send }) => {
+    if (method === 'POST' && path === '/label') { postLabel(req, res, send); return; }
+    if (method !== 'GET') { send.json(res, 405, { error: 'method not allowed' }, { allow: 'GET, POST' }); return; }
+    if (path === '/') {
+      const done = labeledIds();
+      const next = rows.find((r) => !done.has(r.sessionId));
+      if (next) showSession(res, next, send); else send.page(res, 200, (nonce) => donePage(nonce, rows.length));
+      return;
+    }
+    const m = /^\/session\/([^/]+)$/.exec(path);
+    let id = null;
+    try { id = m ? decodeURIComponent(m[1]) : null; } catch { /* malformed escape: no such session */ }
+    if (id !== null && byId.has(id)) { showSession(res, byId.get(id), send); return; }
+    send.json(res, 404, { error: 'not found' });
+  };
+
+  return startGuarded({ port, token, routes });
 }

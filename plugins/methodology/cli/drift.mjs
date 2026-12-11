@@ -20,8 +20,9 @@ import { BRAND } from './lib/brand.mjs';
 import { readManagedSection, sha256 } from './lib/fsx.mjs';
 import { readMethodologyConfig, supersededEnabled } from './lib/settings.mjs';
 import { HARNESS_IDS, expectedRules, harnessPaths } from './lib/harnesses.mjs';
-import { evalsDir } from './lib/eval-paths.mjs';
-import { evalsCheckout, evalsNotice } from './lib/eval-notice.mjs';
+import { evalsDir, transcriptsRoot } from './lib/eval-paths.mjs';
+import { evalsCheckout, evalsNotice, slicesNotice } from './lib/eval-notice.mjs';
+import { sliceRolesPath } from './lib/eval-slices-paths.mjs';
 import { recordSessionArm } from './lib/eval-arms.mjs';
 
 const RULES_NOTICE = 'triqual: global rules out of date: run `triqual sync`';
@@ -134,14 +135,16 @@ function wrappedSkill(pluginRoot, dataDir) {
   }
 }
 
-// The evals notice for the newest round report, or null; never throws. Null too unless the session's directory is in a
-// checkout of this repository (evalsCheckout): the line asks for work on this repository's files, so a session anywhere
+// The evals notice for the newest round report, then the slices round line when one is due, or null; never throws. Null
+// too unless the session's directory is in a checkout of this repository (evalsCheckout): the line asks for work on this repository's files, so a session anywhere
 // else, or one without a directory, never gets it.
 function evalsLine(env, home, dataDir, cwd) {
   try {
-    if (env.TRIQUAL_REPLAY === '1') return null; // a replayed agent's session (lib/eval-replay-run.mjs) is not told about the evals
+    if (env.TRIQUAL_REPLAY === '1') return null; // a replayed agent's session is not told about the evals
     if (evalsCheckout(cwd, home) === null) return null;
-    return evalsNotice({ evals: evalsDir(env, home) });
+    const evals = evalsDir(env, home);
+    const slices = slicesNotice({ evals, rolesFile: sliceRolesPath(env, home), root: transcriptsRoot(env, home), now: Date.now() });
+    return [evalsNotice({ evals }), slices].filter((line) => line !== null).join('\n') || null;
   } catch (err) {
     logError(dataDir, err);
     return null;

@@ -24,6 +24,8 @@
     {"path": "packages/fence/src/log/redact.mjs", "contains": "BEGIN/,"},
     {"path": "plugins/memory-report/lib/insights.mjs", "contains": "selection.secret + dropped.secret"},
     {"path": "plugins/memory-report/lib/policy.mjs", "contains": "BEGIN/,"},
+    {"path": "plugins/methodology/cli/eval-review.mjs", "contains": "randomBytes(16).toString('hex')"},
+    {"path": "plugins/methodology/test/eval-serve-slices.test.mjs", "contains": "test-token-0123456789"},
     {"path": "plugins/memory-report/test/insights-runner.test.mjs", "contains": "NOTE-TEXT-' + 'zq'"},
     {"path": "plugins/memory-report/test/policy.test.mjs", "contains": "u0070'.repeat(3)}"},
     {"path": "plugins/memory-report/test/repo-resolve.test.mjs", "contains": "user:hunter2@Example.invalid"},

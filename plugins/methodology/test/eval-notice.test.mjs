@@ -1,11 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { evalsCheckout, evalsNotice } from '../cli/lib/eval-notice.mjs';
+import { evalsCheckout, evalsNotice, slicesNotice } from '../cli/lib/eval-notice.mjs';
+import { countNewDispatches, readState, roundDue, writeState } from '../cli/lib/eval-slices-state.mjs';
 import { sessionContext } from '../cli/drift.mjs';
 
 const PLUGIN_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -275,5 +277,363 @@ test('the entry point reads cwd from the stdin payload: the line in a checkout, 
     // No cwd in the payload (or no payload): the process's own working directory decides; it is not a checkout here.
     assert.ok(!/^evals:/m.test(run(JSON.stringify({ source: 'resume' }))));
     assert.ok(!/^evals:/m.test(run(''))); // startup: the skill's own text mentions `evals:`, mid-line
+  });
+});
+
+// --- slices round: state, due check and the session-start line ---
+
+const DAY = 86_400_000;
+const NOW = Date.parse('2026-12-11T12:00:00.000Z');
+const SLICES_LINE = (reason) => `evals: a slices round is due (${reason}): run triqual eval slices round`;
+const reportName = (ms) => `${new Date(ms).toISOString().replaceAll(':', '-')}.json`;
+
+// A temp evals dir, a roles file naming review-fixer, and a transcripts root.
+function withSlices(fn) {
+  const base = mkdtempSync(join(tmpdir(), 'cm-slices-'));
+  try {
+    const evals = join(base, 'evals');
+    const slices = join(evals, 'slices');
+    mkdirSync(join(slices, 'reports'), { recursive: true });
+    const rolesFile = join(base, 'slice-roles.json');
+    writeFileSync(rolesFile, JSON.stringify({ 'review-fixer': { arms: {} } }));
+    const root = join(base, 'projects');
+    mkdirSync(join(root, 'proj'), { recursive: true });
+    const addReport = (ms) => writeFileSync(join(slices, 'reports', reportName(ms)), '{}');
+    const transcript = (name, dispatches, mtimeMs, role = 'review-fixer') => {
+      const file = join(root, 'proj', name);
+      writeFileSync(file, Array.from({ length: dispatches }, () => JSON.stringify({ input: { subagent_type: `roles:${role}` } })).join('\n'));
+      utimesSync(file, mtimeMs / 1000, mtimeMs / 1000);
+      return file;
+    };
+    return fn({ base, evals, slices, rolesFile, root, addReport, transcript, state: join(slices, 'state.json') });
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+}
+
+const notice = (t, now = NOW) => slicesNotice({ evals: t.evals, rolesFile: t.rolesFile, root: t.root, now });
+
+test('slicesNotice is null when the roles file is absent', () => {
+  withSlices((t) => {
+    assert.equal(slicesNotice({ evals: t.evals, rolesFile: join(t.base, 'nope.json'), root: t.root, now: NOW }), null);
+  });
+});
+
+test('slicesNotice says a round is due when no report exists yet', () => {
+  withSlices((t) => {
+    assert.equal(notice(t), SLICES_LINE('no report yet'));
+  });
+});
+
+test('slicesNotice names the age of a report older than 14 days', () => {
+  withSlices((t) => {
+    t.addReport(NOW - 15 * DAY);
+    assert.equal(notice(t), SLICES_LINE('last report 15 days ago'));
+  });
+});
+
+test('slicesNotice is null for a report 14 days old and for a recent one', () => {
+  withSlices((t) => {
+    t.addReport(NOW - 14 * DAY);
+    assert.equal(notice(t), null);
+    t.addReport(NOW - 3 * DAY);
+    assert.equal(notice(t), null);
+  });
+});
+
+test('slicesNotice counts 30 new dispatches of a configured role, and 29 are not enough', () => {
+  withSlices((t) => {
+    t.addReport(NOW - 3 * DAY);
+    t.transcript('a.jsonl', 29, NOW - DAY);
+    assert.equal(notice(t), null);
+    t.transcript('b.jsonl', 1, NOW - DAY);
+    assert.equal(notice(t), SLICES_LINE('30 new review-fixer dispatches'));
+  });
+});
+
+test('slicesNotice ignores dispatches of a role the roles file does not name', () => {
+  withSlices((t) => {
+    t.addReport(NOW - 3 * DAY);
+    t.transcript('a.jsonl', 40, NOW - DAY, 'tdd-implementer');
+    assert.equal(notice(t), null);
+  });
+});
+
+test('slicesNotice does not read transcripts older than lastRoundAt', () => {
+  withSlices((t) => {
+    t.addReport(NOW - 3 * DAY);
+    writeState(t.state, { v: 1, lastRoundAt: new Date(NOW - 2 * DAY).toISOString(), counts: {} });
+    t.transcript('old.jsonl', 40, NOW - 3 * DAY);
+    assert.equal(notice(t), null);
+    t.transcript('new.jsonl', 30, NOW - DAY);
+    assert.equal(notice(t), SLICES_LINE('30 new review-fixer dispatches'));
+  });
+});
+
+test('slicesNotice gives null for a corrupt state.json and does not throw', () => {
+  withSlices((t) => {
+    t.addReport(NOW - 20 * DAY);
+    writeFileSync(t.state, '{not json');
+    assert.equal(notice(t), null);
+  });
+});
+
+test('slicesNotice gives null for a corrupt roles file, an unreadable root and a missing evals directory', () => {
+  withSlices((t) => {
+    writeFileSync(t.rolesFile, '{nope');
+    assert.equal(notice(t), null);
+    writeFileSync(t.rolesFile, JSON.stringify({ 'review-fixer': {} }));
+    t.addReport(NOW - 3 * DAY);
+    assert.equal(slicesNotice({ evals: t.evals, rolesFile: t.rolesFile, root: join(t.base, 'missing'), now: NOW }), null);
+    assert.equal(slicesNotice({ evals: join(t.base, 'missing'), rolesFile: join(t.base, 'nope'), root: t.root, now: NOW }), null);
+  });
+});
+
+test('readState gives the state, and null for a missing, corrupt or wrongly shaped file', () => {
+  withSlices((t) => {
+    assert.equal(readState(t.state), null);
+    writeFileSync(t.state, JSON.stringify({ v: 1, lastRoundAt: '2026-12-01T00:00:00.000Z', counts: { a: 3 } }));
+    assert.deepEqual(readState(t.state), { v: 1, lastRoundAt: '2026-12-01T00:00:00.000Z', counts: { a: 3 } });
+    for (const body of ['{x', 'null', '[]', '{"v":2,"lastRoundAt":"x","counts":{}}', '{"v":1,"lastRoundAt":5,"counts":{}}', '{"v":1,"lastRoundAt":"x","counts":[]}']) {
+      writeFileSync(t.state, body);
+      assert.equal(readState(t.state), null, body);
+    }
+  });
+});
+
+test('writeState writes mode 0600 through an atomic replace and readState reads it back', () => {
+  withSlices((t) => {
+    const state = { v: 1, lastRoundAt: '2026-12-01T00:00:00.000Z', counts: { 'review-fixer': 7 } };
+    writeState(t.state, state);
+    assert.equal(statSync(t.state).mode & 0o777, 0o600);
+    assert.deepEqual(readState(t.state), state);
+    writeState(t.state, { ...state, counts: { 'review-fixer': 8 } });
+    assert.equal(statSync(t.state).mode & 0o777, 0o600);
+    assert.equal(readState(t.state).counts['review-fixer'], 8);
+  });
+});
+
+test('countNewDispatches counts newer main transcripts only, per role, and skips subagent files', () => {
+  withSlices((t) => {
+    t.transcript('a.jsonl', 2, NOW - DAY);
+    t.transcript('old.jsonl', 5, NOW - 10 * DAY);
+    mkdirSync(join(t.root, 'proj', 'sess', 'subagents'), { recursive: true });
+    writeFileSync(join(t.root, 'proj', 'sess', 'subagents', 'agent-ab.jsonl'), '"subagent_type":"roles:review-fixer"');
+    const since = new Date(NOW - 2 * DAY).toISOString();
+    assert.deepEqual(countNewDispatches({ root: t.root, since, roles: ['review-fixer', 'tdd-implementer'] }), { 'review-fixer': 2, 'tdd-implementer': 0 });
+    assert.deepEqual(countNewDispatches({ root: t.root, since: null, roles: ['review-fixer'] }), { 'review-fixer': 7 });
+    assert.deepEqual(countNewDispatches({ root: join(t.base, 'missing'), since, roles: ['review-fixer'] }), { 'review-fixer': 0 });
+  });
+});
+
+test('countNewDispatches stops reading once a role reaches the limit', () => {
+  withSlices((t) => {
+    for (const name of ['a.jsonl', 'b.jsonl', 'c.jsonl']) t.transcript(name, 30, NOW - DAY);
+    const reads = [];
+    const read = (file, start, length) => (reads.push(file), readFileSync(file).subarray(start, start + length));
+    assert.deepEqual(countNewDispatches({ root: t.root, since: null, roles: ['review-fixer'], limit: 30, readRange: read }), { 'review-fixer': 30 });
+    assert.equal(reads.length, 1);
+    reads.length = 0;
+    assert.deepEqual(countNewDispatches({ root: t.root, since: null, roles: ['review-fixer'], readRange: read }), { 'review-fixer': 90 });
+    assert.equal(reads.length, 3);
+  });
+});
+
+test('countNewDispatches caps a role at the limit and keeps reading while no role has reached it', () => {
+  withSlices((t) => {
+    t.transcript('a.jsonl', 40, NOW - DAY);
+    assert.deepEqual(countNewDispatches({ root: t.root, since: null, roles: ['review-fixer'], limit: 30 }), { 'review-fixer': 30 });
+    t.transcript('a.jsonl', 10, NOW - DAY);
+    t.transcript('b.jsonl', 10, NOW - DAY);
+    assert.deepEqual(countNewDispatches({ root: t.root, since: null, roles: ['review-fixer'], limit: 30 }), { 'review-fixer': 20 });
+  });
+});
+
+// --- incremental scan: <evals>/slices/scan.json, a read budget, a reset when `since` changes ---
+
+const DISPATCH = (role = 'review-fixer') => `${JSON.stringify({ input: { subagent_type: `roles:${role}` } })}\n`;
+// A transcript of `n` complete lines (ending in a newline, as real ones do); `append` adds `n` more lines to it.
+const lines = (t, name, n, mtimeMs, mode = 'w') => {
+  const file = join(t.root, 'proj', name);
+  (mode === 'a' ? appendFileSync : writeFileSync)(file, DISPATCH().repeat(n));
+  utimesSync(file, mtimeMs / 1000, mtimeMs / 1000);
+  return file;
+};
+// A range reader that records (file, start, length) of every read.
+const spy = () => {
+  const reads = [];
+  return { reads, readRange: (file, start, length) => (reads.push({ file, start, length }), readFileSync(file).subarray(start, start + length)) };
+};
+const scan = (t, extra = {}) => countNewDispatches({ root: t.root, since: new Date(NOW - 2 * DAY).toISOString(), roles: ['review-fixer'], cacheFile: join(t.slices, 'scan.json'), ...extra });
+const lineBytes = Buffer.byteLength(DISPATCH());
+
+test('a second scan reads only the bytes appended since the first, and counts old plus new', () => {
+  withSlices((t) => {
+    const a = lines(t, 'a.jsonl', 3, NOW - DAY);
+    const first = spy();
+    assert.deepEqual(scan(t, first), { 'review-fixer': 3 });
+    assert.deepEqual(first.reads, [{ file: a, start: 0, length: 3 * lineBytes }]);
+    const cache = JSON.parse(readFileSync(join(t.slices, 'scan.json'), 'utf8'));
+    assert.deepEqual(cache, { since: new Date(NOW - 2 * DAY).toISOString(), files: { [a]: { size: 3 * lineBytes, counts: { 'review-fixer': 3 } } } });
+    assert.equal(statSync(join(t.slices, 'scan.json')).mode & 0o777, 0o600);
+    const unchanged = spy();
+    assert.deepEqual(scan(t, unchanged), { 'review-fixer': 3 });
+    assert.deepEqual(unchanged.reads, []);
+    lines(t, 'a.jsonl', 2, NOW - DAY / 2, 'a');
+    const second = spy();
+    assert.deepEqual(scan(t, second), { 'review-fixer': 5 });
+    assert.deepEqual(second.reads, [{ file: a, start: 3 * lineBytes, length: 2 * lineBytes }]);
+  });
+});
+
+test('a last line still being written is counted now but read again from its start, so it is never counted twice', () => {
+  withSlices((t) => {
+    const a = join(t.root, 'proj', 'a.jsonl');
+    const whole = DISPATCH();
+    writeFileSync(a, whole + whole.slice(0, -2)); // the second line has its needle but no closing and no newline yet
+    utimesSync(a, (NOW - DAY) / 1000, (NOW - DAY) / 1000);
+    assert.deepEqual(scan(t), { 'review-fixer': 2 });
+    appendFileSync(a, whole.slice(-2) + whole);
+    utimesSync(a, (NOW - DAY / 2) / 1000, (NOW - DAY / 2) / 1000);
+    const s = spy();
+    assert.deepEqual(scan(t, s), { 'review-fixer': 3 });
+    assert.equal(s.reads[0].start, lineBytes);
+  });
+});
+
+test('a file that shrank is read again from the start', () => {
+  withSlices((t) => {
+    lines(t, 'a.jsonl', 4, NOW - DAY);
+    assert.deepEqual(scan(t), { 'review-fixer': 4 });
+    lines(t, 'a.jsonl', 1, NOW - DAY / 2);
+    assert.deepEqual(scan(t), { 'review-fixer': 1 });
+  });
+});
+
+test('the read budget stops the scan; the saved progress lets later calls finish and reach the limit', () => {
+  withSlices((t) => {
+    for (const name of ['a.jsonl', 'b.jsonl', 'c.jsonl']) lines(t, name, 20, NOW - DAY);
+    const size = 20 * lineBytes;
+    let calls = 0;
+    let counts;
+    const totals = [];
+    do {
+      const s = spy();
+      counts = scan(t, { limit: 30, readBudget: size, readRange: s.readRange });
+      totals.push(s.reads.reduce((n, r) => n + r.length, 0));
+      calls += 1;
+    } while (counts['review-fixer'] < 30 && calls < 10);
+    assert.ok(totals.every((n) => n <= size), totals.join(','));
+    assert.deepEqual(totals, [size, size]);
+    assert.equal(calls, 2);
+    assert.equal(counts['review-fixer'], 30);
+  });
+});
+
+test('a budget hit with no role at the limit returns what was counted and saves the progress', () => {
+  withSlices((t) => {
+    for (const name of ['a.jsonl', 'b.jsonl']) lines(t, name, 20, NOW - DAY);
+    const s = spy();
+    assert.deepEqual(scan(t, { limit: 30, readBudget: 5 * lineBytes, readRange: s.readRange }), { 'review-fixer': 5 });
+    assert.equal(s.reads.length, 1);
+    const cache = JSON.parse(readFileSync(join(t.slices, 'scan.json'), 'utf8'));
+    assert.equal(Object.values(cache.files)[0].counts['review-fixer'], 5);
+    assert.equal(Object.values(cache.files)[0].size, 5 * lineBytes);
+  });
+});
+
+test('a changed since resets the cache', () => {
+  withSlices((t) => {
+    lines(t, 'a.jsonl', 3, NOW - DAY);
+    scan(t);
+    const s = spy();
+    assert.deepEqual(scan(t, { since: new Date(NOW - 3 * DAY).toISOString(), ...s }), { 'review-fixer': 3 });
+    assert.equal(s.reads.length, 1);
+    assert.equal(s.reads[0].start, 0);
+    assert.equal(JSON.parse(readFileSync(join(t.slices, 'scan.json'), 'utf8')).since, new Date(NOW - 3 * DAY).toISOString());
+  });
+});
+
+test('a role added to the roles file is counted from the transcripts already scanned', () => {
+  withSlices((t) => {
+    const a = join(t.root, 'proj', 'a.jsonl');
+    writeFileSync(a, DISPATCH() + DISPATCH('tdd-implementer') + DISPATCH('tdd-implementer'));
+    utimesSync(a, (NOW - DAY) / 1000, (NOW - DAY) / 1000);
+    assert.deepEqual(scan(t), { 'review-fixer': 1 });
+    assert.deepEqual(scan(t, { roles: ['review-fixer', 'tdd-implementer'] }), { 'review-fixer': 1, 'tdd-implementer': 2 });
+  });
+});
+
+test('a corrupt or wrongly shaped cache file is treated as empty and never throws', () => {
+  withSlices((t) => {
+    lines(t, 'a.jsonl', 3, NOW - DAY);
+    const since = new Date(NOW - 2 * DAY).toISOString();
+    for (const body of ['{nope', 'null', '[]', '{"since":1}', JSON.stringify({ since, files: [] }), JSON.stringify({ since, files: { x: 1 } }),
+      JSON.stringify({ since, files: { [join(t.root, 'proj', 'a.jsonl')]: { size: -5, counts: 'x' } } }),
+      JSON.stringify({ since, files: { [join(t.root, 'proj', 'a.jsonl')]: { size: 1e9, counts: { 'review-fixer': 99 } } } })]) {
+      writeFileSync(join(t.slices, 'scan.json'), body);
+      assert.deepEqual(scan(t), { 'review-fixer': 3 }, body);
+    }
+    // an unwritable cache location does not throw either
+    assert.deepEqual(scan(t, { cacheFile: join(t.root, 'proj', 'a.jsonl', 'scan.json') }), { 'review-fixer': 3 });
+  });
+});
+
+test('without a cache file the scan reads everything every call (the round counts)', () => {
+  withSlices((t) => {
+    lines(t, 'a.jsonl', 3, NOW - DAY);
+    const s = spy();
+    assert.deepEqual(countNewDispatches({ root: t.root, since: null, roles: ['review-fixer'], ...s }), { 'review-fixer': 3 });
+    assert.deepEqual(countNewDispatches({ root: t.root, since: null, roles: ['review-fixer'], ...s }), { 'review-fixer': 3 });
+    assert.equal(s.reads.length, 2);
+  });
+});
+
+test('slicesNotice keeps its scan in <evals>/slices/scan.json: the notice is null while the budget is spent, due once the scan is finished', () => {
+  withSlices((t) => {
+    t.addReport(NOW - 3 * DAY);
+    for (const name of ['a.jsonl', 'b.jsonl']) lines(t, name, 20, NOW - DAY);
+    const size = 20 * lineBytes;
+    assert.equal(slicesNotice({ evals: t.evals, rolesFile: t.rolesFile, root: t.root, now: NOW, readBudget: size }), null);
+    assert.ok(existsSync(join(t.slices, 'scan.json')));
+    const s = spy();
+    assert.equal(slicesNotice({ evals: t.evals, rolesFile: t.rolesFile, root: t.root, now: NOW, readBudget: size, readRange: s.readRange }), SLICES_LINE('30 new review-fixer dispatches'));
+    assert.equal(s.reads.length, 1);
+    assert.equal(statSync(join(t.slices, 'scan.json')).mode & 0o777, 0o600);
+  });
+});
+
+test('slicesNotice reads the count reached (30) rather than scanning on past it', () => {
+  withSlices((t) => {
+    t.addReport(NOW - 3 * DAY);
+    for (const name of ['a.jsonl', 'b.jsonl', 'c.jsonl']) t.transcript(name, 30, NOW - DAY);
+    assert.equal(notice(t), SLICES_LINE('30 new review-fixer dispatches'));
+  });
+});
+
+test('roundDue is due when the last report is more than 14 days old by a fraction', () => {
+  const at = (days) => new Date(NOW - days * DAY).toISOString();
+  assert.deepEqual(roundDue({ state: null, lastReportAt: at(14.5), counts: {}, now: NOW }), { due: true, reason: 'last report 14 days ago' });
+  assert.deepEqual(roundDue({ state: null, lastReportAt: at(14), counts: {}, now: NOW }), { due: false, reason: '' });
+});
+
+test('roundDue is due with no report, past 14 days, or at 30 dispatches of one role, and states why', () => {
+  const day = (n) => new Date(NOW - n * DAY).toISOString();
+  assert.deepEqual(roundDue({ state: null, lastReportAt: null, counts: {}, now: NOW }), { due: true, reason: 'no report yet' });
+  assert.deepEqual(roundDue({ state: null, lastReportAt: day(14), counts: {}, now: NOW }), { due: false, reason: '' });
+  assert.deepEqual(roundDue({ state: null, lastReportAt: day(15), counts: {}, now: NOW }), { due: true, reason: 'last report 15 days ago' });
+  assert.deepEqual(roundDue({ state: null, lastReportAt: day(1), counts: { a: 29, b: 30 }, now: NOW }), { due: true, reason: '30 new b dispatches' });
+  assert.deepEqual(roundDue({ state: null, lastReportAt: day(20), counts: { a: 31 }, now: NOW }), { due: true, reason: 'last report 20 days ago, 31 new a dispatches' });
+});
+
+test('sessionContext carries the slices line in a checkout when the roles file exists and a round is due', () => {
+  withTree((t) => {
+    const cfg = join(t.base, 'roles.json');
+    writeFileSync(cfg, JSON.stringify({ 'review-fixer': { arms: {} } }));
+    const env = { TRIQUAL_EVALS_DIR: t.evals, TRIQUAL_SLICE_ROLES_FILE: cfg, TRIQUAL_TRANSCRIPTS_DIR: join(t.base, 'none') };
+    const out = sessionContext({ home: t.home, pluginRoot: PLUGIN_ROOT, source: 'resume', env, cwd: t.repo });
+    assert.ok(out.includes(SLICES_LINE('no report yet')));
+    assert.ok(!(sessionContext({ home: t.home, pluginRoot: PLUGIN_ROOT, source: 'resume', env, cwd: t.other }) ?? '').includes('slices round'));
+    assert.ok(!(context(t, { cwd: t.repo }) ?? '').includes('slices round')); // no roles file
   });
 });
