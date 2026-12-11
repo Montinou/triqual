@@ -14,6 +14,13 @@
     {"path": "plugins/progress-tracking/lib/snapshot.mjs", "contains": "claude-methodolog"}
   ],
   "allowSecrets": [
+    {"path": "plugins/methodology/cli/eval-slices-capture.mjs", "contains": "capture-dummy"},
+    {"path": "plugins/methodology/test/eval-slices-capture.test.mjs", "contains": "HEADERSECRETVALUE"},
+    {"path": "plugins/methodology/test/eval-slices-capture.test.mjs", "contains": "parent-auth-token-value"},
+    {"path": "plugins/methodology/test/eval-slices-capture.test.mjs", "contains": "parent-oauth-token-value"},
+    {"path": "plugins/methodology/test/eval-slices-capture.test.mjs", "contains": "parent-api-key-value"},
+    {"path": "plugins/methodology/test/eval-slices-capture.test.mjs", "contains": "JSON.stringify(HEADER_SECRET)"},
+    {"path": "plugins/methodology/test/eval-slices-template.test.mjs", "contains": "abcdefghijklmnopqrstuvwxyz0123456789"},
     {"path": "packages/fence/src/log/redact.mjs", "contains": "BEGIN/,"},
     {"path": "plugins/memory-report/lib/insights.mjs", "contains": "selection.secret + dropped.secret"},
     {"path": "plugins/memory-report/lib/policy.mjs", "contains": "BEGIN/,"},
