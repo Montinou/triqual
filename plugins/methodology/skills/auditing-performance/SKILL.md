@@ -68,11 +68,22 @@ rate, cost median, the difference with the control and the verdict, each tied to
 
 ## Role calibration
 
-To check which model and effort each role runs at, use the replay instead of the stored records alone: sample
-commits, give each setting's reviewer the diff only, and have one judge score the pooled findings. The method, the
-results tables, the decisions and how to repeat it are in `references/calibration.md`; the two prompts are
-`references/replay-review-prompt.md` and `references/replay-judge-prompt.md`, and the script is `scripts/replay.mjs`.
-Compare any new run with the numbers in `references/calibration.md`, per run and per task.
+Two replays calibrate the roles, each for its own roles:
+
+- `review-fixer`, `safety-reviewer` and `tdd-implementer`: slice replay. `triqual eval slices round --budget <usd> --paid`
+  runs harvest, run, grade, validate and report for the roles of `slice-roles.json` (or run them one by one:
+  `triqual eval slices harvest`, `run`, `grade`, `report`). Each arm replays the role's next turn at its decision
+  points against the control, a code check or a pairwise judge grades the pairs, and the report gives each role and
+  arm a decision with the noise floor. A change of a role's model or effort cites the slices report file
+  (`<evals>/slices/reports/<at>.json`) and the rows its decision used; the round opens that draft PR itself. Before the
+  first paid round, calibrate the judge once: `triqual eval review serve --slices` (the owner labels pairs blind), then
+  `triqual eval slices validate`, which must report the judge usable.
+- Reviewer roles (spec-reviewer, hunters, final-adversarial-reviewer): the diff-only reviewer replay. Sample commits,
+  give each setting's reviewer the diff only, and have one judge score the pooled findings; the two prompts are
+  `references/replay-review-prompt.md` and `references/replay-judge-prompt.md`, and the script is `scripts/replay.mjs`.
+
+The method, the results tables and the decisions of the 2026-10-29 calibration are in `references/calibration.md`.
+Compare any new run with its numbers, per run and per task.
 
 ## Report sections
 
@@ -107,9 +118,8 @@ figure that is not marked to a dataset. Say at the end that the report is privat
 The roles calibration of 2026-10-29 (`references/calibration.md`) replaced the model-quality gap with what the replay
 could not answer:
 
-- Fixer: no replay; no per-run cost or turn data to size a budget.
-- Safety gate model and effort: not replayed.
-- Implementer effort: one run per cell, one cell blocked.
+- Fixer, safety gate and implementer model and effort: checked by slice replay (Role calibration); no round has a
+  report yet.
 - Planted-defect recall (judge recall on seeded defects): not run; the seeder exists.
 - The judge is Opus: it may favour Opus findings; no second judge model was used.
 - Reviewers saw the diff only, not the plan or the code around it.
