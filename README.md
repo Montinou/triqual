@@ -396,7 +396,7 @@ it up; `--yes` sets up every detected one, and `--no-harness` skips the step. Se
   | `final-adversarial-reviewer` | `gpt-6.3-astra` | `high` |
   | `phase-orchestrator` | `gpt-6.1-terra` | `medium` |
 
-  The policy is in `plugins/methodology/cli/lib/agents.mjs`; Claude's role frontmatter is not changed.
+  The policy lives in `plugins/methodology/cli/lib/agents.mjs`. See the [role effort study](test/role-effort/README.md) for the synthetic inputs, scores, timing and token costs. Claude keeps its own role settings.
 - **Codex config lines.** Only targeted line edits in `~/.codex/config.toml`: `project_doc_fallback_filenames`
   set to `["CLAUDE.md"]` when the key is absent (so `CLAUDE.md`-only repos work in Codex), and `enabled = false`
   for any enabled `superpowers@*` plugin; and `[agents] max_depth` raised to 2 when it is absent or lower (the phase
