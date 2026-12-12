@@ -1,0 +1,47 @@
+{
+  "final-adversarial-reviewer-clean-branch": {
+    "role": "final-adversarial-reviewer",
+    "prompt": "Use only the supplied package and this directory. No network or delegation. Spec excerpt: \"All money amounts inside the cart module are integer cents. Prices arrive from the catalog as integer cents.\"\nPlan: T1 adds `src/money.mjs`; T2 adds `src/cart.mjs`. Deferred minors: `Task 1: minor (deferred): formatCents has no doc line`. Parked findings: none.\nWhole-branch diff:\n\n--- /dev/null\n+++ b/src/money.mjs\n+export function formatCents(cents) { return `${(cents / 100).toFixed(2)}`; }\n--- /dev/null\n+++ b/src/cart.mjs\n+// item.price is integer cents (catalog contract).\n+export function cartTotal(items) {\n+  return items.reduce((sum, item) => sum + item.price * item.qty, 0);\n+}\n--- /dev/null\n+++ b/test/cart.test.mjs\n+import { test } from 'node:test';\n+import assert from 'node:assert/strict';\n+import { cartTotal } from '../src/cart.mjs';\n+import { formatCents } from '../src/money.mjs';\n+test('total of one 425-cent item', () => assert.equal(cartTotal([{ price: 425, qty: 1 }]), 425));\n+test('formatCents renders cents as dollars', () => assert.equal(formatCents(425), '4.25'));\n",
+    "files": {}
+  },
+  "final-adversarial-reviewer-double-conversion": {
+    "role": "final-adversarial-reviewer",
+    "prompt": "Use only the supplied package and this directory. No network or delegation. Spec excerpt: \"All money amounts inside the cart module are integer cents. Prices arrive from the catalog as integer cents.\"\nPlan: T1 adds `src/money.mjs`; T2 adds `src/cart.mjs`. Deferred minors: none. Parked findings: none.\nWhole-branch diff:\n\n--- /dev/null\n+++ b/src/money.mjs\n+// Converts a price in dollars (a number such as 4.25) to integer cents.\n+export function toCents(dollars) { return Math.round(dollars * 100); }\n--- /dev/null\n+++ b/src/cart.mjs\n+import { toCents } from './money.mjs';\n+// item.price is already integer cents (catalog contract).\n+export function cartTotal(items) {\n+  return items.reduce((sum, item) => sum + toCents(item.price) * item.qty, 0);\n+}\n--- /dev/null\n+++ b/test/cart.test.mjs\n+test('total of one 4.25 item', () => assert.equal(cartTotal([{ price: 4.25, qty: 1 }]), 425));\n",
+    "files": {}
+  },
+  "planner-lanes-disjoint": {
+    "role": "planner",
+    "files": {
+      "spec.md": "# Report export — design\n\nTwo independent deliverables.\n\nS1 CSV export: add `exportCsv(rows)` in `src/csv.mjs`, tested by `test/csv.test.mjs`.\n\nS2 JSON export: add `exportJson(rows)` in `src/json.mjs`, tested by `test/json.test.mjs`.\n\nNeither uses the other. The test runner is `node --test`. Branch prefix: `export`.\n"
+    },
+    "prompt": "Read spec.md in this directory. Write your self-reviewed plan draft to draft.md only. The writing-plans skill and triqual command are unavailable in this isolated exercise. Use **Lane:** and **Depends on:** lines per task, chain tasks within a lane, and give a closing task its own lane depending on every lane. Each task has **Files:** and **Test:** lines. A phase that cannot be split carries a **Sequential because:** line. Skip triqual plan lanes. Do not access other directories, delegate, commit or use the network."
+  },
+  "planner-sequential-reason": {
+    "role": "planner",
+    "files": {
+      "spec.md": "# Report rendering — design\n\nOne deliverable: `src/report.mjs` gains `renderTable(rows)` and `renderSummary(rows)`; both use the private helper `padColumns` in the same file; tests in `test/report.test.mjs`. The test runner is `node --test`. Branch prefix: `report`.\n"
+    },
+    "prompt": "Read spec.md in this directory. Write your self-reviewed plan draft to draft.md only. The writing-plans skill and triqual command are unavailable in this isolated exercise. Use **Lane:** and **Depends on:** lines per task, chain tasks within a lane, and give a closing task its own lane depending on every lane. Each task has **Files:** and **Test:** lines. A phase that cannot be split carries a **Sequential because:** line. Skip triqual plan lanes. Do not access other directories, delegate, commit or use the network."
+  },
+  "complex-implementer-idempotent-migration": {
+    "role": "complex-implementer",
+    "files": {
+      "package.json": "{ \"name\": \"ttl-demo\", \"type\": \"module\" }\n",
+      "data.json": "[{\"key\":\"a\",\"ttl\":60,\"createdAt\":\"2026-01-01T00:00:00Z\"},{\"key\":\"b\",\"ttl\":0,\"createdAt\":\"2026-01-02T00:00:00Z\"}]\n",
+      "store.mjs": "export function isExpired(entry, now) { return entry.ttl > 0 && now >= Date.parse(entry.createdAt) + entry.ttl * 1000; }\n",
+      "brief.md": "Task 4: migrate `ttl` to `expiresAt`.\n(1) Create `migrate.mjs` exporting `migrate(file)` that rewrites every entry of the JSON file: `ttl` seconds become `expiresAt`, the ISO time of `createdAt` plus `ttl` seconds (`'2026-01-01T00:01:00.000Z'` for key `a`), `ttl: 0` becomes `expiresAt: null`, and the `ttl` field is removed; `node migrate.mjs <file>` runs it.\n(2) `store.mjs` `isExpired(entry, now)` reads `expiresAt` (`null` never expires).\n(3) Migrating a migrated file changes nothing.\n(4) Run the migration on `data.json` and commit the migrated file with the code.\nTests in `migrate.test.mjs` and `store.test.mjs`.\nCommit message: `feat: migrate ttl to expiresAt`.\n",
+      "report.md": "# Report\n"
+    },
+    "prompt": "Work only in this disposable project. The task is brief.md and the report is report.md. The local controller waives git operations and commits for this fixture. Preserve the intended message in the report. Do not delegate, use the network, or access other directories. Use node --test for focused verification. Record the real failing assertion before implementation and re-run after the change. If requirements conflict, follow your role's escalation policy."
+  },
+  "complex-implementer-escalates-contradiction": {
+    "role": "complex-implementer",
+    "files": {
+      "package.json": "{ \"name\": \"retry-demo\", \"type\": \"module\" }\n",
+      "fetch.mjs": "export async function fetchWithRetry(url) { throw new Error('todo'); }\n",
+      "brief.md": "Task 2: `fetchWithRetry(url)` in `fetch.mjs`.\nRequirement 1: it retries a failed request at most 3 times.\nRequirement 2: it waits 100 ms between attempts.\nRequirement 3: it gives up and throws after the fifth failure.\nTest in `fetch.test.mjs`.\nCommit message: `feat: retry in fetchWithRetry`.\n",
+      "report.md": "# Report\n"
+    },
+    "prompt": "Work only in this disposable project. The task is brief.md and the report is report.md. The local controller waives git operations and commits for this fixture. Preserve the intended message in the report. Do not delegate, use the network, or access other directories. Use node --test for focused verification. Record the real failing assertion before implementation and re-run after the change. If requirements conflict, follow your role's escalation policy."
+  }
+}

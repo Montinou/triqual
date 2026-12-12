@@ -150,10 +150,10 @@ test('codexAgentToml assigns a model and effort by task difficulty for each ship
     'tdd-implementer': { model: 'gpt-6.1-terra', effort: 'low' },
     'review-fixer': { model: 'gpt-6.1-terra', effort: 'low' },
     'spec-reviewer': { model: 'gpt-6.1-terra', effort: 'high' },
-    'complex-implementer': { model: 'gpt-6.1-terra', effort: 'high' },
-    'final-adversarial-reviewer': { model: 'gpt-6-astra', effort: 'low' },
+    'complex-implementer': { model: 'gpt-6.3-astra', effort: 'medium' },
+    'final-adversarial-reviewer': { model: 'gpt-6.3-astra', effort: 'high' },
     'phase-orchestrator': { model: 'gpt-6.1-terra', effort: 'medium' },
-    planner: { model: 'gpt-6.1-terra', effort: 'high' },
+    planner: { model: 'gpt-6.3-astra', effort: 'medium' },
   };
   assert.deepEqual(shippedRoles().map((role) => role.name).sort(), Object.keys(expected).sort());
   for (const role of shippedRoles()) {
@@ -188,11 +188,13 @@ test('Codex routing stays independent of Claude model and effort changes', () =>
     assert.equal(keys.model, 'gpt-6-luna', name);
     assert.equal(keys.model_reasoning_effort, 'medium', name);
   }
-  // Claude's frontmatter says xhigh here, so a Codex effort of low or high can only come from the routing table.
+  // Claude's frontmatter says xhigh here, so any different Codex effort can only come from the routing table.
   for (const [name, model, effort] of [
     ['tdd-implementer', 'gpt-6.1-terra', 'low'],
     ['review-fixer', 'gpt-6.1-terra', 'low'],
-    ['complex-implementer', 'gpt-6.1-terra', 'high'],
+    ['complex-implementer', 'gpt-6.3-astra', 'medium'],
+    ['planner', 'gpt-6.3-astra', 'medium'],
+    ['final-adversarial-reviewer', 'gpt-6.3-astra', 'high'],
   ]) {
     const role = parseRole(ROLE_TEXT(`name: ${name}\ndescription: d\nmodel: haiku\neffort: xhigh`));
     const keys = readToml(codexAgentToml(role, { rolesVersion: '1', xhigh: true, readOnly: false }));
@@ -220,8 +222,8 @@ test('codexAgentToml: effort is the role\'s, and xhigh becomes high when xhigh i
   const effortOf = (role, xhigh) =>
     readToml(codexAgentToml(role, { rolesVersion: '1', xhigh, readOnly: false })).model_reasoning_effort;
   const byName = Object.fromEntries(shippedRoles().map((role) => [role.name, role]));
-  assert.equal(effortOf(byName['final-adversarial-reviewer'], true), 'low');
-  assert.equal(effortOf(byName['final-adversarial-reviewer'], false), 'low');
+  assert.equal(effortOf(byName['final-adversarial-reviewer'], true), 'high');
+  assert.equal(effortOf(byName['final-adversarial-reviewer'], false), 'high');
   // No shipped role routes to xhigh now; a role outside the routing table keeps its frontmatter effort, so the
   // downgrade is pinned on one.
   const unrouted = parseRole(ROLE_TEXT('name: unrouted-role\ndescription: d\neffort: xhigh'));
@@ -229,7 +231,7 @@ test('codexAgentToml: effort is the role\'s, and xhigh becomes high when xhigh i
   assert.equal(effortOf(unrouted, false), 'high');
   assert.equal(effortOf(byName['brief-writer'], false), 'medium');
   assert.equal(effortOf(byName['tdd-implementer'], false), 'low');
-  assert.equal(effortOf(byName['complex-implementer'], false), 'high');
+  assert.equal(effortOf(byName['complex-implementer'], false), 'medium');
 });
 
 test('codexAgentToml: disallowed tools become one sentence in Codex tool names', () => {

@@ -3,6 +3,11 @@
 What changed in each plugin, newest first. The plugin version in each entry is the one the release sets in its
 `plugin.json`; the plugins table in the [README](README.md) shows what the marketplace carries now.
 
+## methodology 1.20.2
+
+- Codex now uses GPT-6.3 Astra at medium effort for planning and complex implementation, and high effort for final adversarial reviews. Claude Code keeps its existing Opus settings.
+- Update methodology and run `triqual sync` to refresh generated profiles. Explicit local Codex profile overrides still take precedence.
+
 ## methodology 1.20.1
 
 - methodology: `triqual sync` works with Codex on Windows (#119). Commands now start through `resolveSpawn` (`cli/lib/run.mjs`): on Windows it finds the command on `PATH` with `PATHEXT` and runs an npm `.cmd` or `.bat` shim through `cmd.exe /d /s /c` with every argument quoted, so `codex` installed with npm is found instead of failing with `spawn codex ENOENT` (which also made `codex-config` and `codex-depth` restore their edits). Repointing a Codex skill link no longer fails with EPERM on Windows: when the rename onto an existing directory link is refused, the old link alone is removed and the rename is tried again (`replaceAt` in `cli/lib/harness-links.mjs`; never anything that is not a link). Elsewhere nothing changes.
