@@ -67,11 +67,11 @@ Skills name roles and skills in their Claude Code form. In Codex:
   `~/.codex/agents/<name>.toml` from the installed `roles` plugin: the
   role's description and instructions, plus Codex-specific model and
   reasoning effort. Hunters, briefs and the safety gate use
-  `gpt-6-luna` / `medium`; implementation and review fixes use
-  `gpt-6.1-terra` / `low`; spec review and the
-  complex implementer use `gpt-6.1-terra` / `high`; the phase orchestrator
-  uses `gpt-6.1-terra` / `medium`; the final adversarial
-  review uses `gpt-6-astra` / `low`. These settings are independent of Claude's
+  `gpt-6-luna` / `medium`. Implementation and review fixes use
+  `gpt-6.1-terra` / `low`. Spec review uses `gpt-6.1-terra` / `high`, and
+  the phase orchestrator uses `gpt-6.1-terra` / `medium`. The planner and
+  complex implementer use `gpt-6.3-astra` / `medium`. The final adversarial
+  review uses `gpt-6.3-astra` / `high`. These settings are independent of Claude's
   role models and efforts. The spawn sets neither `model` nor
   `reasoning_effort`: the custom agent file selects both.
 - **Nested dispatch:** the phase orchestrator spawns the task roles one level

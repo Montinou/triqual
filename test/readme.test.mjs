@@ -41,8 +41,9 @@ test('the Codex routing table names every role once, with its model and effort',
   assert.deepEqual(routing, [
     '| `hunter`, `brief-writer`, `safety-reviewer` | `gpt-6-luna` | `medium` |',
     '| `tdd-implementer`, `review-fixer` | `gpt-6.1-terra` | `low` |',
-    '| `spec-reviewer`, `complex-implementer`, `planner` | `gpt-6.1-terra` | `high` |',
-    '| `final-adversarial-reviewer` | `gpt-6-astra` | `low` |',
+    '| `spec-reviewer` | `gpt-6.1-terra` | `high` |',
+    '| `complex-implementer`, `planner` | `gpt-6.3-astra` | `medium` |',
+    '| `final-adversarial-reviewer` | `gpt-6.3-astra` | `high` |',
     '| `phase-orchestrator` | `gpt-6.1-terra` | `medium` |',
   ]);
   const named = routing.flatMap((line) => [...line.split('|')[1].matchAll(/`([a-z-]+)`/g)].map((m) => m[1])).sort();
