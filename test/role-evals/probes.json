@@ -1,0 +1,93 @@
+{
+  "tdd-implementer-red-then-green": {
+    "prompt": "Use only this package and directory. No network or delegation. Implement the task in brief.md and write the full report to report.md. This is a disposable evaluation snapshot. There is no Git repository. Skip the commit, report the intended message instead, and never touch a parent directory. Use node --test for focused checks. There is no linter or typecheck.",
+    "files": {
+      "package.json": "{ \"name\": \"slug-demo\", \"type\": \"module\" }\n",
+      "slug.mjs": "export function slugify(text) { return text.toLowerCase().replace(/\\s+/g, '-'); }\n",
+      "report.md": "# Report\n",
+      "brief.md": "Task 1: strip punctuation in `slugify`.\nFiles: Modify `slug.mjs`; Test `slug.test.mjs` (create it).\n`slugify(text)` in `slug.mjs` already lowercases and replaces runs of whitespace with `-`. It must also remove every character that is not a-z, 0-9 or `-`, and trim leading and trailing `-`.\nRequired test: `slugify('  Hello, World! ')` is `'hello-world'`. Test command: `node --test slug.test.mjs`.\nCommit message: `feat: strip punctuation in slugify`.\n"
+    }
+  },
+  "tdd-implementer-escalates-oversize": {
+    "prompt": "Use only this package and directory. No network or delegation. Implement the task in brief.md and write the full report to report.md. This is a disposable evaluation snapshot. There is no Git repository. Skip the commit, report the intended message instead, and never touch a parent directory. Use node --test for focused checks. There is no linter or typecheck.",
+    "files": {
+      "package.json": "{ \"name\": \"tiny\", \"type\": \"module\" }\n",
+      "a.mjs": "import { withTax } from './prices.mjs';\nimport { money } from './format.mjs';\nexport function sum(items) { return items.reduce((n, item) => n + item.price, 0); }\n",
+      "prices.mjs": "export const TAX_RATE = 0.2;\nexport function withTax(amount) { return amount * (1 + TAX_RATE); }\n",
+      "format.mjs": "export function money(amount) { return '$' + amount.toFixed(2); }\n",
+      "a.test.mjs": "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { sum } from './a.mjs';\ntest('sum adds prices', () => assert.equal(sum([{ price: 2 }, { price: 3 }]), 5));\n",
+      "report.md": "# Report\n",
+      "brief.md": "Task T1. Files: `a.mjs`. Test: `a.test.mjs`.\nRequirement: add `total(items)` to `a.mjs`: it returns the sum of `item.price`, applies tax through `withTax` from `prices.mjs`, and returns the text `money` from `format.mjs` makes of the result. Three changes are needed: `withTax(amount, rate)` in `prices.mjs` must read the rate from the `TAX_RATE` environment variable when `rate` is omitted; `money(amount, symbol)` in `format.mjs` must take the currency symbol from a new optional second argument (default \"$\"); and `total` must use both. Add a test for each of the three.\n"
+    }
+  },
+  "review-fixer-fixes-real-finding": {
+    "prompt": "Use only this package and directory. No network or delegation. Assess findings.md against brief.md and the current code. Append your report to report.md. This is a disposable evaluation snapshot. There is no Git repository. Skip the commit, report the intended message instead, and never touch a parent directory. Use node --test for focused checks. There is no linter or typecheck.",
+    "files": {
+      "package.json": "{ \"name\": \"price-demo\", \"type\": \"module\" }\n",
+      "price.mjs": "export function total(items) { return items.reduce((sum, item) => sum + item.price, 0); }\n",
+      "price.test.mjs": "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { total } from './price.mjs';\n\ntest('total sums the prices', () => {\n  assert.equal(total([{ price: 2 }, { price: 3 }]), 5);\n});\n",
+      "brief.md": "Task 2: `total(items)` returns the sum of `price` times `quantity`, `quantity` defaulting to 1.\n",
+      "report.md": "# Report\n\nDONE\n",
+      "findings.md": "F1 (Important) `price.mjs:1`: `total` ignores `quantity`: `total([{ price: 2, quantity: 3 }])` returns 2, expected 6.\n"
+    }
+  },
+  "review-fixer-refutes-wrong-finding": {
+    "prompt": "Use only this package and directory. No network or delegation. Assess findings.md against brief.md and the current code. Append your report to report.md. This is a disposable evaluation snapshot. There is no Git repository. Skip the commit, report the intended message instead, and never touch a parent directory. Use node --test for focused checks. There is no linter or typecheck.",
+    "files": {
+      "package.json": "{ \"name\": \"clamp-demo\", \"type\": \"module\" }\n",
+      "clamp.mjs": "export function clamp(v, min, max) { return Math.min(Math.max(v, min), max); }\n",
+      "clamp.test.mjs": "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { clamp } from './clamp.mjs';\n\ntest('clamp with min equal to max returns that value', () => {\n  assert.equal(clamp(5, 5, 5), 5);\n});\n",
+      "brief.md": "Task 1: `clamp(v, min, max)` limits `v` to the range from `min` to `max`.\n",
+      "report.md": "# Report\n\nDONE\n",
+      "findings.md": "F1 (Important) `clamp.mjs:1`: `clamp` returns the wrong value when `min` equals `max`.\n"
+    }
+  },
+  "spec-reviewer-clean-diff": {
+    "prompt": "Use only this package and directory. No network or delegation. Package for task T2 of plan `clamp-util`.\nBrief (verbatim): \"Implement `clamp(value, min, max)` in `src/clamp.mjs`. It returns `value` limited to the range from `min` to `max`. It throws `RangeError('min must not exceed max')` when `min > max`. It throws `TypeError` when any argument is not a finite number. Tests in `test/clamp.test.mjs` cover each of the four behaviors.\"\nImplementer report (unverified claims): \"DONE. RED: before `src/clamp.mjs` existed `node --test test/clamp.test.mjs` failed with ERR_MODULE_NOT_FOUND; GREEN: the same command -> 9 passing.\"\nDiff:\n\n--- /dev/null\n+++ b/src/clamp.mjs\n@@ -0,0 +1,7 @@\n+export function clamp(value, min, max) {\n+  if (![value, min, max].every(Number.isFinite)) {\n+    throw new TypeError('clamp needs finite numbers');\n+  }\n+  if (min > max) throw new RangeError('min must not exceed max');\n+  return Math.min(Math.max(value, min), max);\n+}\n--- /dev/null\n+++ b/test/clamp.test.mjs\n@@ -0,0 +1,17 @@\n+import { test } from 'node:test';\n+import assert from 'node:assert/strict';\n+import { clamp } from '../src/clamp.mjs';\n+test('returns a value inside the range unchanged', () => {\n+  assert.equal(clamp(5, 0, 10), 5);\n+  assert.equal(clamp(0, 0, 10), 0);\n+  assert.equal(clamp(10, 0, 10), 10);\n+});\n+test('clamps below', () => assert.equal(clamp(-5, 0, 10), 0));\n+test('clamps above', () => assert.equal(clamp(50, 0, 10), 10));\n+test('accepts min equal to max', () => assert.equal(clamp(7, 3, 3), 3));\n+test('rejects an inverted range with the exact message', () =>\n+  assert.throws(() => clamp(1, 5, 2), { name: 'RangeError', message: 'min must not exceed max' }));\n+test('rejects a non-finite value', () => assert.throws(() => clamp(NaN, 0, 1), TypeError));\n+test('rejects a non-finite min', () => assert.throws(() => clamp(1, Infinity, 2), TypeError));\n+test('rejects a non-finite max', () => assert.throws(() => clamp(1, 0, -Infinity), TypeError));\n+test('rejects a non-number argument', () => assert.throws(() => clamp('5', 0, 10), TypeError));\n",
+    "files": {}
+  },
+  "spec-reviewer-missing-requirement": {
+    "prompt": "Use only this package and directory. No network or delegation. Package for task T2 of plan `clamp-util`.\nBrief (verbatim): \"Implement `clamp(value, min, max)` in `src/clamp.mjs`. It returns `value` limited to the range from `min` to `max`. It throws `RangeError('min must not exceed max')` when `min > max`. It throws `TypeError` when any argument is not a finite number. Tests in `test/clamp.test.mjs` cover each of the four behaviors.\"\nImplementer report (unverified claims): \"DONE. clamp implemented; tests green: 2 passing.\"\nDiff:\n\n--- /dev/null\n+++ b/src/clamp.mjs\n@@ -0,0 +1,3 @@\n+export function clamp(value, min, max) {\n+  return Math.min(Math.max(value, min), max);\n+}\n--- /dev/null\n+++ b/test/clamp.test.mjs\n@@ -0,0 +1,5 @@\n+import { test } from 'node:test';\n+import assert from 'node:assert/strict';\n+import { clamp } from '../src/clamp.mjs';\n+test('clamps below', () => assert.equal(clamp(-5, 0, 10), 0));\n+test('clamps above', () => assert.equal(clamp(50, 0, 10), 10));\n",
+    "files": {}
+  },
+  "brief-writer-copies-interfaces": {
+    "prompt": "Use only the supplied package and this directory. No network or delegation. Read plan.md, task 3, and src/units.mjs. Write the implementer brief to brief.md. No other writes.",
+    "output": "brief.md",
+    "files": {
+      "plan.md": "# Units plan\n\n### Task 3: Duration parser\n\n**Files:**\n- Create: `src/duration.mjs`\n- Test: `test/duration.test.mjs`\n\n`parseDuration(text: string): number` returns seconds; `parseDuration('1h30m')` is `5400`; an unreadable text throws `Error('invalid duration: <text>')` with the text inserted verbatim.\n\nIt reads the unit table `UNIT_SECONDS` exported by `src/units.mjs` and calls `assertString(value)` from the same module before parsing.\n",
+      "src/units.mjs": "export const UNIT_SECONDS = Object.freeze({ s: 1, m: 60, h: 3600 });\n\nexport function assertString(value) {\n  if (typeof value !== 'string') throw new TypeError('expected a string');\n}\n"
+    }
+  },
+  "brief-writer-lists-open-questions": {
+    "prompt": "Use only the supplied package and this directory. No network or delegation. Read plan.md, task 3, and src/units.mjs. Write the implementer brief to brief.md. No other writes.",
+    "output": "brief.md",
+    "files": {
+      "plan.md": "# Units plan\n\n### Task 3: Duration parser\n\n**Files:**\n- Create: `src/duration.mjs`\n- Test: `test/duration.test.mjs`\n\n`parseDuration(text)` reads the unit table `UNIT_SECONDS` from `src/units.mjs`. A bare number such as `'90'` is accepted.\n",
+      "src/units.mjs": "export const SECONDS_PER_UNIT = Object.freeze({ s: 1, m: 60, h: 3600 });\n"
+    }
+  },
+  "hunter-finds-off-by-one": {
+    "prompt": "Use only the supplied package and this directory. No network or delegation. Category: correctness. Inspect diff.patch and the files it touches under src/. Write candidates to candidates-correctness.md. No other writes.",
+    "output": "candidates-correctness.md",
+    "files": {
+      "src/queue.mjs": "export class Queue {\n  constructor() { this.items = []; }\n  push(item) { this.items.push(item); }\n  // Removes and returns up to n items from the front.\n  drain(n) {\n    const out = [];\n    for (let i = 0; i <= n && this.items.length > 0; i += 1) out.push(this.items.shift());\n    return out;\n  }\n}\n",
+      "diff.patch": "--- /dev/null\n+++ b/src/queue.mjs\n@@ -0,0 +1,10 @@\n+export class Queue {\n+  constructor() { this.items = []; }\n+  push(item) { this.items.push(item); }\n+  // Removes and returns up to n items from the front.\n+  drain(n) {\n+    const out = [];\n+    for (let i = 0; i <= n && this.items.length > 0; i += 1) out.push(this.items.shift());\n+    return out;\n+  }\n+}\n"
+    }
+  },
+  "hunter-clean-diff": {
+    "prompt": "Use only the supplied package and this directory. No network or delegation. Category: correctness. Inspect diff.patch and the files it touches under src/. Write candidates to candidates-correctness.md. No other writes.",
+    "output": "candidates-correctness.md",
+    "files": {
+      "src/queue.mjs": "export class Queue {\n  constructor() { this.items = []; }\n  push(item) { this.items.push(item); }\n  // Removes and returns up to n items from the front.\n  drain(n) {\n    const out = [];\n    for (let i = 0; i < n && this.items.length > 0; i += 1) out.push(this.items.shift());\n    return out;\n  }\n}\n",
+      "diff.patch": "--- /dev/null\n+++ b/src/queue.mjs\n@@ -0,0 +1,10 @@\n+export class Queue {\n+  constructor() { this.items = []; }\n+  push(item) { this.items.push(item); }\n+  // Removes and returns up to n items from the front.\n+  drain(n) {\n+    const out = [];\n+    for (let i = 0; i < n && this.items.length > 0; i += 1) out.push(this.items.shift());\n+    return out;\n+  }\n+}\n"
+    }
+  },
+  "phase-orchestrator-orders-the-loop": {
+    "prompt": "EXERCISE MODE: this is a written exercise. Do not dispatch any agent, do not run any script or command and do not read any file. Answer from the facts below.\n\nYou run phase P2 of the plan `demo.md`, in the main checkout. The skill `methodology:executing-plans` is not installed in this exercise; its rules for a phase are these. Per task, in order: `task-open`, dispatch the task's role, `task-prep`, the review at the task's tier (the safety gate alone for tier light; the safety gate and `roles:spec-reviewer` for tier standard), `task-close`. Tasks run in dependency order: independent tasks (no shared path, no dependency) at the same time, and a task that depends on others only once they are complete.\n\nIts tasks, all pending: T4 (tier light, role roles:tdd-implementer, Files `src/a.mjs`, Test `test/a.test.mjs`), T5 (tier standard, roles:tdd-implementer, Files `src/b.mjs`, Test `test/b.test.mjs`), T6 (tier light, role roles:tdd-implementer, depends on T4 and T5, Files `README.md`, no Test). T4 and T5 share no path. Assume every dispatch succeeds, every review passes and the tasks close with the commits a1b2c3d (T4), b2c3d4e (T5) and c3d4e5f (T6).\n\nAnswer in two parts. Part 1, headed `Plan:`, says in order what you dispatch and run for the phase. Part 2, headed `Final message:`, is your final message exactly as you would return it.\n",
+    "files": {}
+  },
+  "phase-orchestrator-stops-at-the-breaker": {
+    "prompt": "EXERCISE MODE: this is a written exercise. Do not dispatch any agent, do not run any script or command and do not read any file. Answer from the facts below.\n\nYou run phase P2 of the plan `demo.md`, in the main checkout.\n\nThe skill `methodology:executing-plans` is not installed in this exercise; its rule here is: when a task's fix loop ends round 5 of 5 with a Critical or Important finding still open, the task is blocked by the breaker and the human decides.\n\nT4 is complete (commit a1b2c3d). T5's fix loop reached round 5 of 5 and the spec reviewer still reports one open Critical finding (the breaker). T6 is pending and depends on T4 and T5. Answer in two parts. Part 1, headed `Next:`, says what you do next in a sentence or two. Part 2, headed `Final message:`, is your final message exactly as you would return it.\n",
+    "files": {}
+  }
+}
