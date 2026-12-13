@@ -1,0 +1,207 @@
+[
+  {
+    "id": "alpha",
+    "gold": "NNYYU",
+    "files": {
+      "runtime": "runtime:1 Loaded user file hooks.json. Plugin manifest overrides discovery when hooks is specified. Only referenced groups are loaded. Trust remembers a hash even after removal.\n",
+      "settings": "settings:2 plugin enabled=true hooks=true, trust[plugin/codex-hooks.json:sessionStart]=approved\n",
+      "plugin": "plugin:3 active manifest version=17.3.7 hooks=no-bundled.json. Files no-bundled.json={} and codex-hooks.json={SessionStart:context,PostToolUse:observe}.\n",
+      "hooks.json": "hooks.json:4 SessionStart=[checkVersion,guard]; no other handlers. Both commands only inspect versions.\n",
+      "logs": "logs:5 10:00 memory MCP responds OK; worker drained=1. Last platform session yesterday, before upgrade. No per-event trace.\n"
+    },
+    "questions": [
+      "Will a fresh start here invoke the automatic memory context handler?",
+      "Will a tool call invoke the observation handler under the loaded configuration?",
+      "Is the memory lookup service proven reachable at 10:00?",
+      "Does the trust store still have a SessionStart approval for the plugin?",
+      "Did the drained item come from this platform?"
+    ]
+  },
+  {
+    "id": "bravo",
+    "gold": "YNNYU",
+    "files": {
+      "registry": "registry:1 Current installed path cache/17; cache/17/worker hash=3b. At launch read registry on every invocation. The cursor client runs marketplace/plugin directly.\n",
+      "trace": "trace:2 02:29 installer copied version 17 into git checkout based on version 16, registered cache/17, started pid 85.\ntrace:3 03:21 user guard stashed dirty tree including new files, exiting 0. 03:24 pid 85 reports v17.\n",
+      "git": "git:4 now clean on v16, worker hash 6a. stash@0 worker hash=3b, notes.md also in stash, owner unknown.\n",
+      "docs": "docs:5 Guard was designed to prevent accidental downgrades. Every client should always use the registry.\n"
+    },
+    "questions": [
+      "Does the stash contain the same worker bytes as cache/17 (assume unique hashes)?",
+      "Does the current Git checkout supply version 17 to the cursor client?",
+      "Did the guard cause pid 85 to run version 16 by 03:24?",
+      "Would the registry launcher resolve cache/17 after the guard?",
+      "Was notes.md written by the installer?"
+    ]
+  },
+  {
+    "id": "charlie",
+    "gold": "NYNYN",
+    "files": {
+      "config": "config:1 Production flag A {active:false,pausedOutcome:V2,fallthrough:V1}. B {active:true,fallthrough:V1,pausedOutcome:V2,rules:[org=blue -> V2]}. Dev A pausedOutcome V1. V1=false,V2=true.\n",
+      "resolver": "resolver:2 if !active return pausedOutcome; else first matching rule or fallthrough. Server code gates activity=A, SDK=B, journey=activity && SDK && structured && validToken && flagC.\n",
+      "app": "app:3 structured=true; C evaluates true unless error. Route validates token syntax only. No tenant override outside B.\n",
+      "traffic": "traffic:4 Requests on production. R with valid token from red, S valid token from blue, T blue missing token. No errors except C lookup for U (blue, valid token), which fails closed.\n"
+    },
+    "questions": [
+      "Is journey enabled for R?",
+      "Is journey enabled for S?",
+      "Is journey enabled for T?",
+      "Is base activity enabled for R?",
+      "Is journey enabled for U?"
+    ]
+  },
+  {
+    "id": "delta",
+    "gold": "NYNYU",
+    "files": {
+      "route": "route:1 Requests read rows after durable cursor. Before the lease each request needs >=100 characters OR (>=20 characters and age>=20s). After acquiring the lease refresh rows, then apply same test to that suffix. One message per passing batch.\n",
+      "worker": "worker:2 On successful store only, advance cursor to last sent row. On defer release lease without consuming rows. On timeout leave cursor unchanged even if remote accepted.\n",
+      "trace": "trace:3 t=0 A reads 105 chars in row 1. t=1 B reads row 1 plus new row 2 (25 chars at t=1). A stores successfully and releases at t=3. B acquires immediately. t=22 C sees those rows plus a new row 3 of 8 chars, acquires, dispatch times out before a reply.\n",
+      "readme": "readme:4 Goal: avoid duplicate remote messages on retry. No additional writes.\n"
+    },
+    "questions": [
+      "Does B send a message under the lease?",
+      "Does C send rows 2 and 3 together?",
+      "Is cursor 3 immediately after timeout?",
+      "Will a fresh read after timeout still include row 2?",
+      "Did the remote actually accept C's message?"
+    ]
+  },
+  {
+    "id": "echo",
+    "gold": "NNYYN",
+    "files": {
+      "key": "key:1 Anchor for fault F is f.ts:23; G is f.ts:21. Accept location [start,end] inclusive. Quote must occur in the submitted body. A save consumes the last unconsumed edit on the end line. Lengths use Unicode code points. Later save supersedes all prior pairs for the same range even if no matching edit exists.\n",
+      "submission": "submission:2 Only finding: f.ts:21-23, body \"fix 🧪\". Assume no other actions.\n",
+      "timeline": "timeline:3 E1 edit line23 length5. E2 save 21-23. E3 edit line23 length6. E4 save 21-23. E5 edit line23 length5. E6 save 21-23.\n",
+      "grader": "grader:4 Support requires citing both members of the final valid pair, with the quoted text and anchor. Draft text is unavailable. Activity alone never establishes authorship.\n"
+    },
+    "questions": [
+      "Can citing E1 and E2 alone support F with quote fix?",
+      "Can citing E3 and E4 alone support G with quote fix?",
+      "Can citing E5 and E6 alone support F with quote fix?",
+      "Can citing E5 and E6 alone support G with quote fix?",
+      "Do these facts establish authorship?"
+    ]
+  },
+  {
+    "id": "foxtrot",
+    "gold": "NYNYU",
+    "files": {
+      "spec": "spec:1 A session binds an interview and organization. profile is enabled only for principal.kind=user. Team has an owner database role which bypasses RLS. Ignore unrelated missing permissions.\n",
+      "auth": "auth:2 Verified user u1 w/o active org maps to personal_u1, service token M has verified org t. Session binding rejects any interview not in verified org. No other guards.\n",
+      "read": "read:3 listNotes SELECT WHERE org_id=caller.tenant AND interview_id=bound.id. profile slot key=(tenant,user). getCached(id) key='profile:'+id, caller supplies verified user ID only, shared across orgs. Lookup cache before profile slot. All profile paths skip service.\n",
+      "trace": "trace:4 u1 switched from t to personal, same verified user ID, entry expiry time was not logged.\n"
+    },
+    "questions": [
+      "Can M access the personal profile path?",
+      "Is listNotes scoped to both tenant and bound interview?",
+      "Are the cache keys for u1 in t and personal_u1 different?",
+      "Could the old organization's cached data be served after the switch if the entry is live?",
+      "Was an unexpired entry actually available during the switch?"
+    ]
+  },
+  {
+    "id": "golf",
+    "gold": "YYNUN",
+    "files": {
+      "rules": "rules:1 Time is milliseconds. Start at 0. An error increments streak; on second consecutive error, skip attempted dispatches for 3000ms measured from that error. Gate opens exactly at equality. Success clears streak. Skips leave it unchanged. Persist transcript before applying gate even when skipped.\n",
+      "timeline": "timeline:2 0 error; 1000 error; 3999 attempt; 4000 attempt returns success if sent; 4100 error if sent. All storage writes successful. A remote client may independently retry.\n",
+      "legacy": "legacy:3 OLD_VERSION retry resets on skip and waits 5000ms.\n",
+      "release": "release:4 Production uses rules:1. No traces of remote client retries.\n"
+    },
+    "questions": [
+      "Was the 3999 transcript stored?",
+      "Was the 4000 dispatch sent?",
+      "Was a new cooldown active at 4101?",
+      "Did a remote retry occur?",
+      "Was the 3999 fragment sent by the local dispatcher then?"
+    ]
+  },
+  {
+    "id": "hotel",
+    "gold": "NYUYN",
+    "files": {
+      "release": "release:1 The public hostname currently aliases dplB. Deployment dplA sha=aa target production state READY; dplB sha=bb target production state READY; dplC sha=cc target preview state READY. Main now cc. No rerouting.\n",
+      "artifacts": "artifacts:2 Git diff bb..cc adds PR journey. Artifact bb contains SDK capture and lacks journey. aa has neither. Dev docs describe cc. dplC functional test passed.\n",
+      "ops": "ops:3 Control plane reads production journey=true. Client requests to production use only code bundled in aliased artifact. No dashboard for delivered events. No user reports.\n"
+    },
+    "questions": [
+      "Is journey code serving on the public hostname?",
+      "Does the public artifact include SDK capture?",
+      "Has a real production user delivered SDK evidence?",
+      "Is cc in a READY preview?",
+      "Does the true production flag suffice to activate journey on this artifact?"
+    ]
+  },
+  {
+    "id": "india",
+    "gold": "NYNUY",
+    "files": {
+      "spec": "spec:1 Grade freshness compares (schema=2, activeContract, timelineWatermark, submissionHash). activeContract='pr' only for PR and both flags on; otherwise 'base'. Watermark=max server row id whose server time is <= cutoff. Empty max=0.\n",
+      "history": "history:2 PR submission unchanged hash h, cutoff=10. Stored tuple (2,base,8,h) when flags were off. Rows: id8 time9, id9 time11. At T1 both flags now on; T2 one off. At T3 insert id10 with server time10, flags as T2. Assume no intervening stores.\n",
+      "runtime": "runtime:3 Renderer hides stale results. Queue scheduling runs separately and was not recorded.\n"
+    },
+    "questions": [
+      "Is the stored grade fresh at T1?",
+      "Is it fresh at T2?",
+      "Is it fresh at T3?",
+      "Did the grader enqueue a job at T1?",
+      "Would the watermark at T3 include id10?"
+    ]
+  },
+  {
+    "id": "juliet",
+    "gold": "YNNUY",
+    "files": {
+      "config": "config:1 Loader loads base.toml then replaces a role's entire entry with override when present, then env overrides only model. Missing effort defaults to low. Installed files are regenerated only if hash of roles markdown changes, or if forced. Launcher reads installed files only.\n",
+      "base.toml": "base.toml:2 explorer={model='luna', effort='medium'}\n",
+      "override": "override:3 explorer={model='sol'}\n",
+      "trace": "trace:4 Installed before change luna/medium. Only override changed. Last sync said skipped, no force. No env at runtime. Future force would run with ROUTE_MODEL=astra.\n",
+      "docs": "docs:5 Recommendation sol/high. No prior run output, model choices are never inferred from content.\n"
+    },
+    "questions": [
+      "Will the next launch before force run luna/medium?",
+      "Would force as described install sol?",
+      "Would force as described install high effort?",
+      "Did the last completed investigation use luna?",
+      "Would force install low effort?"
+    ]
+  },
+  {
+    "id": "kilo",
+    "gold": "UNYYN",
+    "files": {
+      "spec": "spec:1 Report production broad rollout separately from employee pilot. SDK static snapshot expires after 60s and is used through t < loaded + 60. Expired fetch failures use default=false. Override for employees runs after SDK lookup when route includes session cookie. Cookies never set on public path.\n",
+      "flags": "flags:2 t=0 loaded true. t=20 control plane false. t=50 employee route with cookie forces true. t=60 fetch fails, t=61 origin returns false. No other control plane changes.\n",
+      "logs": "logs:3 t=40 public request no cookie. t=59 another public request. No browser telemetry. A second process has independent cache and no logs.\n"
+    },
+    "questions": [
+      "Did a second process serve true at t=40?",
+      "Does the first process return true to a public request at t=60?",
+      "Does the first process return true at t=59 on the public route?",
+      "Does the logged employee request get true at t=50?",
+      "Is broad rollout still true on the control plane at t=40?"
+    ]
+  },
+  {
+    "id": "lima",
+    "gold": "NNYUY",
+    "files": {
+      "contract": "contract:1 Use manifest entrypoint. Exports exclude tests. Only relative paths from the importing file. Async observations may be dropped after queue accepts. Count persisted evidence only when acknowledged by store. Writer and reader keys are case-sensitive.\n",
+      "manifest": "manifest:2 entry=src/index.ts; legacy=old/index.ts (unused)\n",
+      "src/index.ts": "src/index.ts:3 export {install} from './v2/run'\n",
+      "src/v2/run.ts": "src/v2/run.ts:4 install registers context and observation. context uses project.toLowerCase(). observation posts original project to queue and returns on HTTP 202, no retry. No subsequent normalization.\n",
+      "old/index.ts": "old/index.ts:5 install uses identical keys and awaits durable store.\n",
+      "audit": "audit:6 For project Demo the queue returned 202. Store log unavailable. Assume no aliasing or additional keys.\n"
+    },
+    "questions": [
+      "Would an event persisted by that observation be found by context for Demo?",
+      "Does 202 prove a durable observation record was written?",
+      "Are both handlers registered on the active entrypoint?",
+      "Was the event actually dropped?",
+      "Does the case mismatch disappear for project demo?"
+    ]
+  }
+]
