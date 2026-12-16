@@ -146,6 +146,12 @@ Subagent (roles:final-adversarial-reviewer):
     then `rm -rf <d>` before you report. Never run `git worktree add`, and never
     move HEAD on this checkout.
 
+    ## Tests
+
+    Run a test only when reading the code raises a specific doubt that no existing run answers. Run it only through
+    `[TEST_LOCK]` (`[TEST_LOCK] <command>`), on named test files: never a whole suite, a watch mode or a bare test runner
+    beside other runs. Never delete a lock file; a busy lock (exit 75) goes in your report.
+
     ## You Do Not Dispatch Subagents
 
     Do all of this review yourself. Never spawn a subagent to review part
@@ -222,6 +228,7 @@ Subagent (roles:final-adversarial-reviewer):
 ```
 
 **Placeholders:**
+- `[TEST_LOCK]` — `node <absolute path of this skill's scripts>/test-lock --`
 - `[PACKAGE_PATH]` — the path `node scripts/review-package PLAN_FILE BASE HEAD` printed: in a phase
   review, the package of the phase's range (BASE the phase base); in the seams review, the package of
   `trunk..top` (BASE the commit the branch started from, e.g. `git merge-base <trunk> HEAD`)

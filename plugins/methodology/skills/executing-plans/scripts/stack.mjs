@@ -37,6 +37,7 @@ import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { PlanError, readPhases } from './lib/plan.mjs';
+import { installPlan, removeNodeModules, runInstall, samePath } from './lib/platform.mjs';
 
 const EXIT_USAGE = 2;
 const EXIT_REFUSED = 3;
@@ -815,13 +816,6 @@ function refuseStrandedHead(cwd, state) {
 // --- phase worktrees --------------------------------------------------------------------------------------------
 
 const WORKTREES_IGNORE = '.claude/worktrees/';
-// How a phase's dependencies are installed, by its lockfile (the table of task-open --worktree).
-const LOCKFILES = [
-  ['package-lock.json', ['npm', 'ci']],
-  ['pnpm-lock.yaml', ['pnpm', 'install', '--frozen-lockfile']],
-  ['yarn.lock', ['yarn', 'install', '--frozen-lockfile']],
-];
-
 // A phase worktree sits at <main root>/.claude/worktrees/<plan stem>-p<N>, on the phase's own branch.
 const phaseWorktree = (root, planFile, n) => join(root, '.claude', 'worktrees', `${basename(planFile, '.md')}-p${n}`);
 
@@ -839,7 +833,7 @@ function worktreeList(cwd) {
 }
 
 // Whether a worktree is registered at `path` on `branch`.
-const inWorktree = (cwd, path, branch) => worktreeList(cwd).some((w) => w.path === path && w.branch === branch);
+const inWorktree = (cwd, path, branch) => worktreeList(cwd).some((w) => samePath(w.path, path) && w.branch === branch);
 
 // `.claude/worktrees/` goes into the repository's info/exclude once.
 function excludeWorktrees(cwd) {
@@ -854,15 +848,12 @@ function excludeWorktrees(cwd) {
 // only after a failed install. A failure is exit 1 with the install's first stderr line.
 function installDependencies(path) {
   const marker = join(git(['rev-parse', '--path-format=absolute', '--git-dir'], { cwd: path }), 'triqual-installed');
-  const lockfile = LOCKFILES.find(([name]) => existsSync(join(path, name)));
-  if (!lockfile || existsSync(marker)) return;
-  const [command, ...commandArgs] = lockfile[1];
-  const res = spawnSync(command, commandArgs, { cwd: path, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
-  const cause = res.error ? res.error.message : res.stderr;
-  if (res.error || res.status !== 0) {
-    fail(1, `${lockfile[1].join(' ')}: ${String(cause).split('\n').map((l) => l.trim()).find((l) => l !== '') ?? `exited ${res.status}`}`);
-  }
-  writeFileSync(marker, `${lockfile[1].join(' ')}\n`);
+  // By TRIQUAL_WORKTREE_INSTALL, else by the lockfile (lib/platform.mjs, shared with task-open --worktree).
+  const install = installPlan(path);
+  if (!install || existsSync(marker)) return;
+  const done = runInstall(install, path);
+  if (!done.ok) fail(1, `${install.label}: ${done.cause}`);
+  writeFileSync(marker, `${install.label}\n`);
 }
 
 // The checkout that has a phase's branch checked out (a worktree path, the main root for the main checkout), or null.
@@ -1104,13 +1095,14 @@ function cmdDone(args) {
   if (phase.state === 'active') {
     // A phase built in a worktree: it is removed as removeWorktree (lib/task-common.mjs) does, outside the lock and before the
     // state write. A tracked file changed there is refused with nothing written; untracked files go with the worktree; the branch stays.
-    if (phase.workdir && worktreeList(ctx.cwd).some((w) => w.path === phase.workdir)) {
+    if (phase.workdir && worktreeList(ctx.cwd).some((w) => samePath(w.path, phase.workdir))) {
       if (git(['--no-optional-locks', 'status', '--porcelain', '--untracked-files=no'], { cwd: phase.workdir })) {
         fail(
           EXIT_REFUSED,
           `phase ${phase.n}'s worktree ${phase.workdir} has uncommitted changes to tracked files: commit or discard them, then run done again`,
         );
       }
+      removeNodeModules(phase.workdir); // before git: on Windows git follows a junction in node_modules and deletes its target
       git(['worktree', 'remove', '--force', phase.workdir], { cwd: ctx.cwd });
     }
     updateState(ctx, (fresh) => {

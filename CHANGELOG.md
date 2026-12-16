@@ -3,6 +3,15 @@
 What changed in each plugin, newest first. The plugin version in each entry is the one the release sets in its
 `plugin.json`; the plugins table in the [README](README.md) shows what the marketplace carries now.
 
+## methodology 1.21.0
+
+- methodology: Windows. The executing-plans scripts run on Windows without local patches: `test-lock` checks liveness with signal 0 where Git Bash `ps` has no `-o` and never reuses an inherited marker (there is no portable parent walk), tolerates the `EPERM` a guard directory race gives, does not detach its child (a detached child opens its own console window that steals focus) and hides the window, kills the whole tree with `taskkill /T` on an interrupt, and starts the `npm`, `npx`, `pnpm` and `yarn` .cmd shims through a shell as one command string (an args array with `shell: true` is Node's DEP0190 warning). `stack.mjs` and `task-common` compare the paths of `git worktree list` (forward slashes, any case) with the ones `join()` builds through one helper (`samePath`), so phase and task worktrees are found. Off Windows nothing changes. These scripts are now shared through `scripts/lib/platform.mjs`.
+- methodology: removing a worktree can no longer delete files outside it. On Windows `git worktree remove --force` follows a directory junction and deletes its target (it wiped a main checkout's `node_modules/.bin`). `task-close`, its undo and `stack.mjs done` now delete the worktree's `node_modules` directories through Node's `fs.rmSync`, which unlinks a junction or symlink instead of entering it, before git removes the worktree.
+- methodology: `TRIQUAL_WORKTREE_INSTALL` replaces the per-worktree lockfile install (`npm ci` and the like, a full install per task worktree). It is a shell command run in the new worktree of `task-open --worktree` and `stack.mjs phase`; empty means no install. A command that links or copies the main checkout's `node_modules` turns a minutes-long install into seconds. A failure is the same exit 1 with an `Error:` line, and the lockfile install stays the default.
+- methodology: the task reviewer, re-review and final (phase and seams) review prompts carry the test-lock rule the implementers already had: a new `[TEST_LOCK]` placeholder, tests only through it, on named test files, never a whole suite, a watch mode or a bare test runner beside other runs. The skill and the orchestrator prompt hand the command to the reviewers too.
+- Already shipped in 1.18.0 and not repeated here: `triqual plan lanes` flags a laned task with no node `Test:` file (`lane-test`), and the 3-implementer cap is gone.
+- Update the plugin and run `triqual sync --yes`. A machine that patched `test-lock` or `stack.mjs` by hand can drop those patches. Not changed: this release does not touch the Stop hook or add a script-version check to the ledger.
+
 ## methodology 1.20.2
 
 - Codex now uses GPT-6.3 Astra at medium effort for planning and complex implementation, and high effort for final adversarial reviews. Claude Code keeps its existing Opus settings.

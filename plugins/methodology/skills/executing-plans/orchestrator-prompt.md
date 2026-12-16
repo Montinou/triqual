@@ -24,7 +24,7 @@ Subagent (roles:phase-orchestrator):
     dependency order, its review tiers, its fix loop and its Ledger vocabulary (`references/ledger-vocabulary.md` of that skill), through the three scripts
     (`task-open`, `task-prep`, `task-close`) run from the main checkout. Run every focused test through
     `node <absolute scripts path>/test-lock -- <command argv>`, where the scripts path is the absolute path of this skill's
-    `scripts/test-lock`, and give every implementer and fixer you dispatch the same command; a test-lock wait that ends
+    `scripts/test-lock`, and give every implementer, fixer and reviewer you dispatch the same command (their prompts call it the TEST_LOCK command); a test-lock wait that ends
     `test lock busy` (exit 75) is a busy lock: never delete a lock file, and report a busy lock in your summary. The rerun
     rule: a `task-close` that ends `test lock busy` is rerun as is once the lock is free; never undo it, and close no other
     task of the phase first. When the phase is built in a phase worktree, every
