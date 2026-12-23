@@ -3,6 +3,11 @@
 What changed in each plugin, newest first. The plugin version in each entry is the one the release sets in its
 `plugin.json`; the plugins table in the [README](README.md) shows what the marketplace carries now.
 
+## methodology 1.22.1
+
+- methodology: a `triqual eval matrix run` agent can use zsh here-documents and `mktemp` without a template. Both wrote outside the unit's directory (zsh to `/tmp`, the macOS `mktemp` to the user's temporary directory, whatever `TMPDIR` says) and the sandbox profile refused them, so a role that stops on a refusal it cannot explain ended a run for a reason that was not the model's. The run's environment now sets `TMPPREFIX` under the unit's temporary directory, and the unit's `bin` carries a `mktemp` that passes a template under `TMPDIR` when it gets none.
+- Results recorded by 1.22.0 were measured with those two refusals: do not compare them with results of 1.22.1. Each row carries its `pluginVersion`.
+
 ## methodology 1.22.0
 
 - methodology: all six judges are a new version. Each judge prompt now has an `effort:` line in its front matter, next to `model:`, so the prompt hash of every judge changed, and each judge is a new version to score.
