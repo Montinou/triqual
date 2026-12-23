@@ -1,8 +1,8 @@
 // `triqual eval score [--category <id> [--against <version>]]`: for each category of the taxonomy (or the one named)
 // measures its evaluator (the judge prompt, or the code check) against the labels on the train and dev splits and
-// against the owner's rulings (<evals>/rulings.jsonl) on the test split, and compares the dev split with the version it
-// replaced, or with the one `--against` names (lib/eval-score.mjs).
-// The dev line says whether the current version is better; test is reported, never used to decide. Each result is
+// against the owner's rulings (<evals>/rulings.jsonl) on the test split, and compares the dev split with the version the
+// newest score row (<evals>/scores.jsonl) names, or with the one `--against` names (lib/eval-score.mjs).
+// The dev line says whether the current version is better, worse or not enough data; test is reported, never used to decide. Each result is
 // appended, with `at` and `pluginVersion`, to <evals>/scores.jsonl (0600). It prints counts, ids and rates, never
 // transcript text. Exit codes: 0 done; 1 the taxonomy, a judge prompt or the sample is unusable; 2 usage (an
 // `--against` without `--category`, or equal to the current version, included).
@@ -34,13 +34,16 @@ const USAGE = [
   '      judges/<id>.md for a judge category, the code check for a code one), prints the confusion counts of its current',
   '      version on the train, dev and test splits (test counts only the owner\'s rulings in <evals>/rulings.jsonl), then',
   '        dev: previous <balanced> (<correct>/<n>), current <balanced> (<correct>/<n>): <verdict>',
-  '      over the dev sessions with a pass or fail verdict under both the previous and the current version (verdict:',
-  '      better when the current balanced rate (TPR + TNR) / 2 is strictly higher, or, when either is undefined, when',
-  '      more verdicts are correct; else not-better; "dev: first version" when there is no previous version). Appends',
-  '      each result with at and pluginVersion to <evals>/scores.jsonl. The test split is reported only.',
-  '      With --against <version> (needs --category) the comparison is with exactly that version, in place of the most',
-  '      recent other version; when it shares no labeled dev session decided under both, or the version is unknown, the',
-  '      result is "dev: first version". --against equal to the current version is an error (the prompt did not change).',
+  '      over the labeled dev sessions with a pass, fail or undecided verdict under both versions (an undecided one is',
+  '      wrong). verdict: better when the 95% bootstrap interval of the balanced rate difference (current - previous)',
+  '      lies above 0, worse when it lies below 0, else not-enough-data (also with fewer than 5 shared sessions of either',
+  '      label). Without a previous version the line is "dev: first" (no score row for the category yet) or "dev: unchanged"',
+  '      (the newest score row names this version). The previous version is the newest score row of the category, leaving',
+  '      out a version whose revision (<evals>/revisions.jsonl) was not kept. Appends each result with at and pluginVersion',
+  '      to <evals>/scores.jsonl. The test split is reported only.',
+  '      With --against <version> (needs --category) the comparison is with exactly that version, in place of the newest',
+  '      score row; a version with no shared dev session is not enough data. --against equal to the current version is an',
+  '      error (the prompt did not change).',
   '      Exit 0 when done; 2 on a usage error, including an --against that needs --category or names the current version.',
   '  triqual eval score --help',
   '',
@@ -100,6 +103,8 @@ export async function main(argv, {
   if (sample.length === 0) return fail('no review sample; run "triqual eval review sample" and label it first');
   const labels = readJsonl(join(evals, 'review', 'labels.jsonl')).rows;
   const rulings = loadRulings(join(evals, 'rulings.jsonl'));
+  const scoreRows = readJsonl(join(evals, 'scores.jsonl')).rows;
+  const revisionRows = readJsonl(join(evals, 'revisions.jsonl')).rows;
 
   // A judge category without a prompt has no evaluator to score: skipped (a named one is an error).
   const scored = [];
@@ -114,7 +119,7 @@ export async function main(argv, {
     }
     if (opts.against !== undefined && opts.against === current) return usage(`--against is the current version of ${c.id}: the prompt did not change`);
     const judgments = readJsonl(join(evals, 'judgments', `${c.id}.jsonl`)).rows;
-    scored.push(scoreCategory({ category: c, sample, labels, labelCategories, judgments, rulings, version: current, against: opts.against }));
+    scored.push(scoreCategory({ category: c, sample, labels, labelCategories, judgments, rulings, version: current, against: opts.against, scores: scoreRows, revisions: revisionRows }));
   }
 
   const out = [];
@@ -126,7 +131,7 @@ export async function main(argv, {
       const x = r[s];
       out.push(`${r.category.padEnd(28)} ${s.padEnd(5)} ${String(x.tp).padStart(3)} ${String(x.fn).padStart(3)} ${String(x.tn).padStart(3)} ${String(x.fp).padStart(3)} ${String(x.undecided).padStart(5)} ${fmt(x.tpr).padStart(6)} ${fmt(x.tnr).padStart(6)}${s === 'test' ? (x.usable ? '  usable' : '  not usable') : ''}`);
     }
-    out.push(r.previous === null ? 'dev: first version' : `dev: previous ${side(r.previous.previous)}, current ${side(r.previous.current)}: ${r.verdict}`);
+    out.push(r.previous === null ? `dev: ${r.verdict}` : `dev: previous ${side(r.previous.previous)}, current ${side(r.previous.current)}: ${r.verdict}`);
     withStoreLock(`${file}.lock`, () => appendPrivate(file, { ...r, at, pluginVersion }), { waitMs: 30000 });
   }
   if (out.length > 0) stdout.write(`${out.join('\n')}\n`);

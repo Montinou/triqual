@@ -25,7 +25,7 @@ export function splitOf(sessionId, stratum) {
 }
 
 // The labeled session ids of `labels`: a Set or Map of ids, or a list of ids or of { sessionId } rows.
-function labeledIds(labels) {
+export function labeledIds(labels) {
   const out = new Set();
   const list = labels instanceof Map ? [...labels.keys()] : [...(labels ?? [])];
   for (const l of list) {
@@ -63,8 +63,10 @@ export function usability({ tp, fn, tn, fp }) {
 //   -> [category]), negative = labeled without it.
 // A judge `fail` means the failure was found. A counted session with no judgment under `promptHash` (a judgment of
 // another hash or category is ignored) or with an `undecided` one is counted in `undecided` and in no rate.
+// `undecided`: 'skip' (default) leaves such a session in `undecided` only; 'wrong' counts it as the judge's wrong answer too
+// (a positive one in fn, a negative one in fp), so an answer of unknown is never better than a right one.
 // `promptBody` (optional) is the judge prompt's text: it must name no dev or test session (FewShotLeak).
-export function validateCategory({ category, labels, sample, labelCategories, judgments, rulings = new Map(), promptHash, split = 'test', promptBody = '' }) {
+export function validateCategory({ category, labels, sample, labelCategories, judgments, rulings = new Map(), promptHash, split = 'test', promptBody = '', undecided: unknownAs = 'skip' }) {
   const body = String(promptBody ?? '');
   const leaked = [...new Set((sample ?? []).filter((r) => splitOf(r.sessionId, r.stratum) !== 'train' && body.includes(r.sessionId)).map((r) => r.sessionId))];
   if (leaked.length > 0) throw new FewShotLeak(leaked);
@@ -82,7 +84,7 @@ export function validateCategory({ category, labels, sample, labelCategories, ju
     }
     return labeled.has(sessionId) ? (labelCategories?.get(sessionId) ?? []).includes(category) : undefined;
   };
-  let tp = 0; let fn = 0; let tn = 0; let fp = 0; let undecided = 0;
+  let tp = 0; let fn = 0; let tn = 0; let fp = 0; let unknown = 0;
   let present = 0; let absent = 0;
   for (const row of new Map((sample ?? []).map((r) => [r.sessionId, r])).values()) {
     if (splitOf(row.sessionId, row.stratum) !== split) continue;
@@ -90,15 +92,17 @@ export function validateCategory({ category, labels, sample, labelCategories, ju
     if (positive === undefined) continue;
     if (positive) present += 1; else absent += 1;
     const result = verdict.get(row.sessionId);
-    if (result !== 'pass' && result !== 'fail') undecided += 1;
-    else if (positive) { if (result === 'fail') tp += 1; else fn += 1; }
+    const decided = result === 'pass' || result === 'fail';
+    if (!decided) unknown += 1;
+    if (!decided && unknownAs !== 'wrong') continue;
+    if (positive) { if (result === 'fail') tp += 1; else fn += 1; }
     else if (result === 'pass') tn += 1;
     else fp += 1;
   }
   const rule = usability({ tp, fn, tn, fp });
   const rulingsShort = split === 'test' && (present < MIN_PER_CLASS || absent < MIN_PER_CLASS);
   if (rulingsShort) rule.reason = `not enough owner rulings (${present} present, ${absent} absent)`;
-  return { tp, fn, tn, fp, undecided, ...rule, rulingsShort };
+  return { tp, fn, tn, fp, undecided: unknown, ...rule, rulingsShort };
 }
 
 // How many more random-stratum sessions to sample (and label) to reach MIN_PER_CLASS in each class of a split, from a

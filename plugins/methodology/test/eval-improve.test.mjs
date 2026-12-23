@@ -13,7 +13,7 @@ const tmp = () => mkdtempSync(join(tmpdir(), 'cm-improve-'));
 const mode = (f) => statSync(f).mode & 0o777;
 const turn = (role, text, at) => JSON.stringify({ type: role, timestamp: at, cwd: '/home/x/proj', entrypoint: 'cli', message: { role, content: text } });
 const MODEL = 'claude-haiku-5-5';
-const KEYS = ['added', 'at', 'empty', 'errors', 'failed', 'judged', 'kept', 'limits', 'paidOnly', 'pluginVersion', 'proposed', 'rates', 'refereed', 'revise', 'scores'];
+const KEYS = ['added', 'at', 'empty', 'errors', 'failed', 'gone', 'judged', 'kept', 'limits', 'paidOnly', 'pluginVersion', 'proposed', 'rates', 'refereed', 'revise', 'scores'];
 
 const TAXONOMY = {
   judgeExclude: [],
@@ -99,7 +99,7 @@ const reports = (f) => {
 };
 const reportOf = (f) => JSON.parse(readFileSync(join(f.evals, 'rounds', reports(f).at(-1)), 'utf8'));
 
-test('a first run writes one report with the fifteen keys, mode 0600, and exits 0; a second run over an older unsampled session makes no call', async () => {
+test('a first run writes one report with the sixteen keys, mode 0600, and exits 0; a second run over an older unsampled session makes no call', async () => {
   const f = fixture();
   const s = stub();
   const r = await run(f, [], s.spawn);
@@ -445,6 +445,26 @@ test('usage: --help prints the usage and returns 0; a bad --more or an unknown a
     assert.equal(r.code, 2, bad.join(' '));
   }
   assert.deepEqual(reports(f), []);
+});
+
+test('gone counts each sample session with no transcript and no kept render once, however many steps it was lost to', async () => {
+  const f = fixture({ sample: false });
+  const lost = `${JSON.stringify({ sessionId: 'lost', project: '/home/x/proj', stratum: 'random' })}\n`;
+  writeFileSync(f.sampleFile, lost + lost); // the same session on two rows of the sample
+  const step = async (argv, { stdout }) => { stdout.write('proposed 0, errors 0; gone 1\n'); return 0; };
+  const r = await run(f, [], stub().spawn, { commands: { review: step, judge: step } });
+  assert.equal(reportOf(f).gone, 1);
+  assert.match(r.out, /^added \d+, .*, gone 1$/m);
+});
+
+test('the round compares its judge with the newest score row of the category', async () => {
+  const f = fixture();
+  writeFileSync(join(f.evals, 'scores.jsonl'), `${JSON.stringify({ category: 'stalls', version: 'old-judge' })}\n`);
+  const r = await run(f, ['--more', '0'], stub().spawn);
+  assert.equal(r.code, 0, r.err);
+  const scored = reportOf(f).scores.find((x) => x.category === 'stalls');
+  assert.equal(scored.previous.version, 'old-judge');
+  assert.equal(scored.verdict, 'not-enough-data');
 });
 
 test('the dispatcher lists improve with its summary', async () => {

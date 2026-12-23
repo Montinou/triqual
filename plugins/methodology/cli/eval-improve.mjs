@@ -24,7 +24,7 @@ import { checkVersion } from './lib/eval-checks.mjs';
 import { JudgePromptError, spawnCapture } from './lib/eval-judge.mjs';
 import { reviseList, verdictsOf } from './lib/eval-improve.mjs';
 import { ensureDir, evalsDir, transcriptsRoot } from './lib/eval-paths.mjs';
-import { QUIET_MS, keepRenders } from './lib/eval-renders.mjs';
+import { QUIET_MS, keepRenders, sessionRender, transcriptReadable } from './lib/eval-renders.mjs';
 import { ratesTables } from './lib/eval-rates.mjs';
 import { currentVersion, scoreCategory } from './lib/eval-score.mjs';
 import { readJsonl, refreshSessions } from './lib/eval-store.mjs';
@@ -69,7 +69,8 @@ const USAGE = [
   '      A sample session with nothing to judge is skipped by steps 4 to 6: it is not an error and does not fail the round.',
   '      --paid is passed to steps 4, 5 and 6 (a credential entry marked "paid" is used only with it). Writes',
   '      <evals>/rounds/<YYYY-MM-DDTHHMMSSZ>.json (0600) with at, pluginVersion, added, kept (renders written this',
-  '      round), empty (sample sessions with nothing to judge), proposed, judged, refereed,',
+  '      round), empty (sample sessions with nothing to judge), gone (sample sessions, not under judgeExclude, with neither a',
+  '      readable transcript nor a kept render: each counts once), proposed, judged, refereed,',
   '      limits, errors, failed (the name of each step that returned non-zero or threw), paidOnly (a step found every',
   '      credential entry paid), scores, rates ({ month, version }) and revise (the judge categories with at least 3',
   '      ruled disagreements between the judge and the label over the train and dev sessions). Prints at most 30',
@@ -188,11 +189,15 @@ export async function main(argv, {
   // (3) the renders: kept before anything reads the sample, so a labeled session outlives its transcript
   let kept = 0;
   let empty = 0;
+  let sampled = [];
   await call('keep renders', () => {
-    const done = keepRenders({ evals, sessions: sampleSessions({ evals, root: transcriptsRoot(env, home), taxonomy, home, platform }), now: () => new Date(clock()).getTime() });
+    sampled = sampleSessions({ evals, root: transcriptsRoot(env, home), taxonomy, home, platform });
+    const done = keepRenders({ evals, sessions: sampled, now: () => new Date(clock()).getTime() });
     ({ kept, empty } = done);
     return done.failed > 0 ? 1 : 0;
   }, []);
+  // The sample sessions (not under judgeExclude) with neither a readable transcript nor a kept render: each counts once.
+  const gone = new Set(sampled.filter((s) => !s.excluded && !transcriptReadable(s.file) && sessionRender(evals, s) === '').map((s) => s.sessionId)).size;
 
   // (4) the reference labels
   const paid = opts.paid ? ['--paid'] : [];
@@ -230,12 +235,14 @@ export async function main(argv, {
   const rulings = loadRulings(join(evals, 'rulings.jsonl'));
   const at = new Date(clock()).toISOString();
   const scoresFile = join(evals, 'scores.jsonl');
+  const scoreRows = readJsonl(scoresFile).rows; // the rows before this round's
+  const revisionRows = readJsonl(join(evals, 'revisions.jsonl')).rows;
   const scores = [];
   const verdicts = new Map();
   for (const { category, current } of evaluated) {
     const judgments = readJsonl(join(evals, 'judgments', `${category.id}.jsonl`)).rows;
     verdicts.set(category.id, verdictsOf(judgments, category.id, current));
-    const scored = scoreCategory({ category, sample, labels, labelCategories, judgments, rulings, version: current });
+    const scored = scoreCategory({ category, sample, labels, labelCategories, judgments, rulings, version: current, scores: scoreRows, revisions: revisionRows });
     scores.push(scored);
     await call(`score ${category.id}`, () => {
       withStoreLock(`${scoresFile}.lock`, () => appendPrivate(scoresFile, { ...scored, at, pluginVersion }), { waitMs: 30000 });
@@ -256,10 +263,10 @@ export async function main(argv, {
 
   const revise = reviseList({ categories, sample, labelCategories, rulings, verdicts });
   const file = join(evals, 'rounds', `${stamp(at)}.json`);
-  writeReport(file, { at, pluginVersion, added, kept, empty, proposed, judged, refereed, limits, errors, failed, paidOnly, scores, rates, revise });
+  writeReport(file, { at, pluginVersion, added, kept, empty, gone, proposed, judged, refereed, limits, errors, failed, paidOnly, scores, rates, revise });
 
   // The summary: the lines around the categories are fixed, the category lines take what is left of MAX_LINES.
-  const head = [`added ${added}, proposed ${proposed}, judged ${judged}, refereed ${refereed}, errors ${errors}, limits ${limits}`];
+  const head = [`added ${added}, proposed ${proposed}, judged ${judged}, refereed ${refereed}, errors ${errors}, limits ${limits}, gone ${gone}`];
   if (kept > 0 || empty > 0) head.push(`renders: kept ${kept}, empty ${empty}`);
   if (paidOnly) head.push(PAID_NOTE);
   if (failed.length > 0) head.push(`steps that returned non-zero: ${failed.join(', ')}`);
