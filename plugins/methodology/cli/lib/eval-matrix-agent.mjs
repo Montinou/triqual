@@ -1,0 +1,83 @@
+// Isolated `claude -p` invocation of one role for a transcript replay. The replayed agent runs with bypassPermissions,
+// so it is kept away from the user's settings and hooks (--setting-sources project,local, --strict-mcp-config), from
+// the tracking store (a `triqual` shim on PATH that answers and writes nothing) and from session history
+// (--no-session-persistence). Every function here is pure apart from the files it is given paths to read or write.
+import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { parseRole } from './agents.mjs';
+import { userInstalls } from './harness-sync.mjs';
+
+// The agents JSON for `claude --agents`: the role's body and description, taken from the role file's text (the caller
+// reads `plugins/roles/agents/<role>.md`), with the arm's model and effort in place of the file's. Its disallowed tools are kept.
+export function agentsJson(roleText, role, { model, effort }) {
+  const parsed = parseRole(roleText);
+  return JSON.stringify({
+    [role]: {
+      description: parsed.description,
+      prompt: parsed.body,
+      model,
+      effort,
+      disallowedTools: parsed.disallowedTools,
+    },
+  });
+}
+
+// The installed methodology plugin's directory for the user, or null when the plugin is not installed there.
+export function methodologyPluginDir(home) {
+  return userInstalls(home).methodology?.installPath ?? null;
+}
+
+// The argv of one isolated `claude` run; the caller passes it to spawn with no shell.
+export function claudeArgs({ role, agents, model, effort, pluginDir }) {
+  return [
+    '-p', '--output-format', 'stream-json', '--verbose',
+    '--agents', agents,
+    '--agent', role,
+    '--model', model,
+    '--effort', effort,
+    '--permission-mode', 'bypassPermissions',
+    '--strict-mcp-config',
+    '--setting-sources', 'project,local',
+    '--no-session-persistence',
+    '--plugin-dir', pluginDir,
+  ];
+}
+
+// Every `{{WORK}}` becomes the work directory and every `{{CASE}}` the directory that holds a copy of the case's files
+// (never the case directory itself, which holds the hidden tests and the original sha), in one pass so that a value
+// containing a placeholder is never substituted again.
+export function fillPrompt(text, { work, caseDir }) {
+  return text.replace(/\{\{(WORK|CASE)\}\}/g, (_, key) => (key === 'WORK' ? work : caseDir));
+}
+
+// Writes an executable `triqual` that answers every subcommand with a fixed line and exit 0, and returns `dir`.
+// The caller prepends `dir` to PATH so no replayed run reaches the real tracking store.
+export function writeShim(dir) {
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, 'triqual');
+  writeFileSync(file, '#!/bin/sh\necho "replay: triqual disabled"\nexit 0\n');
+  chmodSync(file, 0o755);
+  return dir;
+}
+
+// A model id as `claude -p --output-format json` reports it, without its bracket suffix (`[1m]`) or date suffix
+// (`-20261201`): `claude-opus-5-6-20261201[1m]` -> `claude-opus-5-6`.
+const normalize = (key) => key.replace(/\[[^\]]*\]$/, '').replace(/-\d{8}$/, '');
+const isHaiku = (id) => id.startsWith('claude-haiku-');
+
+// Whether the models a run used (`modelUsage` keys) match the arm exactly. The arm's id must be among them, and every
+// other key must be a Haiku model (the background model). Any other model beside the arm fails the check.
+export function modelOk(modelUsage, armModel) {
+  const used = Object.keys(modelUsage).map(normalize);
+  return used.includes(armModel) && used.every((id) => id === armModel || isHaiku(id));
+}
+
+// The chain entries that are subscriptions: not paid, and the OAuth token is the only credential they set. An entry
+// with an API key, a base URL or no variables at all (ambient) is never one.
+export function subscriptionEntries(chain) {
+  return chain.filter((e) => {
+    if (e.paid === true) return false;
+    const keys = Object.keys(e.env ?? {});
+    return keys.length === 1 && keys[0] === 'CLAUDE_CODE_OAUTH_TOKEN';
+  });
+}
