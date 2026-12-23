@@ -6,10 +6,10 @@
 // at a time through the credential chain (lib/eval-auth.mjs): a limit moves every later session to the next entry.
 // A session with nothing to judge (a readable transcript, or a kept render, with no user or assistant text) is skipped:
 // no model call, no line, not an error, not left. The text of a session is its kept render when there is one
-// (lib/eval-renders.mjs, never written here), else the rendering of its transcript; a transcript that is gone with no kept
-// render is an error and stays left.
-// The last stdout line is `judged <n>: <entry> <k>[, ...]; errors <e>; left <m>; empty <k>`. It prints counts, ids and entry
-// names, never transcript text or a secret. A chain entry marked paid is used only with --paid. Exit codes: 0 every session got a line or had nothing to judge; 1 some were left (an error, a
+// (lib/eval-renders.mjs, never written here), else the rendering of its transcript. A session whose transcript is gone with
+// no kept render is counted gone: no model call, no line, not an error, not left.
+// The last stdout line is `judged <n>: <entry> <k>[, ...]; errors <e>; left <m>; empty <k>; gone <g>`. It prints counts, ids and entry
+// names, never transcript text or a secret. A chain entry marked paid is used only with --paid. Exit codes: 0 every session got a line, had nothing to judge or is gone; 1 some were left (an error, a
 // credential problem, every entry limited); 2 usage (a code category included).
 // node: built-ins only. main() is exported for tests and runs only when this file is the entry point.
 import { appendFileSync, chmodSync, openSync, closeSync, readFileSync, realpathSync } from 'node:fs';
@@ -45,9 +45,10 @@ const USAGE = [
   '      A chain entry marked "paid": true in that file is used only with --paid (it spends money); without it, those',
   '      entries are left out.',
   '      A session whose transcript (or kept render, <evals>/review/renders/<id>.txt) holds no user or assistant text is',
-  '      skipped: no model call, not an error, not left. A kept render is judged in place of a deleted transcript.',
-  '      Last line: judged <n>: <entry> <k>[, ...]; errors <e>; left <m>; empty <k>. Exit 0 when every session got a line',
-  '      or had nothing to judge, else 1.',
+  '      skipped: no model call, not an error, not left. A kept render is judged in place of a deleted transcript; a',
+  '      session with neither is gone: no model call, not an error, not left.',
+  '      Last line: judged <n>: <entry> <k>[, ...]; errors <e>; left <m>; empty <k>; gone <g>. Exit 0 when every session',
+  '      got a line, had nothing to judge or is gone, else 1.',
   '  triqual eval judge --help',
   '',
 ].join('\n');
@@ -160,6 +161,7 @@ export async function main(argv, {
     env: childEnv(entry, env, { home }), cwd, bin,
   }));
   const nothing = new Set();
+  const gone = new Set();
   let stop = null;
 
   for (const id of ids) {
@@ -175,7 +177,7 @@ export async function main(argv, {
       continue;
     }
     const text = sessionRender(evals, { sessionId: id, file: fileOf(id) });
-    if (text.trim() === '' && transcriptReadable(fileOf(id))) { nothing.add(id); continue; }
+    if (text.trim() === '') { (transcriptReadable(fileOf(id)) ? nothing : gone).add(id); continue; }
     if (stop !== null) continue;
     let ran;
     try {
@@ -199,10 +201,10 @@ export async function main(argv, {
     if (record(id, fields)) { judged += 1; byEntry.set(entry.name, (byEntry.get(entry.name) ?? 0) + 1); }
   }
 
-  const left = ids.filter((id) => !done.has(keyOf(id)) && !nothing.has(id)).length;
+  const left = ids.filter((id) => !done.has(keyOf(id)) && !nothing.has(id) && !gone.has(id)).length;
   if (excluded > 0) stdout.write(`excluded ${excluded}\n`);
   const pairs = [...byEntry].map(([name, k]) => `${name} ${k}`).join(', ');
-  stdout.write(`judged ${judged}: ${pairs === '' ? 'none' : pairs}; errors ${errors}; left ${left}; empty ${nothing.size}\n`);
+  stdout.write(`judged ${judged}: ${pairs === '' ? 'none' : pairs}; errors ${errors}; left ${left}; empty ${nothing.size}; gone ${gone.size}\n`);
   return left > 0 ? 1 : 0;
 }
 

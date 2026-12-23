@@ -16,9 +16,10 @@
 // raw transcript, and never a session under the taxonomy's judgeExclude) and append its proposed label and categories to
 // <evals>/review/reference.jsonl, once per session. --accept then copies the proposals into the label files for the
 // sessions that have no human line. A chain entry marked paid is used only with --paid. A session with nothing to judge
-// (its kept render, else its transcript, holds no user or assistant text) is skipped: no model call, not an error, not left.
-// The last stdout line is `proposed <n>: <entry> <k>[, ...]; errors <e>; left <m>; empty <k>`; the exit is 0 when `left` is
-// 0, else 1.
+// (its kept render, else its transcript, holds no user or assistant text) is skipped: no model call, not an error, not left;
+// so is a session that is gone (no readable transcript and no kept render), counted apart.
+// The last stdout line is `proposed <n>: <entry> <k>[, ...]; errors <e>; left <m>; empty <k>; gone <g>`; the exit is 0 when
+// `left` is 0, else 1.
 // node: built-ins only. main() is exported for tests and runs only when this file is the entry point.
 import { randomBytes } from 'node:crypto';
 import { readFileSync, realpathSync } from 'node:fs';
@@ -79,9 +80,11 @@ const USAGE = [
   '      with --paid. --accept then adds a label (review/labels.jsonl) and a category line (label-categories.jsonl)',
   '      for each proposed session that has none there; existing lines are never changed. Needs a sample. A session whose',
   '      text (its kept render in <evals>/review/renders/<id>.txt, else its transcript) is empty is skipped: no model',
-  '      call, not an error, not left; a kept render is read in place of a deleted transcript. The examples of the taxonomy',
-  '      are not required here: proposing is how the first labels are made (start from evals/taxonomy.example.json).',
-  '      Last line: proposed <n>: <entry> <k>[, ...]; errors <e>; left <m>; empty <k>. Exit 0 when left is 0, else 1.',
+  '      call, not an error, not left; a kept render is read in place of a deleted transcript, and a session with neither',
+  '      is gone: no model call, not an error, not left. The examples of the taxonomy are not required here: proposing is',
+  '      how the first labels are made (start from evals/taxonomy.example.json).',
+  '      Last line: proposed <n>: <entry> <k>[, ...]; errors <e>; left <m>; empty <k>; gone <g>. Exit 0 when left is 0,',
+  '      else 1.',
   '  triqual eval review --help',
   '',
 ].join('\n');
@@ -238,7 +241,7 @@ export async function main(argv, {
       stdout.write(`accepted: labels ${a.labels}, categories ${a.categories}\n`);
     }
     const pairs = Object.entries(result.byEntry).map(([name, k]) => `${name} ${k}`).join(', ');
-    stdout.write(`proposed ${result.proposed}: ${pairs === '' ? 'none' : pairs}; errors ${result.errors}; left ${result.left}; empty ${result.empty}\n`);
+    stdout.write(`proposed ${result.proposed}: ${pairs === '' ? 'none' : pairs}; errors ${result.errors}; left ${result.left}; empty ${result.empty}; gone ${result.gone}\n`);
     return result.left > 0 ? 1 : 0;
   }
 
