@@ -8,10 +8,10 @@ import { existsSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSy
 import { homedir } from 'node:os';
 import { basename, dirname, join, posix } from 'node:path';
 import { casesDir, loadCases, writeCaseJson } from './eval-matrix-cases.mjs';
-import { TEST_FILE, caseFiles, existsAt, firstParent, resolveRef } from './eval-matrix-git.mjs';
-import { gitEnv } from './eval-matrix-repos.mjs';
+import { TEST_FILE, caseFiles, existsAt, firstParent, resolveRef, textAt } from './eval-matrix-git.mjs';
+import { gitEnv, isExcluded } from './eval-matrix-repos.mjs';
 import {
-  catReadsOf, commitDirsOf, commitRefsOf, dirsOf, rewritePrompt, rewriteWorkPaths, testCommandOf,
+  briefPaths, catReadsOf, commitDirsOf, commitRefsOf, dirsOf, rewritePrompt, rewriteWorkPaths, testCommandOf,
 } from './eval-matrix-text.mjs';
 import { ensureDir } from './eval-paths.mjs';
 import { findDispatches, subagentActivity } from './eval-role-transcripts.mjs';
@@ -35,11 +35,13 @@ export function caseId(role, toolUseId) {
   return createHash('sha256').update(`${role}\n${toolUseId}`).digest('hex').slice(0, 16);
 }
 
-// The listed repositories a dispatch belongs to: those a directory is under, or names with a segment equal to the entry's name,
-// marked `committed` when a commit ran in such a directory. The one named deepest comes first, then the longest path, and two
-// entries of one path are one candidate. Only strings are compared.
+// Whether a directory is under the entry's path or has a segment equal to the entry's name.
+const holds = (entry) => (dir) => dir === entry.path || dir.startsWith(`${entry.path}/`) || dir.split('/').includes(entry.name);
+
+// The listed repositories a dispatch belongs to: those that hold one of its directories, marked `committed` when a commit ran
+// in such a directory. The one named deepest comes first, then the longest path, and two entries of one path are one
+// candidate. Only strings are compared.
 function entriesOf(entries, dirs, commitDirs) {
-  const holds = (entry) => (dir) => dir === entry.path || dir.startsWith(`${entry.path}/`) || dir.split('/').includes(entry.name);
   const ranked = entries
     .filter((entry) => dirs.some(holds(entry)))
     .map((entry) => ({
@@ -68,7 +70,7 @@ function checkoutRoot(dir, known) {
 
 // The entry whose repository holds the dispatch's commit, and that commit (null when none does). The repositories of the commit's
 // directories are asked first. A repository that holds the commit by sha is the one; a subject is taken only when exactly one
-// repository of the group has exactly one such commit (in the window when several share it).
+// repository of the group has exactly one such commit in the window.
 function findOriginal(candidates, refs, window) {
   if (refs.length > 0) {
     for (const group of [candidates.filter((c) => c.committed), candidates.filter((c) => !c.committed)]) {
@@ -82,12 +84,14 @@ function findOriginal(candidates, refs, window) {
   return { entry: candidates[0], original: null };
 }
 
-// Whether base..original changes a file the replayed role has to write: the grader counts neither tests nor support files.
-function hasSource(repo, base, original, supportFiles) {
+// Whether base..original changes a file the replayed role has to write: the grader counts neither tests nor support files, and
+// an excluded path is in no clone.
+function hasSource(repo, base, original, supportFiles, exclude) {
   const r = spawnSync('git', ['-C', repo, 'diff', '--name-only', '--no-renames', '-z', base, original], {
     encoding: 'utf8', env: gitEnv(), timeout: GIT_TIMEOUT_MS, maxBuffer: GIT_MAX_BUFFER,
   });
-  return r.status === 0 && r.stdout.split('\0').some((p) => p !== '' && !TEST_FILE.test(p) && !supportFiles.includes(p));
+  return r.status === 0 && r.stdout.split('\0')
+    .some((p) => p !== '' && !TEST_FILE.test(p) && !supportFiles.includes(p) && !isExcluded(p, exclude));
 }
 
 // Whether one of the exclude paths (normalized, relative to a repository) is a run of whole segments of `p`, ignoring case. Any
@@ -111,6 +115,13 @@ const realOf = (p) => {
   }
 };
 
+// Whether p lies in a git checkout, found without git: a directory above it holds a `.git`, or its path names a worktree.
+function inCheckout(p) {
+  if (WORKTREE_ROOT.test(p)) return true;
+  for (let d = dirname(p); d !== dirname(d); d = dirname(d)) if (existsSync(join(d, '.git'))) return true;
+  return false;
+}
+
 // The case of one dispatch, or the reason it is excluded. No git call comes before the entry is known. `plugins` is the home's
 // .claude/plugins directory. The replay sandbox opens only the installed methodology plugin directory under it, so the plugin
 // check below is broader than the sandbox: a file of another plugin there is kept too (a gap for a code change to close).
@@ -127,15 +138,20 @@ function deriveCase(d, { role, id, entries, plugins }) {
   const refs = commitRefsOf(act.bashes);
   const times = [Date.parse(d.dispatchedAt ?? ''), act.span?.from, act.span?.to].filter(Number.isFinite);
   const window = times.length === 0 ? null : { from: Math.min(...times) - WINDOW_SLACK_MS, to: Math.max(...times) + WINDOW_SLACK_MS };
-  const { entry, original } = findOriginal(candidates, refs, window);
+  // A commit made in a directory no listed entry holds may belong to any repository: only its sha then ties it to a listed one.
+  const elsewhere = commitDirs.some((dir) => !entries.some((e) => holds(e)(trimSlash(dir))));
+  const { entry, original } = findOriginal(candidates, elsewhere ? refs.filter((ref) => ref.sha !== undefined) : refs, window);
+  if (elsewhere && refs.length > 0 && original === null) return { reason: 'no-setup' };
   const repo = entry.path;
-  const roots = [...new Set(known.map((dir) => checkoutRoot(dir, known)))];
+  const base = original === null ? null : firstParent(repo, original);
+  // Only what the entry holds: a path of another checkout never becomes a {{WORK}} path.
+  const roots = [...new Set(known.map((dir) => checkoutRoot(dir, known)))].filter(holds(entry));
   // The repository itself is a work directory too: a replay cannot read it, so no path into it may stay in a prompt.
   const workDirs = [...new Set([...roots, repo])];
-  // Resolved before the prompt is rewritten: a brief under a work dir exists in a clone only when it is tracked at original.
+  // Resolved before the prompt is rewritten: a brief under a work dir exists in a clone only when it is tracked at base.
   const tracked = (p) => {
-    if (original === null) return existsSync(p);
-    return workDirs.some((dir) => p.startsWith(`${dir}/`) && existsAt(repo, original, p.slice(dir.length + 1)));
+    if (base === null) return existsSync(p);
+    return workDirs.some((dir) => p.startsWith(`${dir}/`) && existsAt(repo, base, p.slice(dir.length + 1)));
   };
   // A brief is recovered from a whole Read, a whole `cat` or a Write of the dispatching transcript, in that order.
   const reads = [...act.reads, ...catReadsOf(act.bashes), ...d.writes];
@@ -143,17 +159,21 @@ function deriveCase(d, { role, id, entries, plugins }) {
   // recovered copy would hand the excluded file to the model.
   const excluded = (p) => [p, realOf(p)].some((q) => q !== null && holdsExcluded(q, entry.exclude));
   const readable = (p) => p.startsWith(`${plugins}/`);
+  const foreign = (p) => !readable(p) && [p, realOf(p)].some((q) => q !== null && inCheckout(q));
   const rewritten = rewritePrompt(d.prompt ?? '', {
-    workDirs, reads, exists: (p) => existsSync(p), tracked, excluded, readable,
+    workDirs, reads, exists: (p) => existsSync(p), tracked, excluded, readable, foreign,
   });
   if (rewritten.lost) return { reason: 'brief-lost' };
   if (refs.length === 0) return { reason: 'no-commit' };
-  const base = original === null ? null : firstParent(repo, original);
   if (base === null) return { reason: 'unreachable' };
-  const named = [rewritten.prompt, ...rewritten.files.map((f) => f.content)].join('\n');
-  const { hiddenTests, supportFiles } = caseFiles(repo, base, original, named);
+  const briefs = briefPaths(rewritten.prompt).map((p) => textAt(repo, base, p) ?? '');
+  const named = [rewritten.prompt, ...rewritten.files.map((f) => f.content), ...briefs].join('\n');
+  const derived = caseFiles(repo, base, original, named);
+  const kept = (p) => !isExcluded(p, entry.exclude);
+  const hiddenTests = derived.hiddenTests.filter(kept);
+  const supportFiles = derived.supportFiles.filter(kept);
   if (hiddenTests.length === 0) return { reason: 'no-tests' };
-  if (!hasSource(repo, base, original, supportFiles)) return { reason: 'no-source' };
+  if (!hasSource(repo, base, original, supportFiles, entry.exclude)) return { reason: 'no-source' };
   const command = testCommandOf(act.bashes, roots);
   if (command === null) return { reason: 'no-test-command' };
   const doc = {

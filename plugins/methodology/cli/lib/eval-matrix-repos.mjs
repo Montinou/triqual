@@ -2,7 +2,7 @@
 // node: built-ins only.
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import { isAbsolute, join, posix } from 'node:path';
 import { brandDir } from './brand.mjs';
 
 const DEFAULT_TIMEOUT_SECONDS = 600;
@@ -14,6 +14,11 @@ const isPositiveInt = (v) => Number.isInteger(v) && v > 0;
 // clone reads it literally, so a glob or a backslash would match nothing and the file would stay: they are refused.
 const isExcludePath = (p) => typeof p === 'string' && p !== '' && p !== '.' && !isAbsolute(p) && !/[*?[\\]/.test(p)
   && !p.split('/').includes('..');
+
+// Whether an exclude path is `path` (relative to the repository) or a directory above it.
+export function isExcluded(path, exclude = []) {
+  return exclude.map((ex) => posix.normalize(ex).replace(/\/$/, '')).some((ex) => path === ex || path.startsWith(`${ex}/`));
+}
 
 // The environment of every git call in the replay modules: the process env minus each GIT_* variable (GIT_DIR and the like would
 // point git at another repository, and a hook or `git rebase --exec` exports them), then `extra` on top. GIT_CONFIG_NOSYSTEM stays:

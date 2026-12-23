@@ -52,9 +52,8 @@ export function resolveOriginal(repo, refs) {
 }
 
 // Like resolveOriginal, with what it knows about the match: { sha, bySubject, ambiguous }, null when no ref resolves. A sha is
-// never ambiguous. A subject several commits share is ambiguous unless exactly one of them was committed inside `window`
-// ({ from, to } in ms); with one commit only, the window is not consulted (a rebase may have moved its date). The sha of an
-// ambiguous match is the newest one.
+// never ambiguous. A subject is ambiguous unless exactly one commit that has it was committed inside `window` ({ from, to }
+// in ms; null counts every commit). The sha of an ambiguous match is the newest one.
 export function resolveRef(repo, refs, window = null) {
   const list = Array.isArray(refs) ? refs : [];
   for (let i = list.length - 1; i >= 0; i--) {
@@ -66,7 +65,7 @@ export function resolveRef(repo, refs, window = null) {
       const found = subjectMatches(repo, ref.subject);
       if (found.length === 0) continue;
       const inWindow = window === null ? found : found.filter((c) => c.at >= window.from && c.at <= window.to);
-      const pick = found.length === 1 ? found[0] : inWindow.length === 1 ? inWindow[0] : null;
+      const pick = inWindow.length === 1 ? inWindow[0] : null;
       return { sha: (pick ?? found[0]).sha, bySubject: true, ambiguous: pick === null };
     }
   }
@@ -86,6 +85,11 @@ function subjectMatches(repo, subject) {
 // True when `path` (relative to the repo root) is a file of the commit `sha`.
 export function existsAt(repo, sha, path) {
   return gitOk(repo, ['cat-file', '-e', `${sha}:${path}`]);
+}
+
+// The content of `path` at the commit `sha`, or null.
+export function textAt(repo, sha, path) {
+  return gitText(repo, ['show', `${sha}:${path}`]);
 }
 
 export function firstParent(repo, sha) {

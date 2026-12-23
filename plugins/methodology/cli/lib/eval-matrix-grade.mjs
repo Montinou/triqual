@@ -13,12 +13,15 @@ const GIT_MAX_BUFFER = 256 * 1024 * 1024;
 const DEFAULT_TIMEOUT_SECONDS = 600;
 const SECRET_NAME = /TOKEN|KEY|SECRET|PASSWORD/i;
 
+// Whether a variable is a credential variable or its name looks like a secret.
+export const secretName = (key) => CREDENTIAL_VARS.includes(key) || SECRET_NAME.test(key);
+
 // The environment of grading: `env` without a credential, without a name that looks like a secret, without GIT_* (a GIT_DIR
 // would point git at another repository) and without XDG_* (git would read a config under the home, which the sandbox denies).
 export function gradingEnv(env = {}) {
   const out = {};
   for (const [key, value] of Object.entries(env)) {
-    if (CREDENTIAL_VARS.includes(key) || SECRET_NAME.test(key) || /^(GIT|XDG)_/.test(key)) continue;
+    if (secretName(key) || /^(GIT|XDG)_/.test(key)) continue;
     out[key] = value;
   }
   return out;

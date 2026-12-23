@@ -48,7 +48,13 @@ before(() => {
   repo = join(scratch, 'repo');
   mkdirSync(repo);
   git('init', '-q', '-b', 'main');
-  base = commit({ 'src/a.mjs': 'export const A_AT_BASE = 1;\n', 'candidates.md': 'EXCLUDED-MARKER old\n', 'private/notes.txt': 'EXCLUDED-MARKER dir\n' });
+  base = commit({
+    'src/a.mjs': 'export const A_AT_BASE = 1;\n',
+    'candidates.md': 'EXCLUDED-MARKER old\n',
+    'private/notes.txt': 'EXCLUDED-MARKER dir\n',
+    'private/task.md': 'EXCLUDED-MARKER brief\n',
+    'docs/brief.md': 'TRACKED-BRIEF-LINE\n',
+  });
   original = commit({
     'src/a.mjs': 'export const A_AT_BASE = 2;\n',
     'src/b.mjs': 'export const mul = (a, b) => a * b;\n',
@@ -167,6 +173,23 @@ test('nothing of an excluded path reaches the model', async () => {
   const [{ input }] = r.calls;
   assert.doesNotMatch(input, /EXCLUDED-MARKER|candidates\.md|private\//);
   for (const part of ['Add mul(a, b)', 'BRIEF-FILE-LINE', "test('mul'", '+export const mul', 'A_AT_BASE = 1']) assert.ok(input.includes(part), part);
+});
+
+test('a tracked brief the prompt names is sent as it is at base, an excluded one is not', async () => {
+  const fx = fixture({ cases: [{ prompt: 'Do {{WORK}}/docs/brief.md and {{WORK}}/private/task.md. Report to {{WORK}}/replay-report.md.' }] });
+  const [{ input }] = (await screen(fx)).calls;
+  assert.ok(input.includes('TRACKED-BRIEF-LINE'));
+  assert.doesNotMatch(input, /EXCLUDED-MARKER/);
+});
+
+test('the test command runs with the allowlist environment, setup with the caller environment', async () => {
+  const fx = fixture({
+    cases: [{ testCommand: 'test -z "$MY_DSN" && node --test test/b.test.mjs' }],
+    repos: { fixture: { setup: 'test "$MY_DSN" = dsn-x' } },
+  });
+  fx.env.MY_DSN = 'dsn-x';
+  await screen(fx);
+  assert.equal(fx.read().check, 'pass');
 });
 
 test('a made-up quote does not mark a case unfair', async () => {

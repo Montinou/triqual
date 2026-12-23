@@ -3,6 +3,7 @@
 // re-exported from here. Transcript commands are untrusted input: they are read as text and never run here. node: built-ins and the eval
 // libraries only.
 import { posix } from 'node:path';
+import { secretName } from './eval-matrix-grade.mjs';
 import { ENV_WORD, separatorLength, splitOutsideQuotes, unquote, words } from './eval-role-transcripts.mjs';
 
 export { bashWritesOf, taskOf, planOf } from './eval-role-transcripts.mjs';
@@ -17,6 +18,9 @@ const SAFE_DIR = /^[\w@+./-]+$/;
 const SEG = '\\.?[\\w@+-](?:[\\w@+.-]*[\\w@+-])?';
 // An absolute path token; the lookbehind keeps it from starting inside a relative path or after a {{PLACEHOLDER}}.
 const ABS_PATH = new RegExp(`(?<![\\w@+./}-])\\/(?:${SEG}\\/)*${SEG}`, 'g');
+const WORK_PATH = new RegExp(`\\{\\{WORK\\}\\}((?:\\/${SEG})+)`, 'g');
+// A URL that carries user information.
+const URL_WITH_USER = /[a-z][\w+.-]*:\/\/[^/?#\s]*@/i;
 const COMMIT_SHA = /\[[^\]\s]+(?: \([^)]*\))? ([0-9a-f]{7,40})\]/;
 
 // True when the text starts with a test runner.
@@ -25,8 +29,13 @@ function startsWithRunner(text) {
   return TEST_RUNNERS.some((runner) => rest === runner || rest.startsWith(`${runner} `));
 }
 
+// Whether an env prefix word carries a credential. A command with one is not taken: the case would store it and a run use it.
+const carriesCredential = (word) => ENV_WORD.test(word)
+  && (secretName(word.slice(0, word.indexOf('='))) || URL_WITH_USER.test(word));
+
 // The runner of one segment: its env prefix and the runner command, with a test-lock wrapper, a `timeout N` prefix and an
-// `sh -c '<command>'` wrapper removed. Null when the segment holds no runner. `cd` is the directory of an inner `cd`.
+// `sh -c '<command>'` wrapper removed. Null when the segment holds no runner or a prefix carries a credential. `cd` is the
+// directory of an inner `cd`.
 function runnerOf(segment, workDirs) {
   const ws = words(segment);
   const env = [];
@@ -37,6 +46,7 @@ function runnerOf(segment, workDirs) {
     if (w === 'timeout' && /^\d+[smhd]?$/.test(ws[i + 1]?.raw ?? '')) { i += 2; continue; }
     break;
   }
+  if (env.some(carriesCredential)) return null;
   const tail = ws[i] ? segment.slice(ws[i].start) : '';
   const withEnv = (runner) => (runner === null ? null : { ...runner, runner: [...env, runner.runner].join(' ') });
   const [head, second, third] = [ws[i]?.raw, ws[i + 1]?.raw, ws[i + 2]?.raw];
@@ -91,13 +101,21 @@ export function rewriteWorkPaths(text, workDirs) {
   return text.replace(re, '{{WORK}}');
 }
 
+// The .md files a rewritten prompt names as {{WORK}} paths, relative to the repository.
+export function briefPaths(prompt) {
+  return [...new Set([...prompt.matchAll(WORK_PATH)].map((m) => m[1].slice(1)).filter((p) => p.endsWith('.md')))];
+}
+
 // Maps report paths to {{WORK}}/replay-report.md, recovers .md briefs from their whole read, and flags the rest as lost; the work
-// paths are rewritten last, so a brief under a work dir is judged by its real path. A .md path for which `excluded(p)` holds is lost.
-// A path under a work dir exists in a clone only when it is tracked at the original commit (tracked(p)). A brief outside the work
+// paths are rewritten last, so a brief under a work dir is judged by its real path. A .md path is lost when `excluded(p)` holds,
+// or when it is outside the work dirs and `foreign(p)` holds: it belongs to another checkout.
+// A path under a work dir exists in a clone only when it is tracked at the base commit (tracked(p)). A brief outside the work
 // dirs that exists is recovered from the transcript's read when there is one; without one it is kept only when `readable(p)` (a
 // file the replay sandbox opens as it is; the sandbox opens only the installed methodology plugin directory), else lost. A brief
 // that does not exist is recovered from a read.
-export function rewritePrompt(prompt, { workDirs, reads, exists, tracked = exists, excluded = () => false, readable = () => false }) {
+export function rewritePrompt(prompt, {
+  workDirs, reads, exists, tracked = exists, excluded = () => false, readable = () => false, foreign = () => false,
+}) {
   const dirs = workDirs.filter(Boolean).map((d) => d.replace(/(.)\/$/, '$1'));
   const underWork = (p) => dirs.some((d) => p === d || p.startsWith(`${d}/`));
   const files = new Map();
@@ -106,7 +124,7 @@ export function rewritePrompt(prompt, { workDirs, reads, exists, tracked = exist
   const text = prompt.replace(ABS_PATH, (p) => {
     if (posix.basename(p).endsWith('report.md')) return '{{WORK}}/replay-report.md';
     if (!p.endsWith('.md')) return p;
-    if (excluded(p)) {
+    if (excluded(p) || (!underWork(p) && foreign(p))) {
       lost = true;
       return p;
     }

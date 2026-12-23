@@ -68,6 +68,22 @@ test('testCommandOf takes the last successful runner command', () => {
   assert.equal(testCommandOf([{ command: 'node --test a.mjs', ok: true }, { command: 'node --test b.mjs', ok: false }, { command: 'npm run lint', ok: true }]), 'node --test a.mjs');
   assert.equal(testCommandOf([{ command: 'npm run typecheck', ok: true }]), null);
 });
+test('testCommandOf takes no command whose env prefix carries a credential', () => {
+  const of = (command) => testCommandOf([{ command, ok: true }]);
+  for (const command of [
+    'API_KEY=x npm test',
+    'ANTHROPIC_BASE_URL=u npm test',
+    'env DB_PASSWORD=x npm test',
+    'DB_URL=pg://user@db.example.invalid/app node --test a.mjs',
+    'DB_URL="pg://user@db.example.invalid/app" npm test',
+    "MY_TOKEN=t sh -c 'npm test'",
+    "sh -c 'MY_TOKEN=t npm test'",
+    'MY_SECRET=s node /p/test-lock -- npm test',
+  ]) assert.equal(of(command), null, command);
+  const plain = 'NODE_ENV=test DB_URL=pg://db.example.invalid/app npm test';
+  assert.equal(of(plain), plain);
+});
+
 test('testCommand paths under the work dirs become {{WORK}}', () => {
   assert.equal(rewriteWorkPaths('node --test /wt/x/test/a.test.mjs', ['/wt', '/wt/x']), 'node --test {{WORK}}/test/a.test.mjs');
 });

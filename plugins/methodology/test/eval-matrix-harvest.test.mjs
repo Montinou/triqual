@@ -75,12 +75,19 @@ before(() => {
   write(listed, 'test/p.test.mjs', "import 'node:test';\n");
   sha.testsOnly = commit(listed, 'test: only');
   write(listed, 'docs/guide.md', '# Guide\n');
+  commit(listed, 'docs: guide');
   sha.gamma = feature(listed, 'gamma', 'feat: gamma');
   sha.kappa = feature(listed, 'kappa', 'feat: kappa', { pkg: 'pkg/' });
   sha.twinOld = feature(listed, 'twinone', 'fix: twin', { at: OLD });
   sha.twin = feature(listed, 'twintwo', 'fix: twin');
   feature(listed, 'dupone', 'fix: dup');
   feature(listed, 'duptwo', 'fix: dup');
+  sha.omega = feature(listed, 'omega', 'feat: omega', { at: OLD });
+  write(listed, 'docs/added.md', '# Added by the task\n');
+  sha.chi = feature(listed, 'chi', 'feat: chi');
+  write(listed, 'docs/psi-task.md', 'Write src/psi.mjs.\n');
+  commit(listed, 'docs: psi task');
+  sha.psi = feature(listed, 'psi', 'feat: psi');
   init(unlisted);
   sha.hidden = feature(unlisted, 'hidden', 'feat: hidden');
 });
@@ -451,6 +458,87 @@ test('a quiet commit is found by subject, which counts only when one commit of i
   ]);
   assert.deepEqual([r.kept, r.excluded.unreachable], [1, 1]);
   assert.equal(read('q1').original, sha.twin);
+});
+
+test('a quiet commit made in an unlisted repository is never matched to a listed one by its subject', () => {
+  const there = `cd ${unlisted} && `;
+  const quiet = [ran(`${there}node --test test/quiet.test.mjs`), ran(`${there}git commit -q -m "feat: quiet change"`)];
+  const got = run([dispatch('f1', 'quiet', sha.quiet, { steps: quiet })]);
+  assert.deepEqual(got.r, { found: 1, kept: 0, filled: 0, excluded: { ...none(), 'no-setup': 1 } });
+  assert.deepEqual(readdirSync(casesDir(got.evals)), []);
+});
+
+test('a printed sha still ties such a dispatch, and no path of the unlisted checkout becomes a work path', () => {
+  const other = join(unlisted, 'src', 'hidden.mjs');
+  const { r, read } = run([dispatch('f2', 'quiet', sha.quiet, {
+    prompt: `Implement quiet() in src/quiet.mjs like ${other}.`,
+    steps: [...steps('quiet', sha.quiet), ran(`cd ${unlisted} && git commit -q -m "chore: note"`)],
+  })]);
+  assert.equal(r.kept, 1);
+  assert.equal(read('f2').original, sha.quiet);
+  assert.equal(read('f2').prompt, `Implement quiet() in src/quiet.mjs like ${other}.`);
+});
+
+test('a single subject match outside the dispatch window is not taken', () => {
+  const { r } = run([dispatch('f3', 'omega', sha.omega, {
+    steps: [ran('node --test test/omega.test.mjs'), ran('git commit -q -m "feat: omega"')],
+  })]);
+  assert.deepEqual([r.kept, r.excluded.unreachable], [0, 1]);
+});
+
+test('a brief the task commit adds is not tracked: it comes from its read, or is lost', () => {
+  const brief = join(listed, 'docs', 'added.md');
+  const { read, file } = run([briefed('h1', 'chi', sha.chi, listed, brief)]);
+  assert.equal(read('h1').prompt, 'Implement chi() in src/chi.mjs from {{CASE}}/files/added.md.');
+  assert.equal(file('h1', 'added.md'), '# Brief\n');
+  const unread = run([dispatch('h2', 'chi', sha.chi, { prompt: `Implement chi() from ${brief}.` })]);
+  assert.deepEqual([unread.r.kept, unread.r.excluded['brief-lost']], [0, 1]);
+});
+
+test('a new file that only a tracked brief names is source, not a support file', () => {
+  const { r, read } = run([dispatch('h3', 'psi', sha.psi, { prompt: `Do ${join(listed, 'docs', 'psi-task.md')}.` })]);
+  assert.deepEqual([r.kept, r.excluded['no-source']], [1, 0]);
+  assert.deepEqual([read('h3').supportFiles, read('h3').prompt], [[], 'Do {{WORK}}/docs/psi-task.md.']);
+});
+
+test('a test command with a credential in its env prefix is not stored', () => {
+  const { r, evals } = run([dispatch('s3', 'bee', sha.bee, {
+    steps: [ran('DB_PASSWORD=x node --test test/bee.test.mjs'), ran('git commit -m x', printed(sha.bee))],
+  })]);
+  assert.deepEqual([r.kept, r.excluded['no-test-command']], [0, 1]);
+  assert.deepEqual(readdirSync(casesDir(evals)), []);
+});
+
+test('an excluded path is neither a hidden test, a support file nor source', () => {
+  const dir = join(root, 'work', 'private-repo');
+  init(dir);
+  write(dir, `${EXCLUDED}/help.mjs`, fn('help'));
+  write(dir, 'test/private/rows.json', '[]\n');
+  write(dir, 'src/eel.mjs', fn('eel'));
+  write(dir, 'test/eel.test.mjs', `import '../src/eel.mjs';\nimport '../${EXCLUDED}/help.mjs';\n`);
+  const eel = commit(dir, 'feat: eel');
+  write(dir, `${EXCLUDED}/elk.mjs`, fn('elk'));
+  write(dir, 'test/elk.test.mjs', "import 'node:test';\n");
+  const elk = commit(dir, 'feat: elk');
+  const { r, read } = run([
+    dispatch('p5', 'eel', eel, { cwd: dir }),
+    dispatch('p6', 'elk', elk, { cwd: dir, prompt: 'Implement elk().' }),
+  ], { repos: { 'private-repo': { setup: 'true', path: dir, exclude: [`./${EXCLUDED}/`, 'test/private'] } } });
+  assert.deepEqual(r, { found: 2, kept: 1, filled: 0, excluded: { ...none(), 'no-source': 1 } });
+  assert.deepEqual([read('p5').hiddenTests, read('p5').supportFiles], [['test/eel.test.mjs'], []]);
+});
+
+test('a brief of another checkout is brief-lost, a plugin file is still copied', () => {
+  write(unlisted, 'notes.md', 'Other notes.\n');
+  const gone = join(root, 'elsewhere', '.worktrees', 'x', 'notes.md');
+  for (const brief of [join(unlisted, 'notes.md'), join(unlisted, 'deleted', 'notes.md'), gone]) {
+    const { r } = run([briefed('m1', 'bee', sha.bee, listed, brief)]);
+    assert.deepEqual([r.kept, r.excluded['brief-lost']], [0, 1], brief);
+  }
+  write(process.env.HOME, '.claude/plugins/marketplaces/m/.git/HEAD', 'ref\n');
+  const plugin = join(process.env.HOME, '.claude', 'plugins', 'marketplaces', 'm', 'guide.md');
+  const { file } = run([briefed('m2', 'quiet', sha.quiet, listed, plugin)]);
+  assert.equal(file('m2', 'guide.md'), '# Brief\n');
 });
 
 test('the commit is looked up first in the repository where it was made', () => {

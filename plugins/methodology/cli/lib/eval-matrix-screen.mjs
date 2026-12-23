@@ -9,9 +9,11 @@ import { askModel } from './eval-ask.mjs';
 import { childEnv, withChain } from './eval-auth.mjs';
 import { subscriptionEntries } from './eval-matrix-agent.mjs';
 import { loadCases, writeCaseJson } from './eval-matrix-cases.mjs';
+import { existsAt } from './eval-matrix-git.mjs';
 import { validateCase } from './eval-matrix-grade.mjs';
-import { gitEnv, runShell, sourceRepo } from './eval-matrix-repos.mjs';
-import { installDirs, sandboxAvailable, sandboxPath, sandboxProfile, sandboxed, unitDirs } from './eval-matrix-sandbox.mjs';
+import { gitEnv, isExcluded, runShell, sourceRepo } from './eval-matrix-repos.mjs';
+import { briefPaths } from './eval-matrix-text.mjs';
+import { agentEnv, installDirs, sandboxAvailable, sandboxPath, sandboxProfile, sandboxed, unitDirs } from './eval-matrix-sandbox.mjs';
 
 export const SCREEN_MODEL = 'claude-fable-5-2';
 
@@ -63,7 +65,10 @@ function checkCase(kase, { repo, entry }, { runRoot, name, evals, env, home, san
   const unitEnv = { ...env, PATH: sandboxPath({ env, bin: unit.bin, home }) };
   // A profile that cannot be applied (inside another sandbox) fails every test run, which would read as a verdict on the case.
   if (!runShell(unit.root, 'true', { timeoutSeconds: 60, env: unitEnv, wrap: sandbox.wrap, profileFile }).ok) return 'launch-failed';
-  return validateCase({ repo, kase, entry, env: unitEnv, unit, profileFile, wrap: sandbox.wrap });
+  // The test command runs as a graded run does, with the allowlist environment and no credential; setup keeps `unitEnv`.
+  const allowed = Object.entries(agentEnv({ env, unit, home })).map(([key, value]) => `${key}=${value}`);
+  const wrap = (argv, options) => sandbox.wrap(['/usr/bin/env', '-i', ...allowed, ...argv], options);
+  return validateCase({ repo, kase, entry, env: unitEnv, unit, profileFile, wrap });
 }
 
 // git's stdout in `repo`. A failure throws, so a case is never sent in part.
@@ -73,8 +78,9 @@ function git(repo, args) {
   return r.stdout;
 }
 
-// What the model reads, as { title, text }: the brief, the hidden tests, the original diff and the base version of the files
-// it touches. git applies the exclude list as literal paths, as the clone did, so nothing at or under one of them is read.
+// What the model reads, as { title, text }: the brief, with the tracked files it names as they are at base, the hidden tests,
+// the original diff and the base version of the files it touches. git applies the exclude list as literal paths, as the clone
+// did, so nothing at or under one of them is read.
 function caseParts(kase, { repo, entry }) {
   const diff = ['diff', '--no-renames', '--no-ext-diff', '--no-textconv', '--no-color'];
   const range = [kase.base, kase.original, '--', '.', ...(entry.exclude ?? []).map((p) => `:(exclude,literal)${p}`)];
@@ -87,6 +93,8 @@ function caseParts(kase, { repo, entry }) {
   return [
     { title: 'Brief', text: String(kase.prompt ?? '') },
     ...briefs.map((name) => ({ title: `Brief file ${name}`, text: readFileSync(join(files, name), 'utf8') })),
+    ...briefPaths(String(kase.prompt ?? '')).filter((p) => !isExcluded(p, entry.exclude) && existsAt(repo, kase.base, p))
+      .map((p) => ({ title: `Brief file ${p}`, text: at(kase.base, p) })),
     ...(kase.hiddenTests ?? []).filter((p) => touched.has(p)).map((p) => ({ title: `Hidden test ${p}`, text: at(kase.original, p) })),
     { title: 'Original diff', text: git(repo, [...diff, ...range]) },
     ...[...touched].filter(([, status]) => status !== 'A').map(([p]) => ({ title: `Base version of ${p}`, text: at(kase.base, p) })),

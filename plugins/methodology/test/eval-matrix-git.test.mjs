@@ -161,8 +161,9 @@ test('resolveRef: a subject shared by several commits is ambiguous unless exactl
     assert.equal(resolveRef(dir, [{ subject: 'fix: twin' }]).ambiguous, true);
     assert.equal(resolveRef(dir, [{ subject: 'fix: twin' }], { from: Date.parse('2026-11-05T00:00:00Z'), to: Date.parse('2026-11-25T00:00:00Z') }).ambiguous, true);
     assert.equal(resolveRef(dir, [{ subject: 'fix: twin' }], { from: Date.parse('2026-12-01T00:00:00Z'), to: Date.parse('2026-12-02T00:00:00Z') }).ambiguous, true);
-    // One match is taken whether or not it is in the window; a sha is never ambiguous.
-    assert.equal(resolveRef(dir, [{ subject: 'feat: base' }], window).ambiguous, false);
+    // One match, too, is taken only inside the window; a sha is never ambiguous.
+    assert.equal(resolveRef(dir, [{ subject: 'feat: base' }], window).ambiguous, true);
+    assert.equal(resolveRef(dir, [{ subject: 'feat: base' }]).ambiguous, false);
     assert.equal(resolveRef(dir, [{ subject: 'feat: base' }]).bySubject, true);
     assert.deepEqual(resolveRef(dir, [{ sha: old }], window), { sha: old, bySubject: false, ambiguous: false });
     assert.equal(resolveRef(dir, [{ subject: 'no such subject' }], window), null);
