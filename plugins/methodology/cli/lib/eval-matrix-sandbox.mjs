@@ -1,13 +1,15 @@
 // The OS sandbox of one replay unit. The agent runs with bypassPermissions, so what keeps it inside its unit is this
 // `sandbox-exec` profile and an environment built from an allowlist, not anything the agent is asked to respect.
 // The profile file belongs outside the unit root, where the sandboxed process cannot rewrite it.
+// Known limit: a KERN_PROCARGS2 sysctl call inside the profile reads the environment of the user's other processes, a
+// token exported there included. `process-info*` and `sysctl-read` deny rules did not stop it, so none is written.
 import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { delimiter, dirname, isAbsolute, join, sep } from 'node:path';
 
 const SANDBOX_EXEC = '/usr/bin/sandbox-exec';
 
-// Services of the system that would act for the agent outside the profile: the keychain daemons and Apple events. The
-// exec rules below only match names, and a renamed copy of a tool still has to reach these.
+// Services of the system that would act for the agent outside the profile: the keychain daemons, Apple events and the
+// preferences daemon. The exec rules below only match names, and a renamed copy of a tool still has to reach these.
 const SERVICES = [
   '(global-name "com.apple.SecurityServer")',
   '(global-name-regex #"^com\\.apple\\.securityd")',
@@ -15,6 +17,7 @@ const SERVICES = [
   '(global-name "com.apple.security.agent")',
   '(global-name "com.apple.security.authhost")',
   '(global-name "com.apple.coreservices.appleevents")',
+  '(global-name-regex #"^com\\.apple\\.cfprefsd")',
 ];
 
 const within = (path, dir) => path === dir || path.startsWith(dir.endsWith(sep) ? dir : dir + sep);
@@ -58,6 +61,11 @@ export function sandboxProfile({ home, runRoot, unitRoot, allowRead, denyRead })
     '(deny file-write*)',
     `(allow file-write* ${subpaths([unit])} (subpath "/dev"))`,
     '(deny process-exec (literal "/usr/bin/security") (regex #"/git-credential-osxkeychain$"))',
+    // cfprefsd writes ~/Library/Preferences for its caller, in the home of the user record, whatever HOME says.
+    '(deny user-preference-read user-preference-write)',
+    // A unit must not end another unit's processes, the runner's or the user's (`pkill node` in a task).
+    '(deny signal)',
+    '(allow signal (target same-sandbox))',
     // A local server would act outside this profile. Name resolution and the unit's own sockets stay open.
     '(deny network-outbound (remote unix-socket))',
     '(allow network-outbound (remote unix-socket (path-literal "/private/var/run/mDNSResponder"))'

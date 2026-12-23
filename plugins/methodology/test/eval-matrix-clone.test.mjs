@@ -1,9 +1,11 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, delimiter, dirname, join } from 'node:path';
 import { cloneAt, removeClone } from '../cli/lib/eval-matrix-clone.mjs';
 
 // A private temp root: the triqual-replay-* counts below must see only this file's dirs,
@@ -172,4 +174,28 @@ test('the dir option clones into the given directory', () => {
     assert.equal(dir, target);
     assert.equal(git(dir, 'rev-parse', 'HEAD').trim(), base);
   } finally { removeClone(dir); }
+});
+
+// A `git` on PATH that records where each call runs, then runs the real one: it shows where the throwaway repository is.
+test('with dir, the throwaway repository is built beside it, not in the system temp directory', () => {
+  const at = join(privateTmp, 'unit', 'nested');
+  const log = join(privateTmp, 'git-cwds');
+  const shim = join(privateTmp, 'shim');
+  const real = spawnSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
+  mkdirSync(shim);
+  writeFileSync(join(shim, 'git'), `#!/bin/sh\npwd -P >> '${log}'\nexec '${real}' "$@"\n`, { mode: 0o755 });
+  const path = process.env.PATH;
+  process.env.PATH = `${shim}${delimiter}${path}`;
+  try {
+    cloneAt(repo, originalSha, { dir: join(at, 'clone') });
+  } finally {
+    process.env.PATH = path;
+  }
+  const works = readFileSync(log, 'utf8').split('\n').filter((cwd) => basename(cwd).startsWith('triqual-replay-'));
+  assert.ok(works.length > 0);
+  for (const work of works) assert.equal(dirname(work), realpathSync(at));
+  assert.deepEqual(readdirSync(at), ['clone']);
+  // A failed clone takes the parents it made with it.
+  assert.throws(() => cloneAt(repo, 'f'.repeat(40), { dir: join(privateTmp, 'gone', 'nested', 'clone') }), /^Error: clone failed$/);
+  assert.equal(existsSync(join(privateTmp, 'gone')), false);
 });

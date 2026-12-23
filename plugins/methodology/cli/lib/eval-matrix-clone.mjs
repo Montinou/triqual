@@ -4,9 +4,9 @@
 // the excluded paths (files or directories), built in a throwaway repository, so an excluded path is in no object of the clone.
 // It has no hooks either: a replay cannot reach the real checkout's refs, remotes or hooks. node: built-ins only.
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { gitEnv } from './eval-matrix-repos.mjs';
 
@@ -56,21 +56,27 @@ function cloneBase(target, work, base) {
 
 // The clone of `repo` at `sha`: { dir, base }, where `base` is the one parentless commit it holds and HEAD is detached at it.
 // `exclude` lists paths (relative, from the repository root) that the clone must not hold. `dir` is the destination directory
-// (created when it is missing); by default a new temp dir. Any failure throws Error('clone failed') with no git output, and
+// (created when it is missing); by default a new temp dir. The throwaway repository is made beside a given `dir`, else in the
+// system temp directory, which every sandboxed unit can read. Any failure throws Error('clone failed') with no git output, and
 // leaves no directory the call created.
 export function cloneAt(repo, sha, { exclude = [], dir } = {}) {
-  const work = mkdtempSync(join(tmpdir(), TMP_PREFIX));
   const created = dir === undefined || !existsSync(dir);
   const target = dir ?? mkdtempSync(join(tmpdir(), TMP_PREFIX));
+  let parents;
+  let work;
   try {
+    const beside = dir === undefined ? tmpdir() : dirname(dir);
+    parents = mkdirSync(beside, { recursive: true });
+    work = mkdtempSync(join(beside, TMP_PREFIX));
     const base = buildBase(repo, sha, exclude, work);
     if (base === null || !cloneBase(target, work, base)) throw new Error('clone failed');
     return { dir: target, base };
   } catch {
     if (created) removeClone(target);
+    if (parents) removeClone(parents);
     throw new Error('clone failed');
   } finally {
-    removeClone(work);
+    if (work) removeClone(work);
   }
 }
 

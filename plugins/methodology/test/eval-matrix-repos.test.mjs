@@ -148,6 +148,15 @@ test('a source without both base and original is null', () => {
   assert.equal(sourceRepo({ repoName: 'app', base, original }, { setup: 'true', timeoutSeconds: 600 }), null);
 });
 
+test('an exclude entry that is not a literal path below the root is refused', () => {
+  for (const entry of ['data/*.csv', 'data/p?.csv', 'data/[p].csv', 'data\\p.csv', '.']) {
+    writeFileSync(f, JSON.stringify({ app: { setup: 'true', exclude: ['secret.env', entry] } }));
+    assert.throws(load, /replay-repos file: invalid app/, entry);
+  }
+  writeFileSync(f, JSON.stringify({ app: { setup: 'true', exclude: ['data/', './data', '.env'] } }));
+  assert.deepEqual(load().app.exclude, ['data/', './data', '.env']);
+});
+
 test('path must be absolute and exclude relative without ..', () => {
   writeFileSync(f, JSON.stringify({ app: { setup: 'true', path: 'relative/repo' } }));
   assert.throws(load, /replay-repos file: invalid/);

@@ -10,8 +10,10 @@ const GIT_TIMEOUT_MS = 60_000;
 const HEX = /^[0-9a-f]{4,64}$/i;
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const isPositiveInt = (v) => Number.isInteger(v) && v > 0;
-// An exclusion is a relative path without a .. segment: it names a path inside the repository and nothing above it.
-const isExcludePath = (p) => typeof p === 'string' && p !== '' && !isAbsolute(p) && !p.split(/[\\/]/).includes('..');
+// An exclusion is a relative path without a .. segment: it names a path inside the repository and nothing above it. The
+// clone reads it literally, so a glob or a backslash would match nothing and the file would stay: they are refused.
+const isExcludePath = (p) => typeof p === 'string' && p !== '' && p !== '.' && !isAbsolute(p) && !/[*?[\\]/.test(p)
+  && !p.split('/').includes('..');
 
 // The environment of every git call in the replay modules: the process env minus each GIT_* variable (GIT_DIR and the like would
 // point git at another repository, and a hook or `git rebase --exec` exports them), then `extra` on top. GIT_CONFIG_NOSYSTEM stays:

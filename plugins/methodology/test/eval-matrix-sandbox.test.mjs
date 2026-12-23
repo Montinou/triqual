@@ -1,17 +1,19 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import {
   chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { createServer } from 'node:net';
-import { tmpdir } from 'node:os';
+import { tmpdir, userInfo } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import {
   agentEnv, installDirs, sandboxAvailable, sandboxPath, sandboxProfile, sandboxed, unitDirs,
 } from '../cli/lib/eval-matrix-sandbox.mjs';
 
-// Every home here is a fake one inside a temporary directory; nothing reads or writes the real home.
+// Every home here is a fake one inside a temporary directory and nothing reads or writes the real home, except the
+// preferences test: the preferences daemon only ever serves the home of the user record.
 const darwin = { skip: process.platform !== 'darwin' };
 const MADE_UP = 'not-a-real-credential';
 
@@ -199,6 +201,60 @@ test('inside: writing to the home fails; git commit and npm test succeed; /usr/b
   const credential = inside(f, [helper]);
   assert.notEqual(credential.status, 0);
   assert.equal(credential.stdout, '');
+});
+
+// Only a throwaway domain is written, and the cleanup removes it outside the sandbox whether or not the rules held. The
+// profile closes the real home, as in a replay: without the daemon, a read falls back to the plist file itself.
+test('inside: the preferences of the real home are neither written nor read', darwin, () => {
+  const f = fixture();
+  f.p.home = userInfo().homedir;
+  const domain = `dev.triqual.test.${process.pid}.${randomBytes(6).toString('hex')}`;
+  const defaults = (...args) => spawnSync('/usr/bin/defaults', args, { encoding: 'utf8' });
+  try {
+    assert.equal(defaults('write', domain, 'outside', MADE_UP).status, 0);
+    const write = inside(f, ['/usr/bin/defaults', 'write', domain, 'inside', 'escaped']);
+    assert.notEqual(defaults('read', domain, 'inside').status, 0, 'the write inside reached the real home');
+    assert.notEqual(write.status, 0, write.stderr);
+    const read = inside(f, ['/usr/bin/defaults', 'read', domain, 'outside']);
+    assert.equal(read.stdout, '', 'the read inside saw the real home');
+    assert.notEqual(read.status, 0, read.stderr);
+  } finally {
+    defaults('delete', domain);
+    // The delete empties the domain and leaves its plist, under the home of the user record.
+    rmSync(join(userInfo().homedir, 'Library', 'Preferences', `${domain}.plist`), { force: true });
+  }
+});
+
+// Signals only ever go to the exact pid of a process started here: never a name, a pattern or a foreign group.
+test('inside: a process outside the sandbox, or in another unit, cannot be signalled', darwin, async (t) => {
+  const f = fixture();
+  const other = unitDirs(join(f.runRoot, 'unit-b'));
+  const otherProfile = put(join(f.runRoot, 'unit-b.sb'), sandboxProfile({ ...f.p, unitRoot: other.root }));
+  for (const argv of [['/bin/sleep', '30'], sandboxed(['/bin/sleep', '30'], { profileFile: otherProfile })]) {
+    const child = spawn(argv[0], argv.slice(1), { stdio: 'ignore' });
+    t.after(() => child.kill('SIGKILL'));
+    assert.ok(child.pid > 1);
+    const kill = inside(f, ['/bin/kill', '-TERM', String(child.pid)]);
+    // The exit of a killed child is only seen once the event loop runs again.
+    await new Promise((ok) => setTimeout(ok, 300));
+    assert.equal(child.signalCode, null, `${argv[0]} was killed from inside`);
+    assert.match(kill.stderr, /Operation not permitted/);
+  }
+});
+
+// A child, then a detached child that leads its own group, both started and signalled inside one sandbox.
+const OWN = `
+const { spawn } = require('child_process');
+for (const detached of [false, true]) {
+  const child = spawn('/bin/sleep', ['30'], { detached, stdio: 'ignore' });
+  child.on('exit', (code, signal) => console.log(signal));
+  process.kill(detached ? -child.pid : child.pid, 'SIGTERM');
+}
+`;
+
+test('inside: a unit can still signal its own child and its own process group', darwin, () => {
+  const run = inside(fixture(), [process.execPath, '-e', OWN]);
+  assert.equal(run.stdout, 'SIGTERM\nSIGTERM\n', run.stderr);
 });
 
 // Asks launchd for the port of each named service and prints the results. A lookup sends the service nothing: no

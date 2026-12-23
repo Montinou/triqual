@@ -208,6 +208,15 @@ test('grading gets no credential and no GIT_* variable', () => {
   assert.deepEqual(Object.keys(gradingEnv({ PATH: 'p', GIT_DIR: 'g', GIT_CONFIG_NOSYSTEM: '1', DB_PASSWORD: 'p', MY_SECRET: 's' })), ['PATH']);
 });
 
+test('grading keeps no XDG_* variable, so git reads no configuration from the home', () => {
+  assert.deepEqual(Object.keys(gradingEnv({ PATH: 'p', XDG_CONFIG_HOME: '/x', XDG_CACHE_HOME: '/c' })), ['PATH']);
+  // A git/config that git cannot read stands for one under the home that the sandbox denies.
+  const config = join(scratch, 'bad-xdg');
+  write(config, 'git/config', '[broken\n');
+  writeOriginalSource(clone);
+  assert.equal(grade({ env: { ...process.env, XDG_CONFIG_HOME: config } }).outcome, 'pass');
+});
+
 test('validateCase: a case whose base passes is passes-at-base', () => {
   const entry = { setup: 'true', timeoutSeconds: 60 };
   const args = { repo, kase: { ...kase, testCommand: 'node --test test/a.test.mjs' }, entry, env: process.env, unit: { clone: join(scratch, 'v1'), ...unit }, wrap: direct };
