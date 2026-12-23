@@ -95,6 +95,7 @@ export const SHIM_COMMANDS = {
   cost: ['methodology', 'cli/cost.mjs'],
   plan: ['progress-tracking', 'cli/plan.mjs'],
   eval: ['methodology', 'cli/eval.mjs'],
+  roles: ['methodology', 'cli/roles.mjs'],
 };
 
 // { value } for a parsed JSON file, { missing: true } when it does not exist, { error } when it cannot be read or
