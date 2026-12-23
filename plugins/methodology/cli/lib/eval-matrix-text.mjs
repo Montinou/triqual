@@ -179,13 +179,15 @@ function catPath(command, cwd) {
 }
 
 const SEQUENCE_JOINS = new Set([';', '&&', '\n']);
-const ECHO_OPTION = /^-[neE]+$/;
+const ECHO_OPTION = /^-[neE]*$/;
 const UNSAFE_ECHO = /[*?[\]$`~{}!<>\\'"]/;
+// What a shell may not print as written when the word is not quoted: a comment from a `#` on, zsh's `=command`, a group or a glob.
+const UNSAFE_BARE_ECHO = /^=|[#()^]/;
 
 // The files a command prints one after another with a line between them: `cat <path>`, then `echo <text>` and `cat <path>` once
-// or more, joined by `;`, `&&` or a newline, optionally after `cd <dir> &&` (joined by `;`, a failed cd would leave the files read
-// from another directory). Returns { files: [{ path, operand }], lines } with the echoed lines in order, or null for anything
-// else. An echoed text is literal: no option, expansion, escape or redirection.
+// or more, joined by `;`, `&&` or a newline, or all joined by `&&` after `cd <dir>` (any other join would let the files be read
+// from another directory when the cd fails). Returns { files: [{ path, operand }], lines } with the echoed lines in order, or
+// null for anything else. An echoed text is literal: no option, expansion, comment, escape or redirection.
 function catSequence(command, cwd) {
   const joins = [];
   const segments = splitOutsideQuotes(command, (i) => {
@@ -197,7 +199,9 @@ function catSequence(command, cwd) {
   let dir = cwd;
   if (segments[0]?.[0].raw === 'cd') {
     const cd = segments.shift();
-    if (cd.length !== 2 || joins[0] !== '&&') return null;
+    // Only `&&` all the way stops the rest when the cd fails: after a `;` or a newline it runs from another directory, and the
+    // command still succeeds.
+    if (cd.length !== 2 || joins.some((join) => join !== '&&')) return null;
     dir = namedPath(unquote(cd[1].raw), cwd);
   }
   if (segments.length < 3 || segments.length % 2 === 0) return null;
@@ -212,7 +216,8 @@ function catSequence(command, cwd) {
       files.push({ path, operand: args[0] });
     } else {
       const line = args.join(' ');
-      if (head.raw !== 'echo' || line.trim() === '' || ECHO_OPTION.test(args[0]) || args.some((arg) => UNSAFE_ECHO.test(arg))) return null;
+      if (head.raw !== 'echo' || line.trim() === '' || ECHO_OPTION.test(args[0]) || args.some((arg) => UNSAFE_ECHO.test(arg))
+        || rest.some((word) => !/^["']/.test(word.raw) && UNSAFE_BARE_ECHO.test(word.raw))) return null;
       lines.push(line);
     }
   }
@@ -226,6 +231,9 @@ function splitSequence(output, { files, lines }) {
   const printed = output.split('\n');
   const count = (list, value) => list.filter((item) => item === value).length;
   if (lines.some((line) => count(printed, line) !== count(lines, line))) return null;
+  // A file that does not end in a newline has the echoed line glued to its last one, and a line of a file equal to the echoed
+  // text would then be counted in its place: a printed line that ends with an echoed text and is none of them leaves two readings.
+  if (printed.some((text) => !lines.includes(text) && lines.some((line) => text.endsWith(line)))) return null;
   if (files.some(({ operand }) => printed.some((line) => line.startsWith(`cat: ${operand}: `)))) return null;
   const texts = [];
   let from = 0;

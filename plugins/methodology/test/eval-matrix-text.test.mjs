@@ -199,6 +199,16 @@ test('catReadsOf recovers each file of a command that printed several with an ec
     catReadsOf([cat('cd /wt/docs && cat a.md && echo "-----COMMON-----" && cat ../c.md', 'A\n-----COMMON-----\nC\n', { cwd: '/elsewhere' })]),
     [{ path: '/wt/docs/a.md', content: 'A\n' }, { path: '/wt/c.md', content: 'C\n' }],
   );
+  // One echoed text that ends with another: each is still a line of its own.
+  assert.deepEqual(
+    catReadsOf([cat('cat a.md; echo --; cat c.md; echo ----; cat d.md', 'A\n--\nC\n----\nD\n')]).map((r) => r.content),
+    ['A\n', 'C\n', 'D\n'],
+  );
+  // Quoted, a word that would start a comment or name a command is printed as it is written.
+  for (const words of ['"# Common"', "'===== common ====='", '"(common)"', '--- "#7" ---']) {
+    const line = words.replace(/["']/g, '');
+    assert.deepEqual(catReadsOf([cat(`cat /b/a.md; echo ${words}; cat /b/c.md`, `A\n${line}\nC\n`)]).map((r) => r.content), ['A\n', 'C\n'], words);
+  }
   // A file the dispatch had written is not one it was given; the other one is.
   assert.deepEqual(catReadsOf([cat('cat /b/a.md; echo ----; cat /b/c.md', 'A\n----\nC\n', { ownFiles: ['/b/a.md'] })]), [{ path: '/b/c.md', content: 'C\n' }]);
   // Nothing printed for a file (an empty one, or a cat that failed in silence) is no read of it.
@@ -216,6 +226,10 @@ test('catReadsOf recovers no file of several when the output does not split in e
     'cat: /b/a.md: No such file or directory\n----\nC\n', // a cat that failed, its message where the file would be
     '----\nC\ncat: /b/a.md: No such file or directory\n', // or after everything else
     'A\n----\ncat: /b/c.md: Permission denied\nC\n',
+    // A file that does not end in a newline has the separator glued to its last line; a line equal to the separator, in that
+    // file or in the next one, then stands where the echoed one is counted. The last output reads two ways: the second file may
+    // be empty and the first one hold everything.
+    '# T\n----\nbody----\nC\n', 'A----\nC\n----\nmore C\n', 'A\n----\nC\nmore----\n',
   ]) {
     assert.deepEqual(catReadsOf([cat(command, output)]), [], JSON.stringify(output));
   }
@@ -230,12 +244,19 @@ test('catReadsOf recovers no file of several when the output does not split in e
     'cat /b/a.md; echo ----; cat $B', 'cat /b/a.md; echo ----; cat /b/*.md', 'cat /b/a.md; printf "%s\\n" ----; cat /b/c.md',
     // Joined by `;`, a failed cd leaves the files read from another directory.
     'cd /wt/docs; cat a.md; echo ----; cat c.md', 'cd /wt/docs && cd .. && cat a.md; echo ----; cat c.md', 'cd /a /b && cat a.md; echo ----; cat c.md',
+    // After `cd <dir> &&` a `;` or a newline lets the rest run when the cd failed, and the command still succeeds.
+    'cd /wt/docs && cat a.md; echo ----; cat c.md', 'cd /wt/docs && cat a.md && echo ----; cat c.md', 'cd /wt/docs && cat a.md\necho ----\ncat c.md',
   ]) {
     assert.deepEqual(catReadsOf([cat(shape)]), [], shape);
   }
+  // What a failed cd leaves: its message where the first file would be, and the second file read from another directory.
+  assert.deepEqual(catReadsOf([cat('cd /gone && cat /b/a.md; echo ----; cat /b/c.md', 'zsh:cd:1: no such file or directory: /gone\n----\nC\n')]), []);
+  assert.deepEqual(catReadsOf([cat('cd /gone && cat a.md; echo ----; cat c.md', '(eval):cd:1: no such file or directory: /gone\n----\nC\n')]), []);
   // An echo that may not print its words as they are written, each with an output that holds those words as a line.
   for (const words of [
     '$SEP', '"$(date)"', '`date`', "'--\\n--'", '-*-', '-n ----', '-e ----', '-ne ----', '---- > /tmp/x', '---- >&2', '~', '{a,b}', '"a"b', "it's", '!!',
+    // A comment from the `#` on, zsh's `=command` and its lone `-` that ends the options, a group and a glob.
+    '# Common', '---- # common', '=====', 'common =====', '- rules', '(common)', 'common (rules)', '^common',
   ]) {
     const shape = `cat /b/a.md; echo ${words}; cat /b/c.md`;
     for (const line of [words, words.replace(/^(["'])(.*)\1$/, '$2')]) {
