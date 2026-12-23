@@ -130,11 +130,20 @@ test('isLimit: usage_limit_reached and each limit text are limits; a bare 429, a
   assert.equal(limitText('all good'), false);
 });
 
-test('an entry that cannot serve the model without usage credits is a limit, so the chain moves to the next entry', () => {
+test('an entry that cannot serve the model without usage credits is a limit, so the chain moves to the next entry', async () => {
   const text = 'Fable 5.2 requires usage credits. Switch to another model to continue.';
   assert.equal(limitText(text), true);
   assert.equal(isLimit({ is_error: true, result: text }), true);
   assert.equal(isLimit({ is_error: false, result: text }), false);
+  const seen = [];
+  const w = withChain([{ name: 'first', env: {} }, { name: 'second', env: {} }], async (unit, entry) => {
+    seen.push(`${unit}:${entry.name}`);
+    return entry.name === 'first' ? { is_error: true, result: text } : { is_error: false, result: 'ok' };
+  });
+  assert.equal((await w.run('u1')).entry.name, 'second');
+  // The move holds for the rest of the process: the first entry is not asked again.
+  assert.equal((await w.run('u2')).entry.name, 'second');
+  assert.deepEqual(seen, ['u1:first', 'u1:second', 'u2:second']);
 });
 
 test('withChain: a limit moves every later unit to the next entry, counts, then ChainExhausted names the entries', async () => {

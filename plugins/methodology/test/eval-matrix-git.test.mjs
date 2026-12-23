@@ -219,6 +219,14 @@ test('resolveRef: a commit made again after the window counts by its author time
     write(dir, 'a.txt', '6\n');
     const newest = commitAt('feat: twice', '2026-11-20T10:10:00Z', '2026-11-20T12:10:00Z');
     assert.deepEqual(resolveRef(dir, [{ subject: 'feat: twice' }], window), { sha: newest, bySubject: true, ambiguous: true });
+    // Only a commit whose subject is the wanted one counts by its author time: one that mentions it in its body, or whose
+    // subject merely contains it, was not made by the dispatch.
+    write(dir, 'a.txt', '7\n');
+    const mention = commitAt('chore: later\n\nfollows feat: mentioned', '2026-11-20T10:00:00Z', '2026-11-20T12:00:00Z');
+    assert.deepEqual(resolveRef(dir, [{ subject: 'feat: mentioned' }], window), { sha: mention, bySubject: true, ambiguous: true });
+    write(dir, 'a.txt', '8\n');
+    const longer = commitAt('feat: contained and more', '2026-11-20T10:00:00Z', '2026-11-20T12:00:00Z');
+    assert.deepEqual(resolveRef(dir, [{ subject: 'feat: contained' }], window), { sha: longer, bySubject: true, ambiguous: true });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

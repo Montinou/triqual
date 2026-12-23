@@ -53,8 +53,9 @@ export function resolveOriginal(repo, refs) {
 
 // Like resolveOriginal, with what it knows about the match: { sha, bySubject, ambiguous }, null when no ref resolves. A sha is
 // never ambiguous. A subject is ambiguous unless exactly one commit that has it was committed inside `window` ({ from, to }
-// in ms; null counts every commit). When none was, the commits authored inside it count instead: a task squashed after its
-// dispatch is committed again later and keeps its first author time. The sha of an ambiguous match is the newest one.
+// in ms; null counts every commit). When none was, the commits authored inside it whose subject is exactly the wanted one count
+// instead: a task squashed after its dispatch is committed again later and keeps its first author time and its subject, which a
+// commit that only mentions the subject does not have. The sha of an ambiguous match is the newest one.
 export function resolveRef(repo, refs, window = null) {
   const list = Array.isArray(refs) ? refs : [];
   for (let i = list.length - 1; i >= 0; i--) {
@@ -67,7 +68,7 @@ export function resolveRef(repo, refs, window = null) {
       if (found.length === 0) continue;
       const within = (key) => found.filter((c) => c[key] >= window.from && c[key] <= window.to);
       const committed = window === null ? found : within('at');
-      const inWindow = committed.length > 0 ? committed : within('authored');
+      const inWindow = committed.length > 0 ? committed : within('authored').filter((c) => c.exact);
       const pick = inWindow.length === 1 ? inWindow[0] : null;
       return { sha: (pick ?? found[0]).sha, bySubject: true, ambiguous: pick === null };
     }
