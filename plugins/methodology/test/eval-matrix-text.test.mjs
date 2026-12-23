@@ -90,6 +90,11 @@ test('two recovered briefs with one basename get distinct names, and one path ke
   assert.deepEqual(r.files, [{ name: 'T7.md', content: 'A' }, { name: '2-T7.md', content: 'B' }]);
   assert.equal(r.lost, false);
 });
+test('two basenames that differ only in case get distinct names: a case-insensitive disk holds one of them', () => {
+  const reads = [{ path: '/a/T7.md', content: 'A' }, { path: '/b/t7.md', content: 'B' }];
+  const r = rewritePrompt('A /a/T7.md B /b/t7.md', { workDirs: [], reads, exists: () => false });
+  assert.deepEqual(r.files.map((f) => f.name), ['T7.md', '2-t7.md']);
+});
 test('a prefixed name never takes the name of another recovered file', () => {
   const reads = [{ path: '/a/T7.md', content: 'A' }, { path: '/b/T7.md', content: 'B' }, { path: '/c/2-T7.md', content: 'C' }];
   const names = (prompt) => rewritePrompt(prompt, { workDirs: [], reads, exists: () => false }).files.map((f) => f.name);

@@ -5,6 +5,7 @@ import { spawnSync } from 'node:child_process';
 import { lstatSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join, sep } from 'node:path';
 import posix from 'node:path/posix';
+import { gitEnv } from './eval-matrix-repos.mjs';
 
 const GIT_TIMEOUT_MS = 60_000;
 // spawnSync's default maxBuffer is 1 MiB; a larger file would fail with ENOBUFS and read as absent.
@@ -15,9 +16,10 @@ export const TEST_FILE = /(^|\/)(test|tests|spec|__tests__)\/|\.(test|spec)\.|_t
 
 const JS_EXT = new Set(['.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx', '.mts', '.cts']);
 
-// spawnSync does not throw on a non-zero status. A timeout or a missing git sets error.
+// spawnSync does not throw on a non-zero status. A timeout or a missing git sets error. The GIT_* variables of the process are
+// dropped (gitEnv): an inherited GIT_DIR would make git read another repository whatever -C says.
 function gitResult(repo, args) {
-  return spawnSync('git', ['-C', repo, ...args], { encoding: 'utf8', timeout: GIT_TIMEOUT_MS, maxBuffer: GIT_MAX_BUFFER });
+  return spawnSync('git', ['-C', repo, ...args], { encoding: 'utf8', env: gitEnv(), timeout: GIT_TIMEOUT_MS, maxBuffer: GIT_MAX_BUFFER });
 }
 
 function gitText(repo, args) {
@@ -203,7 +205,7 @@ function writableWithin(dir, dest) {
 export function restoreFiles(repo, sha, paths, dir) {
   try {
     for (const path of paths ?? []) {
-      const r = spawnSync('git', ['-C', repo, 'show', `${sha}:${path}`], { timeout: GIT_TIMEOUT_MS, maxBuffer: GIT_MAX_BUFFER });
+      const r = spawnSync('git', ['-C', repo, 'show', `${sha}:${path}`], { env: gitEnv(), timeout: GIT_TIMEOUT_MS, maxBuffer: GIT_MAX_BUFFER });
       if (!r || r.error || r.status !== 0) return false;
       const dest = join(dir, path);
       if (!writableWithin(dir, dest)) return false;

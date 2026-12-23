@@ -91,10 +91,13 @@ export function rewriteWorkPaths(text, workDirs) {
   return text.replace(re, '{{WORK}}');
 }
 
-// Maps report paths to {{WORK}}/replay-report.md, recovers deleted .md briefs from their whole read, and flags the rest as lost; the
-// work paths are rewritten last, so a brief under a work dir is judged by its real path. A path under a work dir exists in a clone
-// only when it is tracked at the original commit (tracked(p), else exists(p)); any other path counts as present when exists(p).
-export function rewritePrompt(prompt, { workDirs, reads, exists, tracked = exists }) {
+// Maps report paths to {{WORK}}/replay-report.md, recovers .md briefs from their whole read, and flags the rest as lost; the work
+// paths are rewritten last, so a brief under a work dir is judged by its real path. A .md path for which `excluded(p)` holds is lost.
+// A path under a work dir exists in a clone only when it is tracked at the original commit (tracked(p)). A brief outside the work
+// dirs that exists is recovered from the transcript's read when there is one; without one it is kept only when `readable(p)` (a
+// file the replay sandbox opens as it is; the sandbox opens only the installed methodology plugin directory), else lost. A brief
+// that does not exist is recovered from a read.
+export function rewritePrompt(prompt, { workDirs, reads, exists, tracked = exists, excluded = () => false, readable = () => false }) {
   const dirs = workDirs.filter(Boolean).map((d) => d.replace(/(.)\/$/, '$1'));
   const underWork = (p) => dirs.some((d) => p === d || p.startsWith(`${d}/`));
   const files = new Map();
@@ -102,17 +105,24 @@ export function rewritePrompt(prompt, { workDirs, reads, exists, tracked = exist
   let lost = false;
   const text = prompt.replace(ABS_PATH, (p) => {
     if (posix.basename(p).endsWith('report.md')) return '{{WORK}}/replay-report.md';
-    if (!p.endsWith('.md') || (underWork(p) ? tracked(p) : exists(p)) !== false) return p;
+    if (!p.endsWith('.md')) return p;
+    if (excluded(p)) {
+      lost = true;
+      return p;
+    }
+    if (underWork(p) && tracked(p)) return p;
     const read = reads.find((r) => r.path === p);
     if (!read) {
+      if (!underWork(p) && exists(p) && readable(p)) return p;
       lost = true;
       return p;
     }
     if (!files.has(p)) {
-      // Case files are stored by name: another path with a used basename gets a numeric prefix.
+      // Case files are stored by name: another path with a used basename gets a numeric prefix. Names are compared without case,
+      // because a case-insensitive disk (macOS) would hold only one of T7.md and t7.md.
       let name = posix.basename(p);
-      for (let n = 2; names.has(name); n += 1) name = `${n}-${posix.basename(p)}`;
-      names.add(name);
+      for (let n = 2; names.has(name.toLowerCase()); n += 1) name = `${n}-${posix.basename(p)}`;
+      names.add(name.toLowerCase());
       files.set(p, { name, content: rewriteWorkPaths(read.content, workDirs) });
     }
     return `{{CASE}}/files/${files.get(p).name}`;
