@@ -5,6 +5,7 @@ import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  LAUNCHER,
   OUTPUT_TAIL_BYTES,
   replayReposPath,
   loadReplayRepos,
@@ -176,6 +177,19 @@ test('runShell replaces the mask text in the kept output before the file is writ
     readFileSync(outputFile, 'utf8'),
     'printed [credential removed] and again [credential removed]\nstdin=[]\nin-environment=0\nin-parent-arguments=0\n',
   );
+});
+
+test('a launcher whose caller ended before it said what to replace runs the command and keeps nothing', () => {
+  const outputFile = join(tmp, 'kept-untold.txt');
+  const ran = join(tmp, 'untold-ran');
+  const argv = JSON.stringify(['/bin/sh', '-c', `echo printed not-a-real-credential; touch '${ran}'`]);
+  // A caller killed between starting the launcher and writing to it leaves the launcher's stdin closed and empty.
+  const r = spawnSync(process.execPath, ['-e', LAUNCHER, argv, '10000', outputFile, String(OUTPUT_TAIL_BYTES), '500'], {
+    cwd: dir, input: '', encoding: 'utf8', timeout: 30_000,
+  });
+  assert.deepEqual(JSON.parse(r.stdout), { code: 0, timedOut: false });
+  assert.equal(existsSync(ran), true);
+  assert.equal(existsSync(outputFile), false);
 });
 
 test('runShell leaves no end of the mask text when the cut falls inside it', () => {

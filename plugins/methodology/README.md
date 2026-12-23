@@ -596,7 +596,8 @@ transcripts under `<evals>/matrix/transcripts/` and what the hidden tests printe
 - What a unit's hidden tests printed is kept at `<evals>/matrix/test-output/<sha256>.txt`, under the same name as its
   transcript: the whole lines within the last 1 MiB of the test command's stdout and stderr together, in a file of mode
   0600. The OAuth token is replaced before the file is written, so no file holds it, also when the run is killed while
-  the tests run. It is what explains a `tests-failed` row. A unit graded `no-change`, and one that did not reach its
+  the tests run. Only the whole token is recognised: not one the tests print in pieces, nor the start of one that the time
+  limit cuts off while it is printed. It is what explains a `tests-failed` row. A unit graded `no-change`, and one that did not reach its
   tests, has no file; the transcript and the test output of an earlier attempt are removed when the unit starts again,
   before its setup.
 - A case edited in place keeps its recorded results, since a unit's key does not cover the case's content. To harden a
