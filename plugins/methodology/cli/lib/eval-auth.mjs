@@ -125,10 +125,11 @@ export function childEnv(entry, baseEnv, { home = homedir() } = {}) {
 
 export const limitText = (text) => typeof text === 'string'
   && (/^(API Error: )?You've hit your\b/i.test(text) || /\b(usage|spend) limit\b/i.test(text)
-    || /credit balance is too low/i.test(text) || /shared budget/i.test(text));
+    || /credit balance is too low/i.test(text) || /shared budget/i.test(text) || /requires usage credits/i.test(text));
 
 // The final result object of `claude -p --output-format json` ended on a usage limit. A 429 alone is a transient rate
 // limit (an error for that session, the chain stays on its entry); it counts only with usage_limit_reached or the limit text.
+// "<model> requires usage credits" is a limit too: that entry's subscription does not serve the model, the next one may.
 export const isLimit = (result) => result !== null && typeof result === 'object' && result.is_error === true
   && (result.api_error === 'usage_limit_reached' || limitText(result.result));
 

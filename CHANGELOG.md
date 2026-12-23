@@ -3,6 +3,10 @@
 What changed in each plugin, newest first. The plugin version in each entry is the one the release sets in its
 `plugin.json`; the plugins table in the [README](README.md) shows what the marketplace carries now.
 
+## methodology 1.22.2
+
+- methodology: a credential entry that answers `<model> requires usage credits` is a usage limit for the chain, so the next entry is tried. It was read as an error: `triqual eval matrix screen` asks `claude-fable-5-2`, and with a first subscription entry that does not serve that model every case was counted `failed` and no case was labelled, although the second entry answers.
+
 ## methodology 1.22.1
 
 - methodology: a `triqual eval matrix run` agent can use zsh here-documents and `mktemp` without a template. Both wrote outside the unit's directory (zsh to `/tmp`, the macOS `mktemp` to the user's temporary directory, whatever `TMPDIR` says) and the sandbox profile refused them, so a role that stops on a refusal it cannot explain ended a run for a reason that was not the model's. The run's environment now sets `TMPPREFIX` under the unit's temporary directory, and the unit's `bin` carries a `mktemp` that passes a template under `TMPDIR` when it gets none.

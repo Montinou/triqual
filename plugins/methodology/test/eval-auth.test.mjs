@@ -130,6 +130,13 @@ test('isLimit: usage_limit_reached and each limit text are limits; a bare 429, a
   assert.equal(limitText('all good'), false);
 });
 
+test('an entry that cannot serve the model without usage credits is a limit, so the chain moves to the next entry', () => {
+  const text = 'Fable 5.2 requires usage credits. Switch to another model to continue.';
+  assert.equal(limitText(text), true);
+  assert.equal(isLimit({ is_error: true, result: text }), true);
+  assert.equal(isLimit({ is_error: false, result: text }), false);
+});
+
 test('withChain: a limit moves every later unit to the next entry, counts, then ChainExhausted names the entries', async () => {
   const chain = [{ name: 'first', env: {} }, { name: 'second', env: {} }];
   const seen = [];
