@@ -8,7 +8,8 @@
 // from the role-eval store, <evals>/role-assignments.jsonl and the subagent transcripts. A skill experiment has one row per arm
 // from the suite runs of `triqual eval skills` (<evals>/skill-runs/<id>/<arm>.json), a case being a unit (pass = healthy, usd = cost). Prints counts, ids, model names and project names, never transcript text. It also stores, once per session and
 // check version, the code verdict it computes for an assigned session whose transcript is still there
-// (<evals>/judgments/<category>.jsonl, the line `triqual eval check` writes). A role experiment with replay results (<evals>/replay/results.jsonl,
+// (<evals>/judgments/<category>.jsonl, the line `triqual eval check` writes), and the model ids it sees in the subagents of a
+// reviewed task's assignment (<evals>/role-models.jsonl). A role experiment with replay results (<evals>/replay/results.jsonl,
 // the rows of replayRows) has a `replay` key (absent when empty) and a replay block after its live rows; the live rows of a review-fixer experiment
 // are task-level, and the text says so. Exit codes: 0 done; 1 a snapshot or the store that cannot be read; 2 usage, an
 // invalid experiments file or an unknown experiment id.
@@ -29,6 +30,9 @@ import { storePath, withStoreLock } from './lib/role-eval.mjs';
 
 export const SUMMARY = 'report the experiments: arm rows and non-inferiority verdicts (report)';
 
+// The file, inside the evals directory, the observed model ids of the role assignments are appended to.
+const ROLE_MODELS_FILE = 'role-models.jsonl';
+
 const USAGE = [
   'usage:',
   '  triqual eval report [--experiment <id>] [--json]',
@@ -41,6 +45,8 @@ const USAGE = [
   '      project whose dispatch prompt names the plan. The report never refreshes the sessions store: when a session was',
   '      assigned after its newest session it says so on stderr (run `triqual eval sessions`). --json prints',
   '      { experiments: [{ id, kind, status, margin, evaluators, rows }] }.',
+  '      A task row of a role experiment carries noObservedModel (its counted units with no observed model id) and, when',
+  '      its subagents ran two or more ids of the arm\'s family, mixed: a mixed arm or control forces insufficient data.',
   '      A role experiment with replay results (<evals>/replay/results.jsonl) also prints a replay block per arm after its',
   '      live rows: cases, pass rate with its interval, usd median; for each arm but the control, the paired difference d',
   '      and cost c, the discordant cases and the verdict; then the pass rate per repo (repoName of <evals>/replay/cases/',
@@ -101,6 +107,7 @@ function textOf(e, experiment) {
   for (const r of e.rows) {
     lines.push(`  ${r.arm}${r.control ? ' (control)' : ''}  n ${r.n}  excluded: contaminated ${r.excluded.contaminated}, undecided ${r.excluded.undecided}`);
     lines.push(`    healthy ${pct(r.rate)} ${pair(r.rateCI, pct)}  cost median ${num(r.costMedian)} ${pair(r.costCI, num)}  models ${r.models.join(', ') || '-'}`);
+    if (r.noObservedModel > 0) lines.push(`    no observed model: ${r.noObservedModel} of ${r.n} units`);
     if (r.mixed) lines.push(`    mixed models: ${familyIds(r.models, experiment.arms[r.arm].model).join(', ')}; restart the experiment with a new start date`);
     if (r.parallelismMedian !== null) lines.push(`    parallelism median ${num(r.parallelismMedian)} ${pair(r.parallelismCI, num)}${r.control ? '' : `  p ${num(r.p)} ${pair(r.pCI, num)}`}`);
     if (Object.hasOwn(r, 'cleanTaskRate')) lines.push(`    clean-task rate ${pct(r.cleanTaskRate)}  wall-clock hours ${num(r.wallClockHours)}`);
@@ -153,6 +160,13 @@ export async function main(argv, {
   let roleRecords = null;
   let assignments = null;
   let snapshots = null;
+  let seenModels = null;
+  // The ids a report sees in a transcript are kept, so a later report still has them after the cleanup.
+  const onModels = (seen) => {
+    try {
+      appendPrivate(join(evals, ROLE_MODELS_FILE), { ...seen, at: new Date(now()).toISOString() });
+    } catch { /* as onCode: a store that cannot be written never stops the report */ }
+  };
   // The replay results are read once, with the repoName of each case they name.
   let replayResults = null;
   let repoOf = null;
@@ -220,7 +234,8 @@ export async function main(argv, {
       roleRecords ??= loadRoleRecords(storePath(env, home).file);
       assignments ??= readJsonl(join(evals, ASSIGNMENTS_FILE)).rows;
       if (Object.values(e.arms)[0]?.role === 'planner') snapshots ??= taskSnapshots(env);
-      rows = roleRows({ experiment: e, records: roleRecords, assignments, root, snapshots });
+      seenModels ??= readJsonl(join(evals, ROLE_MODELS_FILE)).rows;
+      rows = roleRows({ experiment: e, records: roleRecords, assignments, root, snapshots, seen: seenModels, onModels });
     }
     // A skill experiment has rows once a suite run of its arms is written (`triqual eval skills`).
     if (e.kind === 'skill') {

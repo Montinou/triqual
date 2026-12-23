@@ -164,8 +164,11 @@ export function taskCost(assignment, costs, until) {
 // lines for one plan and task the last wins. The guardrail is the clean task ("healthy" when cleanTask is true,
 // "unhealthy" when false, "undecided" while the task has no review) and the cost is taskCost over the subagent rows
 // under `root`, up to the task's last review. The unit's models are the ids those rows ran in the experiment's own role
-// (open at the end while there is no review), else the arm's model.
-export function taskUnits({ experiment, assignments, records, root }) {
+// (open at the end while there is no review) and the ids `seen` (the parsed lines of role-models.jsonl) holds for the
+// assignment, so they outlive the transcripts; with neither it has none, never the arm's configured model. An id `seen`
+// does not hold is handed to `onModels({ experiment, plan, task, arm, assignedAt, models })` to be kept, once the task has
+// a review: until then the window is open and can hold another plan's runs of the same T<N>.
+export function taskUnits({ experiment, assignments, records, root, seen, onModels }) {
   const role = Object.values(experiment.arms)[0]?.role;
   const start = typeof experiment.start === 'string' ? ms(experiment.start) : -Infinity;
   const last = new Map();
@@ -182,14 +185,17 @@ export function taskUnits({ experiment, assignments, records, root }) {
     const until = reviews.map((r) => r.at).sort((x, y) => ms(x) - ms(y)).at(-1);
     const rows = taskRows(a, subagentTaskCosts(root, { since: a.at, until, project: projectDirOf(a.cwd), mentions: planBase(a.plan), task: a.task }), until);
     const ran = [...new Set(rows.filter((r) => r.role === role).flatMap((r) => r.models))];
-    const { model } = experiment.arms[a.arm];
+    const id = { experiment: experiment.id, plan: planBase(a.plan), task: a.task, arm: a.arm, assignedAt: a.at };
+    const kept = asArray(seen).filter((s) => Object.entries(id).every(([key, value]) => s?.[key] === value)).flatMap((s) => asArray(s.models));
+    const fresh = ran.filter((m) => !kept.includes(m));
+    if (clean !== null && fresh.length > 0) onModels?.({ ...id, models: fresh });
     units.push({
       arm: a.arm,
       contaminated: false,
       verdict: clean === null ? 'undecided' : clean ? 'healthy' : 'unhealthy',
       cost: clean === null ? null : usdSum(rows),
       project: typeof a.cwd === 'string' ? a.cwd : null,
-      models: ran.length > 0 ? ran : typeof model === 'string' ? [model] : [],
+      models: [...new Set([...kept, ...ran])].sort(),
     });
   }
   return units;

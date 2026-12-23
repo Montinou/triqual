@@ -2,7 +2,7 @@
 // with cleanTaskRate and wallClockHours), through the real command with injected env and the helpers of lib/eval-tasks.mjs.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { main } from '../cli/eval-report.mjs';
@@ -570,14 +570,29 @@ function ranWorld(ran, { experiment = roleExperiment(), subagents = [] } = {}) {
   });
 }
 
-// Thirty clean tasks per arm, the arm cheaper than the control: the arm is proposed unless `other` (task -> model) mixes
-// the ids of an arm.
-function fullArms(other = {}) {
+// Thirty clean tasks per arm, the arm cheaper than the control: the arm is proposed unless `other` (task -> model, or null
+// for no subagent) mixes the ids of an arm.
+function fullArms(other = {}, options = {}) {
   return ranWorld(Array.from({ length: 60 }, (_, i) => {
     const task = `T${i + 1}`;
     const arm = i < 30 ? 'off' : 'on';
-    return [task, arm, other[task] ?? (arm === 'off' ? 'claude-opus-5-5' : 'claude-sonnet-5-5')];
-  }));
+    return [task, arm, Object.hasOwn(other, task) ? other[task] : arm === 'off' ? 'claude-opus-5-5' : 'claude-sonnet-5-5'];
+  }), options);
+}
+
+const aliasExperiment = () => roleExperiment({
+  arms: { off: { role: 'tdd-implementer', model: 'opus', effort: 'medium' }, on: { role: 'tdd-implementer', model: 'sonnet', effort: 'medium' } },
+});
+
+// Transcript cleanup between two report runs: removes the implementer runs of `tasks` and moves the root, so the next
+// report reads the directory again (the runs of a root are read once per process).
+function cleanUp(w, tasks) {
+  for (const task of tasks) {
+    for (const ext of ['jsonl', 'meta.json']) rmSync(join(w.transcripts, PROJECT_DIR, 'sess-1', 'subagents', `agent-${task}.${ext}`));
+  }
+  w.transcripts = join(w.base, 'transcripts-left');
+  renameSync(w.env.TRIQUAL_TRANSCRIPTS_DIR, w.transcripts);
+  w.env.TRIQUAL_TRANSCRIPTS_DIR = w.transcripts;
 }
 
 test('an arm with a 5.5 and a 5.6 task prints mixed models and proposes nothing', async () => {
@@ -633,7 +648,7 @@ test('a dated id and its undated form are one model', async () => {
   } finally { rmSync(w.base, { recursive: true, force: true }); }
 });
 
-test('the models of a unit are the ids its own role ran, reviewed or not, else the arm model', async () => {
+test('the models of a unit are the ids its own role ran, reviewed or not, else none', async () => {
   const w = world({
     assignments: [
       assignmentRow({ task: 'T1', key: `${PLAN_A}/T1` }),
@@ -649,14 +664,12 @@ test('the models of a unit are the ids its own role ran, reviewed or not, else t
   });
   try {
     const rows = await rowsOf(w, 'r1');
-    assert.deepEqual(rows.map((r) => [r.models, r.mixed]), [[['claude-opus-5-6'], undefined], [['claude-sonnet-5-5'], undefined]]);
+    assert.deepEqual(rows.map((r) => [r.models, r.mixed]), [[['claude-opus-5-6'], undefined], [[], undefined]]);
   } finally { rmSync(w.base, { recursive: true, force: true }); }
 });
 
 test('an alias arm model is no id of its own, and its family still mixes', async () => {
-  const experiment = roleExperiment({
-    arms: { off: { role: 'tdd-implementer', model: 'opus', effort: 'medium' }, on: { role: 'tdd-implementer', model: 'sonnet', effort: 'medium' } },
-  });
+  const experiment = aliasExperiment();
   const w = ranWorld([
     ['T1', 'off', 'claude-opus-5-5'],
     ['T2', 'off', null],
@@ -665,7 +678,46 @@ test('an alias arm model is no id of its own, and its family still mixes', async
   ], { experiment });
   try {
     const [off, on] = await rowsOf(w, 'r1');
-    assert.deepEqual([off.models, off.mixed], [['claude-opus-5-5', 'opus'], undefined]);
+    assert.deepEqual([off.models, off.mixed], [['claude-opus-5-5'], undefined]);
     assert.equal(on.mixed, true);
+  } finally { rmSync(w.base, { recursive: true, force: true }); }
+});
+
+test('a mixed arm stays mixed after its 5.5 transcripts are cleaned up', async () => {
+  const later = Array.from({ length: 15 }, (_, i) => `T${i + 46}`);
+  const w = fullArms(Object.fromEntries(later.map((task) => [task, 'claude-sonnet-5-6'])), { experiment: aliasExperiment() });
+  try {
+    const [, before] = await rowsOf(w, 'r1');
+    assert.deepEqual([before.mixed, before.verdict], [true, 'insufficient data']);
+    cleanUp(w, Array.from({ length: 15 }, (_, i) => `T${i + 31}`));
+    const [, row] = await rowsOf(w, 'r1');
+    assert.deepEqual([row.models, row.mixed, row.verdict, row.noObservedModel],
+      [['claude-sonnet-5-5', 'claude-sonnet-5-6'], true, 'insufficient data', 0]);
+    const { out } = await runReport([], w.env);
+    assert.match(out, /mixed models: claude-sonnet-5-5, claude-sonnet-5-6/);
+    assert.doesNotMatch(out, /propose/);
+  } finally { rmSync(w.base, { recursive: true, force: true }); }
+});
+
+test('a unit with no transcript and no kept id has no observed model: counted on the row, verdict kept', async () => {
+  const w = fullArms({ T1: null, T31: null, T32: null }, { experiment: aliasExperiment() });
+  try {
+    const rows = await rowsOf(w, 'r1');
+    assert.deepEqual(rows.map((r) => [r.n, r.models, r.noObservedModel]),
+      [[30, ['claude-opus-5-5'], 1], [30, ['claude-sonnet-5-5'], 2]]);
+    assert.equal(rows[1].verdict, 'propose');
+    const { out } = await runReport([], w.env);
+    assert.match(out, /no observed model: 1 of 30 units/);
+    assert.match(out, /no observed model: 2 of 30 units/);
+  } finally { rmSync(w.base, { recursive: true, force: true }); }
+});
+
+// An unreviewed task's window is open and can hold the runs another plan dispatched under the same T<N>.
+test('the ids of a task with no review are not kept', async () => {
+  const w = world({ assignments: [assignmentRow()], subagents: [implementer('T1', '2026-11-17T10:05:00Z', 1_000, 'claude-opus-5-6')] });
+  try {
+    assert.deepEqual((await rowsOf(w, 'r1'))[0].models, ['claude-opus-5-6']);
+    cleanUp(w, ['T1']);
+    assert.deepEqual((await rowsOf(w, 'r1'))[0].models, []);
   } finally { rmSync(w.base, { recursive: true, force: true }); }
 });
