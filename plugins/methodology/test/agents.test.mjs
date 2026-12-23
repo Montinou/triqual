@@ -12,6 +12,7 @@ import {
   GENERATED_MARK, CODEX_XHIGH, CODEX_READONLY_REVIEWERS, CODEX_TOOL_NAMES,
   parseRole, tomlString, codexAgentToml, rolesSha, isGenerated,
 } from '../cli/lib/agents.mjs';
+import * as agentsLib from '../cli/lib/agents.mjs';
 import { applyAgents, codexAgentText } from '../cli/lib/harness-links.mjs';
 import { sha256 } from '../cli/lib/fsx.mjs';
 import { BRAND } from '../cli/lib/brand.mjs';
@@ -346,6 +347,47 @@ test('a legacy generated agent is ours and is rewritten with the new mark; harne
     assert.equal(readFileSync(join(out, 'n.toml'), 'utf8'), expected);
     assert.equal(existsSync(backupDir), false, 'the legacy agent was backed up as a user file');
     assert.deepEqual(entry.files, [{ path: join(out, 'n.toml'), sha256: sha256(expected), backup: null }]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('codexRoleRouting is the routing entry of a role, else null', () => {
+  assert.deepEqual(agentsLib.codexRoleRouting('hunter'), { model: 'gpt-6-luna', effort: 'medium' });
+  assert.equal(agentsLib.codexRoleRouting('nobody'), null);
+  assert.equal(agentsLib.codexRoleRouting('constructor'), null);
+});
+
+test('a codex setting wins over the routing table', () => {
+  const roles = { version: '1' };
+  const role = parseRole(ROLE_TEXT('name: brief-writer\ndescription: d\neffort: low'));
+  assert.match(codexAgentText(role, roles, { effort: 'high' }), /model_reasoning_effort = "high"/);
+  const both = readToml(codexAgentText(role, roles, { model: 'gpt-6.3-astra', effort: 'xhigh' }));
+  assert.deepEqual([both.model, both.model_reasoning_effort], ['gpt-6.3-astra', 'xhigh']);
+  const effortOnly = readToml(codexAgentText(role, roles, { effort: 'high' }));
+  assert.equal(effortOnly.model, 'gpt-6-luna', 'the value not set stays routed');
+  assert.equal(codexAgentText(role, roles, undefined), codexAgentText(role, roles));
+  // xhigh keeps the downgrade, and a role outside the routing table takes the setting too.
+  const unrouted = parseRole(ROLE_TEXT('name: unrouted-role\ndescription: d\neffort: low'));
+  const keys = readToml(codexAgentToml(unrouted, {
+    rolesVersion: '1', xhigh: false, readOnly: false, override: { model: 'gpt-6-luna', effort: 'xhigh' },
+  }));
+  assert.deepEqual([keys.model, keys.model_reasoning_effort], ['gpt-6-luna', 'high']);
+});
+
+test('applyAgents writes each role with its override', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cm-agents-'));
+  try {
+    const roles = { enabled: true, version: '0.1.0', installPath: join(dir, 'roles') };
+    mkdirSync(join(roles.installPath, 'agents'), { recursive: true });
+    for (const name of ['hunter', 'planner']) {
+      writeFileSync(join(roles.installPath, 'agents', `${name}.md`), ROLE_TEXT(`name: ${name}\ndescription: d`));
+    }
+    const out = join(dir, 'codex-agents');
+    const installs = { methodology: { enabled: true }, roles };
+    applyAgents({ dir: out, installs, backupDir: join(dir, 'backup'), overrides: { hunter: { effort: 'low' } } }, { files: [] });
+    const effort = (name) => readToml(readFileSync(join(out, `${name}.toml`), 'utf8')).model_reasoning_effort;
+    assert.deepEqual([effort('hunter'), effort('planner')], ['low', 'medium']);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

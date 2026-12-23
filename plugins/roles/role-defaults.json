@@ -1,0 +1,12 @@
+{
+  "brief-writer": { "model": "sonnet", "effort": "medium" },
+  "complex-implementer": { "model": "opus", "effort": "medium" },
+  "final-adversarial-reviewer": { "model": "opus", "effort": "low" },
+  "hunter": { "model": "claude-haiku-5-5", "effort": "medium" },
+  "phase-orchestrator": { "model": "sonnet", "effort": "medium" },
+  "planner": { "model": "opus", "effort": "medium" },
+  "review-fixer": { "model": "sonnet", "effort": "high" },
+  "safety-reviewer": { "model": "sonnet", "effort": "medium" },
+  "spec-reviewer": { "model": "opus", "effort": "medium" },
+  "tdd-implementer": { "model": "sonnet", "effort": "high" }
+}

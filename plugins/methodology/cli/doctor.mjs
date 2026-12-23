@@ -22,6 +22,7 @@ import { activeMarketplace, BRAND, brandDir, pluginId } from './lib/brand.mjs';
 import { legacyCliPresent } from './lib/cli-files.mjs';
 import { detectFence } from './lib/fence.mjs';
 import { isUnreadable, legacyScan } from './lib/legacy-scan.mjs';
+import { readRoleSettings } from './lib/role-settings.mjs';
 import { realRun } from './lib/run.mjs';
 import { configPath, readMethodologyConfig, supersededEnabled } from './lib/settings.mjs';
 import { legacyHeadingsOutside } from './sync.mjs';
@@ -1066,12 +1067,13 @@ function codexAgentsCheck(home, dir, installs, failures) {
     return;
   }
   const stale = [];
+  const overrides = readRoleSettings(home).codex;
   for (const file of files) {
     let role;
     let expected;
     try {
       role = parseRole(readFileSync(join(source, file), 'utf8'));
-      expected = codexAgentText(role, roles);
+      expected = codexAgentText(role, roles, overrides[role.name]);
     } catch (err) {
       failures.push(`cannot read the role ${join(source, file)}: ${err.message}: reinstall ${idOf(home, 'roles')}`);
       continue;

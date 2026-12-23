@@ -33,8 +33,11 @@ const CODEX_ROLE_ROUTING = Object.freeze({
   planner: { model: 'gpt-6.3-astra', effort: 'medium' },
 });
 
+// The routing entry `{ model, effort }` of a shipped role, or null for a role with none.
+export const codexRoleRouting = (name) => (Object.hasOwn(CODEX_ROLE_ROUTING, name) ? { ...CODEX_ROLE_ROUTING[name] } : null);
+
 // The Codex model of a shipped role (`hunter` -> `gpt-6-luna`), or null for a role with no routing entry.
-export const codexRoleModel = (name) => (Object.hasOwn(CODEX_ROLE_ROUTING, name) ? CODEX_ROLE_ROUTING[name].model : null);
+export const codexRoleModel = (name) => codexRoleRouting(name)?.model ?? null;
 
 // Claude tool names → the Codex tools that do the same; `null` is a Claude-only tool with no Codex equivalent, left out
 // of the Codex list. Any other name passes through unchanged. `apply_patch` both edits and creates files, so it is
@@ -102,22 +105,23 @@ const codexTools = (tools) => {
 };
 
 // Shipped roles pin Codex's model and effort. Additional roles retain the existing
-// behavior (session model and frontmatter effort).
-export function codexAgentToml(role, { rolesVersion, xhigh, readOnly }) {
+// behavior (session model and frontmatter effort). `override` is the user's setting for the role, `{ model?, effort? }`.
+export function codexAgentToml(role, { rolesVersion, xhigh, readOnly, override }) {
   if (typeof rolesVersion !== 'string' || !rolesVersion) throw new Error('codexAgentToml needs a non-empty rolesVersion');
   // Control characters are stripped so the version cannot end the `#` comment line and inject a key.
   const version = rolesVersion.replace(/[\u0000-\u001f\u007f]/g, '');
   const tools = codexTools(role.disallowedTools);
   const instructions = tools.length ? `${role.body}\n\nTools you must not use: ${tools.join(', ')}.` : role.body;
-  const routing = Object.hasOwn(CODEX_ROLE_ROUTING, role.name) ? CODEX_ROLE_ROUTING[role.name] : undefined;
-  const requestedEffort = routing?.effort ?? role.effort;
+  const routing = codexRoleRouting(role.name);
+  const model = override?.model ?? routing?.model;
+  const requestedEffort = override?.effort ?? routing?.effort ?? role.effort;
   const effort = requestedEffort === 'xhigh' && !xhigh ? 'high' : requestedEffort;
   const lines = [
     `${GENERATED_MARK}${version}`,
     `name = ${tomlString(role.name)}`,
     `description = ${tomlString(role.description)}`,
   ];
-  if (routing) lines.push(`model = ${tomlString(routing.model)}`);
+  if (model) lines.push(`model = ${tomlString(model)}`);
   if (effort) lines.push(`model_reasoning_effort = ${tomlString(effort)}`);
   if (readOnly && role.disallowedTools.includes('Edit') && role.disallowedTools.includes('Write')) {
     lines.push(`sandbox_mode = ${tomlString('read-only')}`);
