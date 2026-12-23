@@ -6,7 +6,8 @@ What changed in each plugin, newest first. The plugin version in each entry is t
 ## methodology 1.22.1
 
 - methodology: a `triqual eval matrix run` agent can use zsh here-documents and `mktemp` without a template. Both wrote outside the unit's directory (zsh to `/tmp`, the macOS `mktemp` to the user's temporary directory, whatever `TMPDIR` says) and the sandbox profile refused them, so a role that stops on a refusal it cannot explain ended a run for a reason that was not the model's. The run's environment now sets `TMPPREFIX` under the unit's temporary directory, and the unit's `bin` carries a `mktemp` that passes a template under `TMPDIR` when it gets none.
-- Results recorded by 1.22.0 were measured with those two refusals: do not compare them with results of 1.22.1. Each row carries its `pluginVersion`.
+- methodology: the prompt of every matrix run ends with a `## Sandbox` section: the run may write only under its unit's directory, and a refusal anywhere else, `/tmp` included, is the sandbox and not a policy denial. A run that wrote a file under `/tmp` by name stopped on that refusal too.
+- Results recorded by 1.22.0 were measured with those refusals and without that section: do not compare them with results of 1.22.1. Each row carries its `pluginVersion`.
 
 ## methodology 1.22.0
 

@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync }
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import {
-  agentsJson, methodologyPluginDir, claudeArgs, fillPrompt, writeShim, modelOk, subscriptionEntries,
+  agentsJson, methodologyPluginDir, claudeArgs, fillPrompt, sandboxNote, writeShim, modelOk, subscriptionEntries,
 } from '../cli/lib/eval-matrix-agent.mjs';
 import { agentEnv, sandboxAvailable, sandboxProfile, sandboxed, unitDirs } from '../cli/lib/eval-matrix-sandbox.mjs';
 
@@ -76,6 +76,14 @@ test('the shim answers every triqual subcommand and writes nothing', () => {
   const r = spawnSync(join(writeShim(dir), 'triqual'), ['tracking', 'add', 'x'], { encoding: 'utf8' });
   assert.equal(r.status, 0);
   assert.equal(r.stdout.trim(), 'replay: triqual disabled');
+});
+
+test('the sandbox note names the one place a run may write and says a refusal elsewhere is no policy denial', () => {
+  const note = sandboxNote('/runs/u-1/unit');
+  assert.match(note, /^## Sandbox\n/);
+  assert.ok(note.includes('only under /runs/u-1/unit:'), note);
+  assert.ok(note.includes('`$TMPDIR`') && note.includes('`/tmp`'), note);
+  assert.ok(note.includes('not a policy denial'), note);
 });
 
 test('the mktemp stand-in makes its file or directory under TMPDIR when it gets no template', () => {

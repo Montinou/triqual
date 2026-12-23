@@ -19,7 +19,7 @@ import {
 } from './eval-auth.mjs';
 import { spawnCapture } from './eval-judge.mjs';
 import {
-  agentsJson, claudeArgs, fillPrompt, hasEmptyToken, methodologyPluginDir, modelOk, subscriptionEntries, writeShim,
+  agentsJson, claudeArgs, fillPrompt, hasEmptyToken, methodologyPluginDir, modelOk, sandboxNote, subscriptionEntries, writeShim,
 } from './eval-matrix-agent.mjs';
 import { caseRole, loadCases, namesLostBrief } from './eval-matrix-cases.mjs';
 import { cloneAt } from './eval-matrix-clone.mjs';
@@ -397,7 +397,7 @@ export async function runMatrix({
         fillFiles(join(caseDir, 'files'), fill);
       }
       const input = join(unit.tmp, 'prompt.txt');
-      writeFileSync(input, fill(kase.prompt), { mode: 0o600 });
+      writeFileSync(input, `${fill(kase.prompt)}\n\n${sandboxNote(unit.root)}\n`, { mode: 0o600 });
       return { source, base, setupPaths, input };
     } catch {
       return null;

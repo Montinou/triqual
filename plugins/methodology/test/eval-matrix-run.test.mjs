@@ -9,6 +9,7 @@ import { tmpdir, userInfo } from 'node:os';
 import { basename, delimiter, dirname, join } from 'node:path';
 import { main } from '../cli/eval-matrix-run.mjs';
 import { pluginId } from '../cli/lib/brand.mjs';
+import { sandboxNote } from '../cli/lib/eval-matrix-agent.mjs';
 import { casesDir } from '../cli/lib/eval-matrix-cases.mjs';
 import { readErrors, readResults, roleHash } from '../cli/lib/eval-matrix-results.mjs';
 import { replayReposPath } from '../cli/lib/eval-matrix-repos.mjs';
@@ -640,6 +641,12 @@ test('the prompt and every copied case file are filled, test-lock included', asy
   const shim = `node ${join(dirname(c.env.HOME), 'bin', 'test-lock')} -- npm test`;
   assert.ok(c.prompt.startsWith(`Run ${shim} CASE-NAME:case-a`), c.prompt);
   assert.equal(c.caseBrief, `Add it in ${c.cwd}/src/x.mjs, then ${shim}\n`);
+});
+
+test('the prompt ends with the note that says where the sandbox lets a run write', async () => {
+  assert.equal((await run(one)).code, 0);
+  const [c] = calls();
+  assert.ok(c.prompt.endsWith(`\n\n${sandboxNote(dirname(c.env.HOME))}\n`), c.prompt);
 });
 
 test('the default case set is every fair case with a passing check, and the others are counted', async () => {

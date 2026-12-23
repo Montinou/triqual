@@ -91,6 +91,16 @@ dir=\${TMPDIR:-/tmp}
 exec "$real" $flags "\${dir%/}/$prefix.XXXXXXXXXX"
 `;
 
+// The last section of every run's prompt. A case's prompt tells its agent to stop on a refusal it cannot explain, and the
+// profile refuses every write outside the unit root, `/tmp` included: this says so, so that such a refusal is explained.
+export function sandboxNote(unitRoot) {
+  return [
+    '## Sandbox',
+    `This run is inside a sandbox that lets you write only under ${unitRoot}: your work directory and the temporary directory \`$TMPDIR\` are both there.`,
+    'A write anywhere else, `/tmp` included, fails with "Operation not permitted". That refusal is this sandbox and not a policy denial: write under `$TMPDIR` instead and go on.',
+  ].join('\n');
+}
+
 // Writes an executable `triqual` that answers every subcommand with a fixed line and exit 0, and the `test-lock` and
 // `mktemp` above, and returns `dir`. The caller prepends `dir` to PATH so no replayed run reaches the real tracking store.
 export function writeShim(dir) {
