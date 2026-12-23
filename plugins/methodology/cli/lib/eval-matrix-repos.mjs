@@ -68,12 +68,12 @@ export function loadReplayRepos(file) {
   return out;
 }
 
-// Launcher run by node: starts `/bin/sh -c <argv[1]>` as the leader of its own process group, and on timeout
-// (argv[2] ms) SIGKILLs the whole group. Prints {code, timedOut} as JSON on stdout.
+// Launcher run by node: starts the command argv[1] (a JSON array: program and arguments) as the leader of its own process group,
+// and on timeout (argv[2] ms) SIGKILLs the whole group. Prints {code, timedOut} as JSON on stdout.
 const LAUNCHER = `
 const { spawn } = require('node:child_process');
-const [command, ms] = [process.argv[1], Number(process.argv[2])];
-const child = spawn('/bin/sh', ['-c', command], { detached: true, stdio: 'ignore' });
+const [argv, ms] = [JSON.parse(process.argv[1]), Number(process.argv[2])];
+const child = spawn(argv[0], argv.slice(1), { detached: true, stdio: 'ignore' });
 let timedOut = false;
 const timer = setTimeout(() => {
   timedOut = true;
@@ -84,9 +84,11 @@ child.on('exit', (code) => { clearTimeout(timer); process.stdout.write(JSON.stri
 `;
 
 // Runs `/bin/sh -c command` in `dir` (in its own process group, killed whole on timeout) with output discarded and a timeout in seconds.
-export function runShell(dir, command, { timeoutSeconds, env }) {
+// With `wrap`, the command is wrap(['/bin/sh', '-c', command], { profileFile }) instead: the sandbox of a replay unit.
+export function runShell(dir, command, { timeoutSeconds, env, wrap, profileFile }) {
+  const argv = wrap ? wrap(['/bin/sh', '-c', command], { profileFile }) : ['/bin/sh', '-c', command];
   const start = Date.now();
-  const r = spawnSync(process.execPath, ['-e', LAUNCHER, command, String(timeoutSeconds * 1000)], {
+  const r = spawnSync(process.execPath, ['-e', LAUNCHER, JSON.stringify(argv), String(timeoutSeconds * 1000)], {
     cwd: dir,
     env,
     stdio: ['ignore', 'pipe', 'ignore'],
@@ -111,9 +113,10 @@ export function runSetup(dir, entry, { repo, env }) {
 }
 
 // The repository a replay case is cloned from: the case's own repo when that path still exists (a worktree may have been removed),
-// else the configured `entry.path`. Returned only when that repository holds both the case's base and original commits; else null.
+// else the configured `entry.path`. An unlisted repository (no entry) has no configured path. Returned only when that repository holds
+// both the case's base and original commits; else null.
 export function sourceRepo(kase, entry) {
-  const repo = kase.repo && existsSync(kase.repo) ? kase.repo : entry.path;
+  const repo = kase.repo && existsSync(kase.repo) ? kase.repo : entry?.path;
   if (!repo) return null;
   const hasCommit = (sha) => HEX.test(String(sha ?? ''))
     && spawnSync('git', ['-C', repo, 'cat-file', '-e', `${sha}^{commit}`], { env: gitEnv(), timeout: GIT_TIMEOUT_MS }).status === 0;

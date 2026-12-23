@@ -1,7 +1,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
@@ -197,6 +197,26 @@ test('caseFiles: hidden tests and unnamed support files', () => {
 test('restoreFiles writes the original content', () => {
   assert.equal(restoreFiles(repo, original, ['test/b.test.mjs'], out), true);
   assert.equal(readFileSync(join(out, 'test/b.test.mjs'), 'utf8'), showAt(original, 'test/b.test.mjs'));
+});
+
+test('restoreFiles never writes through a symlink that leaves the clone', () => {
+  const root = mkdtempSync(join(tmpdir(), 'restore-escape-'));
+  try {
+    const outside = join(root, 'outside');
+    const clone = join(root, 'clone');
+    mkdirSync(outside);
+    mkdirSync(clone);
+    symlinkSync(outside, join(clone, 'test'));
+    assert.equal(restoreFiles(repo, original, ['test/b.test.mjs'], clone), false);
+    assert.deepEqual(readdirSync(outside), []);
+    rmSync(join(clone, 'test'));
+    mkdirSync(join(clone, 'test'));
+    symlinkSync(join(outside, 'b.test.mjs'), join(clone, 'test', 'b.test.mjs'));
+    assert.equal(restoreFiles(repo, original, ['test/b.test.mjs'], clone), false);
+    assert.deepEqual(readdirSync(outside), []);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('restoreFiles restores binary and over-1-MiB files byte for byte', () => {

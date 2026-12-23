@@ -2,8 +2,8 @@
 // (null, false, or an empty list), never a throw: a missing sha is a case with nothing to grade.
 // Every call is spawnSync('git', ['-C', repo, ...]) — an args array, no shell — with a 60s timeout.
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, realpathSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { lstatSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { dirname, join, sep } from 'node:path';
 import posix from 'node:path/posix';
 
 const GIT_TIMEOUT_MS = 60_000;
@@ -167,7 +167,38 @@ function mentions(content, form) {
   }
 }
 
-// Writes each `sha:path` under dir, creating parents. False when any path cannot be written.
+// Whether dest may be written under dir: the real path of its nearest existing ancestor, or of dest itself when something is there
+// (a link counts), stays inside the real path of dir. A dangling link has no real path, so it is refused. The directories that
+// are missing below that ancestor are created as plain directories, so nothing between them can be a link.
+function writableWithin(dir, dest) {
+  let root;
+  try {
+    root = realpathSync(dir);
+  } catch {
+    return false;
+  }
+  let at = dest;
+  for (;;) {
+    try {
+      lstatSync(at);
+      break;
+    } catch {
+      const up = dirname(at);
+      if (up === at) return false;
+      at = up;
+    }
+  }
+  let real;
+  try {
+    real = realpathSync(at);
+  } catch {
+    return false;
+  }
+  return real === root || real.startsWith(root + sep);
+}
+
+// Writes each `sha:path` under dir, creating parents. False when any path cannot be written, or when a destination is a link
+// (or sits below one) that leaves dir: nothing is written outside dir.
 // The blob is read as a Buffer: a utf8 decode would rewrite invalid byte sequences.
 export function restoreFiles(repo, sha, paths, dir) {
   try {
@@ -175,6 +206,7 @@ export function restoreFiles(repo, sha, paths, dir) {
       const r = spawnSync('git', ['-C', repo, 'show', `${sha}:${path}`], { timeout: GIT_TIMEOUT_MS, maxBuffer: GIT_MAX_BUFFER });
       if (!r || r.error || r.status !== 0) return false;
       const dest = join(dir, path);
+      if (!writableWithin(dir, dest)) return false;
       mkdirSync(dirname(dest), { recursive: true });
       writeFileSync(dest, r.stdout);
     }
