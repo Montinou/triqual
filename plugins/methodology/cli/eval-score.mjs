@@ -1,6 +1,7 @@
 // `triqual eval score [--category <id> [--against <version>]]`: for each category of the taxonomy (or the one named)
-// measures its evaluator (the judge prompt, or the code check) against the labels on the train, dev and test splits,
-// and compares the dev split with the version it replaced, or with the one `--against` names (lib/eval-score.mjs).
+// measures its evaluator (the judge prompt, or the code check) against the labels on the train and dev splits and
+// against the owner's rulings (<evals>/rulings.jsonl) on the test split, and compares the dev split with the version it
+// replaced, or with the one `--against` names (lib/eval-score.mjs).
 // The dev line says whether the current version is better; test is reported, never used to decide. Each result is
 // appended, with `at` and `pluginVersion`, to <evals>/scores.jsonl (0600). It prints counts, ids and rates, never
 // transcript text. Exit codes: 0 done; 1 the taxonomy, a judge prompt or the sample is unusable; 2 usage (an
@@ -16,7 +17,7 @@ import { JudgePromptError, spawnCapture } from './lib/eval-judge.mjs';
 import { evalsDir } from './lib/eval-paths.mjs';
 import { currentVersion, scoreCategory } from './lib/eval-score.mjs';
 import { readJsonl } from './lib/eval-store.mjs';
-import { TaxonomyError, loadLabelCategories, loadTaxonomy } from './lib/eval-taxonomy.mjs';
+import { TaxonomyError, loadLabelCategories, loadRulings, loadTaxonomy } from './lib/eval-taxonomy.mjs';
 import { withStoreLock } from './lib/role-eval.mjs';
 
 export const SUMMARY = 'measure each evaluator and compare it with the version it replaced (score)';
@@ -31,7 +32,7 @@ const USAGE = [
   '  triqual eval score [--category <id>] [--against <version>]',
   '      For each category of <evals>/taxonomy.json (or the one named) with an evaluator (plugins/methodology/evals/',
   '      judges/<id>.md for a judge category, the code check for a code one), prints the confusion counts of its current',
-  '      version on the train, dev and test splits, then',
+  '      version on the train, dev and test splits (test counts only the owner\'s rulings in <evals>/rulings.jsonl), then',
   '        dev: previous <balanced> (<correct>/<n>), current <balanced> (<correct>/<n>): <verdict>',
   '      over the dev sessions with a pass or fail verdict under both the previous and the current version (verdict:',
   '      better when the current balanced rate (TPR + TNR) / 2 is strictly higher, or, when either is undefined, when',
@@ -98,6 +99,7 @@ export async function main(argv, {
   const sample = readJsonl(join(evals, 'review', 'sample.jsonl')).rows.filter((r) => typeof r.sessionId === 'string');
   if (sample.length === 0) return fail('no review sample; run "triqual eval review sample" and label it first');
   const labels = readJsonl(join(evals, 'review', 'labels.jsonl')).rows;
+  const rulings = loadRulings(join(evals, 'rulings.jsonl'));
 
   // A judge category without a prompt has no evaluator to score: skipped (a named one is an error).
   const scored = [];
@@ -112,7 +114,7 @@ export async function main(argv, {
     }
     if (opts.against !== undefined && opts.against === current) return usage(`--against is the current version of ${c.id}: the prompt did not change`);
     const judgments = readJsonl(join(evals, 'judgments', `${c.id}.jsonl`)).rows;
-    scored.push(scoreCategory({ category: c, sample, labels, labelCategories, judgments, version: current, against: opts.against }));
+    scored.push(scoreCategory({ category: c, sample, labels, labelCategories, judgments, rulings, version: current, against: opts.against }));
   }
 
   const out = [];

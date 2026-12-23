@@ -28,17 +28,19 @@ const nextDev = () => ids.dev[devCursor++];
 const CAT = { id: 'repeat-ask', check: 'judge' };
 
 // spec: [{ id, positive, v1, v2, stratum? }] -> the inputs of scoreCategory. v1/v2: the verdict under 'v1'/'v2' or undefined.
+// Each session is labeled and has an owner ruling of the same truth.
 function build(specs) {
-  const sample = []; const labels = []; const labelCategories = new Map(); const judgments = [];
+  const sample = []; const labels = []; const labelCategories = new Map(); const judgments = []; const rulings = new Map();
   for (const s of specs) {
     sample.push({ sessionId: s.id, stratum: s.stratum ?? 'random' });
     labels.push({ sessionId: s.id });
     labelCategories.set(s.id, s.positive ? [CAT.id] : []);
+    rulings.set(`${s.id}\0${CAT.id}`, { present: s.positive, source: 'owner' });
   }
   for (const v of ['v1', 'v2']) {
     for (const s of specs) if (s[v] !== undefined) judgments.push({ sessionId: s.id, category: CAT.id, result: s[v], promptHash: v });
   }
-  return { category: CAT, sample, labels, labelCategories, judgments, version: 'v2' };
+  return { category: CAT, sample, labels, labelCategories, judgments, rulings, version: 'v2' };
 }
 const dev = (positive, v1, v2) => ({ id: nextDev(), positive, v1, v2 });
 const reset = () => { devCursor = 0; };
@@ -133,6 +135,15 @@ test('a dev session undecided under the previous version is in neither side', ()
   assert.deepEqual(r.previous.previous, { tp: 1, fn: 0, tn: 1, fp: 0, balanced: 1 });
   assert.deepEqual(r.previous.current, { tp: 1, fn: 0, tn: 1, fp: 0, balanced: 1 });
   assert.equal(r.verdict, 'not-better');
+});
+
+test('the test split of a score counts owner rulings only, dev keeps the labels', () => {
+  reset();
+  const input = build([dev(true, undefined, 'fail'), { id: ids.test[0], positive: false, v2: 'fail' }]);
+  assert.equal(scoreCategory(input).test.fp, 1);
+  const unruled = scoreCategory({ ...input, rulings: new Map() });
+  assert.deepEqual([unruled.test.tp, unruled.test.fn, unruled.test.tn, unruled.test.fp, unruled.test.undecided], [0, 0, 0, 0, 0]);
+  assert.equal(unruled.dev.tp, 1);
 });
 
 test('a single version is first and has no previous', () => {
@@ -394,6 +405,23 @@ test('no sample exits 1 and writes nothing', async () => {
   const r = await run([], f);
   assert.equal(r.code, 1);
   assert.throws(() => statSync(f.out));
+});
+
+test('score counts the test split from the owner rulings of rulings.jsonl', async () => {
+  const f = fixture();
+  const hash = loadJudgePrompt(join(f.judges, 'repeat-ask.md')).hash;
+  const [t1, t2] = ids.test;
+  const jsonl = (rows) => rows.map((r) => `${JSON.stringify(r)}\n`).join('');
+  writeFileSync(join(f.evals, 'review', 'sample.jsonl'), jsonl([t1, t2].map((sessionId) => ({ sessionId, stratum: 'random' }))));
+  writeFileSync(join(f.evals, 'judgments', 'repeat-ask.jsonl'), jsonl([t1, t2].map((sessionId) => ({ sessionId, category: 'repeat-ask', result: 'fail', promptHash: hash }))));
+  writeFileSync(join(f.evals, 'rulings.jsonl'), jsonl([
+    { sessionId: t1, category: 'repeat-ask', present: true, source: 'owner' },
+    { sessionId: t2, category: 'repeat-ask', present: true, source: 'referee' },
+  ]));
+  const r = await run(['--category', 'repeat-ask'], f);
+  assert.equal(r.code, 0, r.err);
+  const { test: split } = lines(f.out)[0];
+  assert.deepEqual([split.tp, split.fn, split.tn, split.fp, split.undecided], [1, 0, 0, 0, 0]);
 });
 
 // ---- --against on the command

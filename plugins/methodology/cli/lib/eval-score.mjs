@@ -1,6 +1,7 @@
 // The score of one evaluator: its confusion counts on the train, dev and test splits under its current version, and,
 // on the dev split only, a comparison with the version it replaced. The dev line decides whether a prompt change is
-// kept; the test split is reported, never used to decide. node: built-ins only.
+// kept; the test split, counted against the owner's rulings only, is reported, never used to decide.
+// node: built-ins only.
 import { join } from 'node:path';
 import { checkVersion } from './eval-checks.mjs';
 import { loadJudgePrompt } from './eval-judge.mjs';
@@ -47,10 +48,10 @@ function verdicts(judgments, category, version) {
 const decided = (r) => r === 'pass' || r === 'fail';
 
 // `against`, when given, is the one version the dev comparison is made with, in place of the most recent other version.
-export function scoreCategory({ category, sample, labels, labelCategories, judgments, version, against }) {
+export function scoreCategory({ category, sample, labels, labelCategories, judgments, rulings = new Map(), version, against }) {
   const id = category.id;
   const rows = (judgments ?? []).filter((j) => j?.category === undefined || j.category === id);
-  const base = { category: id, labels, labelCategories, judgments: rows };
+  const base = { category: id, labels, labelCategories, judgments: rows, rulings };
   const split = (s, over = {}) => validateCategory({ ...base, sample, promptHash: version, split: s, ...over });
   const train = cut(split('train'));
   const dev = cut(split('dev'));

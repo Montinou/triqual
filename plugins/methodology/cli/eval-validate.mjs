@@ -1,10 +1,12 @@
-// `triqual eval validate --category <id> [--split dev|test]`: measures a category judge against the owner's labels. The
-// sessions are the labeled rows of the review sample's random stratum that fall in the split (lib/eval-validate.mjs);
-// the judgments are <evals>/judgments/<id>.jsonl, those of the current judge prompt only. `test` (the default) writes
+// `triqual eval validate --category <id> [--split dev|test]`: measures a category judge against the owner. The sessions
+// are the rows of the review sample's random stratum that fall in the split (lib/eval-validate.mjs): on test those with an
+// owner ruling in <evals>/rulings.jsonl, on dev the labeled ones; the judgments are <evals>/judgments/<id>.jsonl, those
+// of the current judge prompt only. `test` (the default) writes
 // { tp, fn, tn, fp, positives, negatives, undecided, tpr, tnr, tprCI, tnrCI, usable, reason, promptHash, model, at } to
 // <evals>/validation.json under the category (the other categories are kept; the file is 0600); `dev` only prints. A
-// prompt that names a dev or test session id is refused (exit 1) and nothing is written. When the judge is unusable for
-// lack of positives or negatives it prints `sample <k> more: triqual eval review sample --more <k>`. It prints counts,
+// prompt that names a dev or test session id is refused (exit 1) and nothing is written. On test, when the owner's
+// rulings are under 15 present or 15 absent it prints `rule test sessions: triqual eval review serve --rule`; on dev,
+// when the judge lacks positives or negatives, `sample <k> more: triqual eval review sample --more <k>`. It prints counts,
 // ids and the verdict, never transcript text. Exit codes: 0 done; 1 the prompt is unreadable or leaks a session, no
 // sample, or the file could not be written; 2 usage.
 // node: built-ins only. main() is exported for tests and runs only when this file is the entry point.
@@ -15,11 +17,11 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { ensureDir, evalsDir } from './lib/eval-paths.mjs';
 import { JudgePromptError, loadJudgePrompt } from './lib/eval-judge.mjs';
 import { readJsonl } from './lib/eval-store.mjs';
-import { loadLabelCategories } from './lib/eval-taxonomy.mjs';
+import { loadLabelCategories, loadRulings } from './lib/eval-taxonomy.mjs';
 import { FewShotLeak, moreNeeded, validateCategory } from './lib/eval-validate.mjs';
 import { withStoreLock } from './lib/role-eval.mjs';
 
-export const SUMMARY = 'measure a category judge against the labels, test split (validate)';
+export const SUMMARY = 'measure a category judge against the owner\'s rulings, test split (validate)';
 
 const DEFAULT_JUDGES = join(dirname(fileURLToPath(import.meta.url)), '..', 'evals', 'judges');
 const CATEGORY = /^[a-z][a-z0-9-]{1,39}$/;
@@ -28,12 +30,14 @@ const SPLITS = new Set(['dev', 'test']);
 const USAGE = [
   'usage:',
   '  triqual eval validate --category <id> [--split dev|test]',
-  '      Compares the judgments of the category judge (current prompt hash only) with the owner\'s labels over the',
-  '      labeled sessions of the review sample\'s random stratum that fall in the split, and prints the confusion counts,',
-  '      TPR and TNR with their Wilson 90% intervals, and whether the judge is usable (>= 15 positives and >= 15',
-  '      negatives, both lower bounds >= 0.7). The default split is test: the result is written to <evals>/validation.json',
-  '      (the evals directory is TRIQUAL_EVALS_DIR, else ~/.local/share/triqual/evals). dev only prints. A judge prompt',
-  '      that names a dev or test session id is refused. When there are too few positives or negatives it prints',
+  '      Compares the judgments of the category judge (current prompt hash only) with the owner over the sessions of the',
+  '      review sample\'s random stratum that fall in the split, and prints the confusion counts, TPR and TNR with their',
+  '      Wilson 90% intervals, and whether the judge is usable (>= 15 positives and >= 15 negatives, both lower bounds',
+  '      >= 0.7). The default split is test: only the owner\'s rulings in <evals>/rulings.jsonl count, and the result is',
+  '      written to <evals>/validation.json (the evals directory is TRIQUAL_EVALS_DIR, else ~/.local/share/triqual/evals).',
+  '      dev compares with the labels and only prints. A judge prompt that names a dev or test session id is refused.',
+  '      On test, when the rulings are under 15 present or 15 absent it prints',
+  '      "rule test sessions: triqual eval review serve --rule"; on dev, when there are too few positives or negatives,',
   '      "sample <k> more: triqual eval review sample --more <k>".',
   '  triqual eval validate --help',
   '',
@@ -107,24 +111,27 @@ export async function main(argv, {
       labels: readJsonl(join(evals, 'review', 'labels.jsonl')).rows,
       labelCategories: loadLabelCategories(join(evals, 'label-categories.jsonl')),
       judgments: readJsonl(join(evals, 'judgments', `${opts.category}.jsonl`)).rows,
+      rulings: loadRulings(join(evals, 'rulings.jsonl')),
     });
   } catch (err) {
     if (err instanceof FewShotLeak) return fail(`${err.message}; take the examples from sessions outside the dev and test splits`);
     throw err;
   }
 
+  const { rulingsShort, ...measured } = result;
   stdout.write([
     `${opts.category} (${split}): tp ${result.tp} fn ${result.fn} tn ${result.tn} fp ${result.fp}; undecided ${result.undecided}`,
     `TPR ${fmt(result.tpr)} ${ci(result.tprCI)}  TNR ${fmt(result.tnr)} ${ci(result.tnrCI)}  (Wilson 90%)`,
     result.usable ? 'usable: yes' : `usable: no (${result.reason})`,
     '',
   ].join('\n'));
-  const k = result.usable ? 0 : moreNeeded(result);
-  if (k > 0) stdout.write(`sample ${k} more: triqual eval review sample --more ${k}\n`);
+  const k = split === 'dev' && !result.usable ? moreNeeded(result) : 0;
+  if (rulingsShort) stdout.write('rule test sessions: triqual eval review serve --rule\n');
+  else if (k > 0) stdout.write(`sample ${k} more: triqual eval review sample --more ${k}\n`);
 
   if (split === 'test') {
     try {
-      writeValidation(join(evals, 'validation.json'), opts.category, { ...result, promptHash: prompt.hash, model: prompt.model, at: new Date(now()).toISOString() });
+      writeValidation(join(evals, 'validation.json'), opts.category, { ...measured, promptHash: prompt.hash, model: prompt.model, at: new Date(now()).toISOString() });
     } catch (err) {
       return fail(`validation.json could not be written: ${err?.code ?? err?.message ?? 'error'}`);
     }

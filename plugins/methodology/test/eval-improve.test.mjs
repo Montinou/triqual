@@ -141,6 +141,24 @@ test('a first run writes one report with the fifteen keys, mode 0600, and exits 
   assert.ok(!again.out.includes('renders:'), 'no renders line when both numbers are zero');
 });
 
+test('the round scores the test split from owner rulings only; its own referee rulings do not count there', async () => {
+  const testSplit = (f) => {
+    const { test: t } = reportOf(f).scores.find((x) => x.category === 'stalls');
+    return [t.tp, t.fn, t.tn, t.fp, t.undecided];
+  };
+  assert.equal(splitOf('s2', 'random'), 'test');
+  const f = fixture();
+  assert.equal((await run(f, ['--more', '0'], stub().spawn)).code, 0);
+  assert.ok(reportOf(f).refereed > 0, 'the referee did rule');
+  assert.deepEqual(testSplit(f), [0, 0, 0, 0, 0]);
+
+  const g = fixture();
+  writeFileSync(join(g.evals, 'rulings.jsonl'), `${JSON.stringify({ sessionId: 's2', category: 'stalls', present: true, source: 'owner' })}\n`);
+  const r = await run(g, ['--more', '0'], stub().spawn);
+  assert.equal(r.code, 0, r.err);
+  assert.deepEqual(testSplit(g), [0, 1, 0, 0, 0], 'the judge passed a session the owner ruled present');
+});
+
 test('--more 0 draws nothing; the steps still run', async () => {
   const f = fixture();
   const s = stub();

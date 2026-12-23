@@ -1,6 +1,6 @@
-// Validation of a judge against the owner's labels: the dev/test split of the review sample, the confusion counts of a
-// judge on one split and the usability rule (Global Constraints: >= 15 positives and >= 15 negatives, both Wilson 90%
-// lower bounds >= 0.7). node: built-ins only.
+// Validation of a judge against the owner: the dev/test split of the review sample, the confusion counts of a judge on
+// one split (test: against the owner's rulings; dev and train: against the labels) and the usability rule (Global
+// Constraints: >= 15 positives and >= 15 negatives, both Wilson 90% lower bounds >= 0.7). node: built-ins only.
 import { createHash } from 'node:crypto';
 import { Z90, wilson } from './eval-stats.mjs';
 
@@ -54,12 +54,17 @@ export function usability({ tp, fn, tn, fp }) {
   };
 }
 
-// Judge result against the owner's label, over the labeled random-stratum sessions of `split`:
-//   positive = the session carries `category` in `labelCategories` (Map sessionId -> [category]); negative = labeled
-//   without it. A judge `fail` means the failure was found. A session with no judgment under `promptHash` (a judgment
-//   of another hash or category is ignored) or with an `undecided` one is counted in `undecided` and in no rate.
+// Judge result against the truth of each sampled session of `split`:
+//   test: the sessions with an owner ruling of `category` in `rulings` (a Map from loadRulings), labeled or not;
+//   positive = the ruling's `present` is true, negative = false. A referee ruling or a `present` of null does not count.
+//   When the rulings of a class are under MIN_PER_CLASS, judged or not, the reason says how many there are and
+//   `rulingsShort` is true; with enough rulings a short class (judgments missing) keeps the usability reason.
+//   dev and train: the labeled sessions; positive = the session carries `category` in `labelCategories` (Map sessionId
+//   -> [category]), negative = labeled without it.
+// A judge `fail` means the failure was found. A counted session with no judgment under `promptHash` (a judgment of
+// another hash or category is ignored) or with an `undecided` one is counted in `undecided` and in no rate.
 // `promptBody` (optional) is the judge prompt's text: it must name no dev or test session (FewShotLeak).
-export function validateCategory({ category, labels, sample, labelCategories, judgments, promptHash, split = 'test', promptBody = '' }) {
+export function validateCategory({ category, labels, sample, labelCategories, judgments, rulings = new Map(), promptHash, split = 'test', promptBody = '' }) {
   const body = String(promptBody ?? '');
   const leaked = [...new Set((sample ?? []).filter((r) => splitOf(r.sessionId, r.stratum) !== 'train' && body.includes(r.sessionId)).map((r) => r.sessionId))];
   if (leaked.length > 0) throw new FewShotLeak(leaked);
@@ -69,22 +74,36 @@ export function validateCategory({ category, labels, sample, labelCategories, ju
   for (const j of judgments ?? []) {
     if (j?.promptHash === promptHash && (j.category === undefined || j.category === category) && typeof j.sessionId === 'string') verdict.set(j.sessionId, j.result);
   }
+  // Whether the failure is present in a session, or undefined for a session that is not counted.
+  const truthOf = (sessionId) => {
+    if (split === 'test') {
+      const ruling = rulings.get(`${sessionId}\0${category}`);
+      return ruling?.source === 'owner' && typeof ruling.present === 'boolean' ? ruling.present : undefined;
+    }
+    return labeled.has(sessionId) ? (labelCategories?.get(sessionId) ?? []).includes(category) : undefined;
+  };
   let tp = 0; let fn = 0; let tn = 0; let fp = 0; let undecided = 0;
+  let present = 0; let absent = 0;
   for (const row of new Map((sample ?? []).map((r) => [r.sessionId, r])).values()) {
-    if (splitOf(row.sessionId, row.stratum) !== split || !labeled.has(row.sessionId)) continue;
-    const positive = (labelCategories?.get(row.sessionId) ?? []).includes(category);
+    if (splitOf(row.sessionId, row.stratum) !== split) continue;
+    const positive = truthOf(row.sessionId);
+    if (positive === undefined) continue;
+    if (positive) present += 1; else absent += 1;
     const result = verdict.get(row.sessionId);
     if (result !== 'pass' && result !== 'fail') undecided += 1;
     else if (positive) { if (result === 'fail') tp += 1; else fn += 1; }
     else if (result === 'pass') tn += 1;
     else fp += 1;
   }
-  return { tp, fn, tn, fp, undecided, ...usability({ tp, fn, tn, fp }) };
+  const rule = usability({ tp, fn, tn, fp });
+  const rulingsShort = split === 'test' && (present < MIN_PER_CLASS || absent < MIN_PER_CLASS);
+  if (rulingsShort) rule.reason = `not enough owner rulings (${present} present, ${absent} absent)`;
+  return { tp, fn, tn, fp, undecided, ...rule, rulingsShort };
 }
 
-// How many more random-stratum sessions to sample (and label) to reach MIN_PER_CLASS in each class of the test split,
-// from a validateCategory result: half of the new sessions land in test, and a class turns up at its rate so far
-// (smoothed, so an empty class still gives a finite number). 0 when both classes have enough.
+// How many more random-stratum sessions to sample (and label) to reach MIN_PER_CLASS in each class of a split, from a
+// validateCategory result: half of the new sessions land in each of dev and test, and a class turns up at its rate so
+// far (smoothed, so an empty class still gives a finite number). 0 when both classes have enough.
 export function moreNeeded(result) {
   const short = (have) => Math.max(0, MIN_PER_CLASS - have);
   const labeled = result.positives + result.negatives;

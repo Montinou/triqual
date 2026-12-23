@@ -227,6 +227,7 @@ export async function main(argv, {
   const sample = sampleRows();
   const labels = readJsonl(join(evals, 'review', 'labels.jsonl')).rows;
   const labelCategories = loadLabelCategories(join(evals, 'label-categories.jsonl'));
+  const rulings = loadRulings(join(evals, 'rulings.jsonl'));
   const at = new Date(clock()).toISOString();
   const scoresFile = join(evals, 'scores.jsonl');
   const scores = [];
@@ -234,7 +235,7 @@ export async function main(argv, {
   for (const { category, current } of evaluated) {
     const judgments = readJsonl(join(evals, 'judgments', `${category.id}.jsonl`)).rows;
     verdicts.set(category.id, verdictsOf(judgments, category.id, current));
-    const scored = scoreCategory({ category, sample, labels, labelCategories, judgments, version: current });
+    const scored = scoreCategory({ category, sample, labels, labelCategories, judgments, rulings, version: current });
     scores.push(scored);
     await call(`score ${category.id}`, () => {
       withStoreLock(`${scoresFile}.lock`, () => appendPrivate(scoresFile, { ...scored, at, pluginVersion }), { waitMs: 30000 });
@@ -253,7 +254,7 @@ export async function main(argv, {
   const tables = ratesTables({ sample, sessions, categories, verdicts });
   const rates = { month: tables.month, version: tables.version };
 
-  const revise = reviseList({ categories, sample, labelCategories, rulings: loadRulings(join(evals, 'rulings.jsonl')), verdicts });
+  const revise = reviseList({ categories, sample, labelCategories, rulings, verdicts });
   const file = join(evals, 'rounds', `${stamp(at)}.json`);
   writeReport(file, { at, pluginVersion, added, kept, empty, proposed, judged, refereed, limits, errors, failed, paidOnly, scores, rates, revise });
 
