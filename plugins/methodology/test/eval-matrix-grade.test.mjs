@@ -241,3 +241,13 @@ test('validateCase: a missing original is clone-failed and a failing setup is se
   const setupFails = { repo, kase, entry: { setup: 'exit 3', timeoutSeconds: 60 }, env: process.env, unit: { clone: join(scratch, 'v5'), ...unit }, wrap: direct };
   assert.equal(validateCase(setupFails), 'setup-failed');
 });
+test('validateCase: a test run that times out or never launches is its own reason, not a verdict on the case', () => {
+  const entry = { setup: 'true', timeoutSeconds: 60 };
+  const check = (testCommand, over = {}) => validateCase({
+    repo, kase: { ...kase, testCommand }, entry, env: process.env, unit: { clone: join(scratch, 'v6'), ...unit }, wrap: direct, timeoutSeconds: 1, ...over,
+  });
+  assert.equal(check('sleep 5'), 'timeout'); // at base
+  assert.equal(check('test -f src/b.mjs && sleep 5'), 'timeout'); // at original
+  assert.equal(check('true', { wrap: () => [join(scratch, 'no-such-program')] }), 'launch-failed');
+  assert.equal(check('test -f src/b.mjs && kill -9 $$'), 'launch-failed'); // killed by a signal: no exit code
+});
