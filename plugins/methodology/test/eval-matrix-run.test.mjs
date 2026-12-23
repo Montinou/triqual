@@ -11,7 +11,7 @@ import { main } from '../cli/eval-matrix-run.mjs';
 import { pluginId } from '../cli/lib/brand.mjs';
 import { sandboxNote } from '../cli/lib/eval-matrix-agent.mjs';
 import { casesDir } from '../cli/lib/eval-matrix-cases.mjs';
-import { readErrors, readResults, roleHash } from '../cli/lib/eval-matrix-results.mjs';
+import { readErrors, readResults, roleHash, testOutputPath } from '../cli/lib/eval-matrix-results.mjs';
 import { replayReposPath } from '../cli/lib/eval-matrix-repos.mjs';
 import { sandboxAvailable } from '../cli/lib/eval-matrix-sandbox.mjs';
 
@@ -310,6 +310,32 @@ test('the grade decides pass, tests-failed and no-change, setup output is not a 
   assert.equal((await run({ models: S, efforts: 'low' })).code, 0);
   const rows = readResults(f.evals).sort((a, b) => a.case.localeCompare(b.case));
   assert.deepEqual(rows.map((r) => r.outcome), ['no-change', 'tests-failed']);
+});
+
+test('a graded unit leaves its test output in a private file of its own, outside the transcripts; an ungraded unit leaves none', async () => {
+  plan({ byCase: { 'case-a': 'nothing' } });
+  addCase('case-b', { testCommand: 'echo GRADER-SAYS-NO; echo printed tok-pro >&2; false' });
+  assert.equal((await run({ models: S, efforts: 'low' })).code, 0);
+  const [a, b] = readResults(f.evals).sort((x, y) => x.case.localeCompare(y.case));
+  assert.deepEqual([a.outcome, b.outcome], ['no-change', 'tests-failed']);
+  const kept = testOutputPath(f.evals, b);
+  assert.equal(dirname(kept), join(f.evals, 'matrix', 'test-output'));
+  const text = readFileSync(kept, 'utf8');
+  assert.match(text, /^GRADER-SAYS-NO$/m);
+  assert.match(text, /^printed \[credential removed\]$/m);
+  assert.equal(statSync(kept).mode & 0o777, 0o600);
+  assert.equal(statSync(dirname(kept)).mode & 0o777, 0o700);
+  assert.equal(existsSync(testOutputPath(f.evals, a)), false);
+  assert.equal(transcripts().length, 2);
+});
+
+test('a rerun of a unit replaces the test output an earlier attempt left', async () => {
+  addCase('case-a', { testCommand: 'echo SECOND-ATTEMPT; false' });
+  const stale = testOutputPath(f.evals, { role: 'tdd-implementer', roleHash: roleHash(ROLE_TEXT), model: S, effort: 'low', case: 'case-a', run: 1 });
+  put(stale, 'FIRST-ATTEMPT\n', 0o600);
+  assert.equal((await run(one)).code, 0);
+  assert.equal(readFileSync(stale, 'utf8').includes('FIRST-ATTEMPT'), false);
+  assert.match(readFileSync(stale, 'utf8'), /^SECOND-ATTEMPT$/m);
 });
 
 test('max_tokens, a serving error and a failed setup go to errors.jsonl', async () => {

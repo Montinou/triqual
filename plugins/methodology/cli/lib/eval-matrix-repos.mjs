@@ -75,27 +75,75 @@ export function loadReplayRepos(file) {
   return out;
 }
 
+// What runShell keeps of a command's output in `outputFile`: its last bytes.
+export const OUTPUT_TAIL_BYTES = 1024 * 1024;
+// How long the launcher goes on reading the output after the command has ended: a background process the command left behind can
+// hold the output open for as long as it lives, and the result does not wait for it.
+const OUTPUT_DRAIN_MS = 500;
+
 // Launcher run by node: starts the command argv[1] (a JSON array: program and arguments) as the leader of its own process group,
-// and on timeout (argv[2] ms) SIGKILLs the whole group. Prints {code, timedOut} as JSON on stdout.
+// and on timeout (argv[2] ms) SIGKILLs the whole group. Prints {code, timedOut} as JSON on stdout. With an output file (argv[3])
+// it reads the command's stdout and stderr and writes their last argv[4] bytes there, mode 0600, with a first line that counts
+// what was dropped; without one the output is discarded.
 const LAUNCHER = `
 const { spawn } = require('node:child_process');
-const [argv, ms] = [JSON.parse(process.argv[1]), Number(process.argv[2])];
-const child = spawn(argv[0], argv.slice(1), { detached: true, stdio: 'ignore' });
+const fs = require('node:fs');
+const [argv, ms, out, cap, drainMs] = [JSON.parse(process.argv[1]), Number(process.argv[2]), process.argv[3], Number(process.argv[4]), Number(process.argv[5])];
+const child = spawn(argv[0], argv.slice(1), { detached: true, stdio: out ? ['ignore', 'pipe', 'pipe'] : 'ignore' });
+const chunks = [];
+let kept = 0;
+let dropped = 0;
+const keep = (chunk) => {
+  chunks.push(chunk);
+  kept += chunk.length;
+  while (kept > cap) {
+    const over = Math.min(kept - cap, chunks[0].length);
+    chunks[0] = chunks[0].subarray(over);
+    if (chunks[0].length === 0) chunks.shift();
+    kept -= over;
+    dropped += over;
+  }
+};
+if (out) for (const stream of [child.stdout, child.stderr]) stream.on('data', keep);
 let timedOut = false;
+let result = null;
 const timer = setTimeout(() => {
   timedOut = true;
   try { process.kill(-child.pid, 'SIGKILL'); } catch {}
 }, ms);
-child.on('error', () => { clearTimeout(timer); process.stdout.write(JSON.stringify({ code: null, timedOut: false })); });
-child.on('exit', (code) => { clearTimeout(timer); process.stdout.write(JSON.stringify({ code, timedOut })); });
+const finish = () => {
+  if (result === null) return;
+  const done = result;
+  result = null;
+  clearTimeout(timer);
+  if (out) {
+    const note = dropped > 0 ? '[' + dropped + ' bytes of earlier output dropped]\\n' : '';
+    // The file is for reading a result afterwards: a file that cannot be written never changes the result.
+    try {
+      fs.rmSync(out, { force: true });
+      fs.writeFileSync(out, Buffer.concat([Buffer.from(note), ...chunks]), { mode: 0o600 });
+    } catch {}
+  }
+  process.stdout.write(JSON.stringify(done), () => process.exit(0));
+};
+child.on('error', () => { result = { code: null, timedOut: false }; finish(); });
+child.on('exit', (code) => {
+  result = { code, timedOut };
+  if (out) setTimeout(finish, drainMs);
+  else finish();
+});
+child.on('close', finish);
 `;
 
-// Runs `/bin/sh -c command` in `dir` (in its own process group, killed whole on timeout) with output discarded and a timeout in seconds.
+// Runs `/bin/sh -c command` in `dir` (in its own process group, killed whole on timeout) with a timeout in seconds. Its output is
+// discarded, or with `outputFile` kept there: the last OUTPUT_TAIL_BYTES of stdout and stderr together, in a file of mode 0600 that
+// replaces any earlier one (the directory is the caller's to create; a file that cannot be written leaves the result as it is).
 // With `wrap`, the command is wrap(['/bin/sh', '-c', command], { profileFile }) instead: the sandbox of a replay unit.
-export function runShell(dir, command, { timeoutSeconds, env, wrap, profileFile }) {
+export function runShell(dir, command, { timeoutSeconds, env, wrap, profileFile, outputFile }) {
   const argv = wrap ? wrap(['/bin/sh', '-c', command], { profileFile }) : ['/bin/sh', '-c', command];
   const start = Date.now();
-  const r = spawnSync(process.execPath, ['-e', LAUNCHER, JSON.stringify(argv), String(timeoutSeconds * 1000)], {
+  const launch = [JSON.stringify(argv), String(timeoutSeconds * 1000), outputFile ?? '', String(OUTPUT_TAIL_BYTES), String(OUTPUT_DRAIN_MS)];
+  const r = spawnSync(process.execPath, ['-e', LAUNCHER, ...launch], {
     cwd: dir,
     env,
     stdio: ['ignore', 'pipe', 'ignore'],

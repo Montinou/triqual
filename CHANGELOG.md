@@ -6,6 +6,7 @@ What changed in each plugin, newest first. The plugin version in each entry is t
 ## methodology 1.22.2
 
 - methodology: a credential entry that answers `<model> requires usage credits` is a usage limit for the chain, so the next entry is tried. It was read as an error: `triqual eval matrix screen` asks `claude-fable-5-2`, and with a first subscription entry that does not serve that model every case was counted `failed` and no case was labelled, although the second entry answers.
+- methodology: `triqual eval matrix run` keeps what each unit's hidden tests printed, at `<evals>/matrix/test-output/<sha256>.txt` (the transcript's name, mode 0600, the last 1 MiB, the OAuth token replaced). The output was discarded, so a `tests-failed` row could only be explained by rebuilding the run's files by hand. The agent's view and the grade are unchanged: results of 1.22.1 and 1.22.2 are comparable.
 
 ## methodology 1.22.1
 

@@ -27,7 +27,7 @@ import { mainCheckout } from './eval-matrix-git.mjs';
 import { gradeRun, gradingEnv } from './eval-matrix-grade.mjs';
 import { gitEnv, loadReplayRepos, replayReposPath, runSetup, sourceRepo } from './eval-matrix-repos.mjs';
 import {
-  appendError, appendResult, doneKeys, parseStream, roleHash, transcriptPath, unitKey,
+  appendError, appendResult, doneKeys, parseStream, roleHash, testOutputPath, transcriptPath, unitKey,
 } from './eval-matrix-results.mjs';
 import {
   agentEnv, installDirs, sandboxAvailable, sandboxProfile, sandboxed, unitDirs,
@@ -420,6 +420,10 @@ export async function runMatrix({
     const output = transcriptPath(evals, id);
     ensureDir(dirname(output));
     rmSync(output, { force: true });
+    // What the grader's test command prints is kept per unit; a file an earlier attempt left would describe that attempt.
+    const testOutput = testOutputPath(evals, id);
+    ensureDir(dirname(testOutput));
+    rmSync(testOutput, { force: true });
     const agents = agentsJson(roleText, role, id);
     const argv = sandbox.wrap([claudeBin, ...claudeArgs({ role, agents, model: id.model, effort: id.effort, pluginDir })], { profileFile });
     const oauth = childEnv(entry, {}, { home }).CLAUDE_CODE_OAUTH_TOKEN;
@@ -461,10 +465,13 @@ export async function runMatrix({
     try {
       graded = gradeRun({
         repo: ready.source, clone: unit.clone, cloneBase: ready.base, kase: { ...kase, setupPaths: ready.setupPaths },
-        env: envFor(unit), unit, profileFile, wrap: sandbox.wrap,
+        env: envFor(unit), unit, profileFile, wrap: sandbox.wrap, outputFile: testOutput,
       }).outcome;
     } catch {
       graded = 'setup-failed';
+    } finally {
+      // The tests run on what the agent wrote, and the agent can write what it was given.
+      redact(testOutput, oauth);
     }
     // `timeout` is the agent's own limit; a test command that passes the grader's limit is a failed one.
     if (graded === 'timeout') graded = 'tests-failed';

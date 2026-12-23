@@ -11,6 +11,7 @@ import { delimiter, dirname, join } from 'node:path';
 import {
   agentEnv, installDirs, sandboxAvailable, sandboxPath, sandboxProfile, sandboxed, unitDirs,
 } from '../cli/lib/eval-matrix-sandbox.mjs';
+import { runShell } from '../cli/lib/eval-matrix-repos.mjs';
 
 // Every home here is a fake one inside a temporary directory and nothing reads or writes the real home, except the
 // preferences test: the preferences daemon only ever serves the home of the user record.
@@ -81,6 +82,24 @@ test('the environment is an allowlist', () => {
 test('a zsh here-document works inside the profile', { skip: !sandboxAvailable() || !existsSync('/bin/zsh') }, () => {
   const r = inside(fixture(), ['/bin/zsh', '-c', 'cat <<EOT\nwritten\nEOT']);
   assert.deepEqual([r.status, r.stdout], [0, 'written\n'], r.stderr);
+});
+
+// The grader keeps a unit's test output outside the unit: the launcher writes the file, the sandboxed command only prints.
+test('runShell keeps what a sandboxed command printed in a file the command itself cannot write', { skip: !sandboxAvailable() }, () => {
+  const f = fixture();
+  const profileFile = put(join(f.runRoot, 'unit-a.sb'), sandboxProfile(f.p));
+  const outputFile = join(f.base, 'kept.txt');
+  const direct = join(f.base, 'direct.txt');
+  const env = agentEnv({ env: { PATH: process.env.PATH }, unit: f.unit, home: f.home });
+  const r = runShell(f.unit.clone, `echo from-inside; echo denied > '${direct}'; echo after`, {
+    timeoutSeconds: 20, env, wrap: sandboxed, profileFile, outputFile,
+  });
+  assert.deepEqual([r.code, r.timedOut], [0, false]);
+  assert.equal(existsSync(direct), false);
+  const text = readFileSync(outputFile, 'utf8');
+  assert.match(text, /^from-inside$/m);
+  assert.match(text, /direct\.txt: Operation not permitted/);
+  assert.match(text, /^after$/m);
 });
 
 test('the locale variables pass only when set, and no token means no credential', () => {

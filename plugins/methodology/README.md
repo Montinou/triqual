@@ -502,7 +502,7 @@ What the loop keeps under `<evals>`:
 | `review/renders/<sessionId>.txt` | The redacted render of each sampled session, kept so the session can be judged after its transcript is deleted. |
 | `rulings.jsonl` | The referee's rulings and the owner's rulings (`review serve --rule`, `source: owner`); a row is never changed. |
 | `role-models.jsonl` | The model ids, without effort, that `eval report` saw in the subagents of a reviewed task's assignment, in the experiment's role. `eval report` writes them and reads them back, so they outlive the transcripts. |
-| `matrix/results.jsonl`, `matrix/errors.jsonl`, `matrix/transcripts/` | The model x effort matrix: graded runs, the runs that did not grade, and one transcript per unit (see [the model and effort matrix](#the-model-and-effort-matrix)). |
+| `matrix/results.jsonl`, `matrix/errors.jsonl`, `matrix/transcripts/`, `matrix/test-output/` | The model x effort matrix: graded runs, the runs that did not grade, one transcript per unit and what its hidden tests printed (see [the model and effort matrix](#the-model-and-effort-matrix)). |
 | `replay/cases/<id>/` | The replay cases of `eval matrix harvest`: `case.json` and the recovered briefs. |
 | `scores.jsonl` | Each evaluator's score per run, with the time and the plugin version. |
 | `rounds/<YYYY-MM-DDTHHMMSSZ>.json` | One report per round: counts, `failed` (the steps that failed), `paidOnly`, scores, rates and `revise` (the judge categories with at least 3 ruled disagreements on the train and dev sessions). |
@@ -541,8 +541,8 @@ Two limits to keep in mind:
 `triqual eval matrix <action> --role <R>` measures one role across models and efforts on replay cases cut from this
 machine's own past dispatches of that role. Only `tdd-implementer` and `complex-implementer` have cases, and the role name
 takes no `roles:` prefix. Cases are kept under `<evals>/replay/cases/<id>/` (`case.json` and the recovered briefs), graded
-runs under `<evals>/matrix/results.jsonl`, the runs that did not grade under `<evals>/matrix/errors.jsonl`, and the
-transcripts under `<evals>/matrix/transcripts/`. A change to a role's model, effort or prompt is reviewed with `compare`
+runs under `<evals>/matrix/results.jsonl`, the runs that did not grade under `<evals>/matrix/errors.jsonl`, the
+transcripts under `<evals>/matrix/transcripts/` and what the hidden tests printed under `<evals>/matrix/test-output/`. A change to a role's model, effort or prompt is reviewed with `compare`
 (see [CONTRIBUTING.md](../../CONTRIBUTING.md#role-changes)).
 
 | Action | What it does |
@@ -591,6 +591,10 @@ transcripts under `<evals>/matrix/transcripts/`. A change to a role's model, eff
   file. An interrupted or killed run also leaves its unit directories under `$TMPDIR/triqual-matrix/` (the clone and
   whatever the agent wrote there, with nothing replaced), and a kill of the runner alone leaves the agent running until it
   ends or reaches its time limit. No command maps a case to its file.
+- What a unit's hidden tests printed is kept at `<evals>/matrix/test-output/<sha256>.txt`, under the same name as its
+  transcript: the last 1 MiB of the test command's stdout and stderr together, in a file of mode 0600, with the OAuth
+  token replaced once the tests have ended. It is what explains a `tests-failed` row. A unit graded `no-change`, and one
+  that did not reach its tests, has no file; the file of an earlier attempt is removed when the unit starts again.
 - A case edited in place keeps its recorded results, since a unit's key does not cover the case's content. To harden a
   case, copy it under a new id (the directory name and `id`), remove the copy's `check` and `fair` so that `screen` judges
   it again, and set `fair: false` on the old one.

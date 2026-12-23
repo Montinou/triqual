@@ -1,10 +1,11 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  OUTPUT_TAIL_BYTES,
   replayReposPath,
   loadReplayRepos,
   runShell,
@@ -17,6 +18,8 @@ const tmp = mkdtempSync(join(tmpdir(), 'eval-matrix-repos-'));
 process.env.HOME = join(tmp, 'home');
 process.env.XDG_CONFIG_HOME = join(tmp, 'xdg');
 process.env.GIT_CONFIG_NOSYSTEM = '1';
+
+const readdirSyncNames = (directory) => readdirSync(directory).sort();
 
 // Invented repositories and commits only.
 function git(cwd, ...args) {
@@ -110,6 +113,60 @@ test('runShell passes the command as an argument and reports its exit code', () 
   const r = runShell(dir, `test "$X" = 'a b"; touch injected' && true`, { timeoutSeconds: 5, env: { ...process.env, X: 'a b"; touch injected' } });
   assert.equal(r.ok, true);
   assert.equal(existsSync(join(dir, 'injected')), false);
+});
+
+test('runShell keeps what the command printed, stdout and stderr, in a private outputFile', () => {
+  const outputFile = join(tmp, 'kept.txt');
+  const r = runShell(dir, 'echo to-stdout; echo to-stderr >&2; exit 3', { timeoutSeconds: 5, env: process.env, outputFile });
+  assert.deepEqual([r.ok, r.code, r.timedOut], [false, 3, false]);
+  const text = readFileSync(outputFile, 'utf8');
+  assert.match(text, /^to-stdout$/m);
+  assert.match(text, /^to-stderr$/m);
+  assert.equal(statSync(outputFile).mode & 0o777, 0o600);
+});
+
+test('runShell keeps the output of a command it killed on timeout', () => {
+  const outputFile = join(tmp, 'kept-timeout.txt');
+  const r = runShell(dir, 'echo before-the-hang; sleep 5', { timeoutSeconds: 1, env: process.env, outputFile });
+  assert.equal(r.timedOut, true);
+  assert.match(readFileSync(outputFile, 'utf8'), /^before-the-hang$/m);
+});
+
+test('runShell keeps only the end of a long output and says how much it dropped', () => {
+  const outputFile = join(tmp, 'kept-tail.txt');
+  const extra = 4096;
+  const flood = `head -c ${OUTPUT_TAIL_BYTES + extra} /dev/zero | tr '\\0' x; echo; echo LAST-LINE`;
+  const r = runShell(dir, flood, { timeoutSeconds: 20, env: process.env, outputFile });
+  assert.equal(r.ok, true);
+  const text = readFileSync(outputFile, 'utf8');
+  const [note] = text.split('\n', 1);
+  assert.match(note, /^\[\d+ bytes of earlier output dropped\]$/);
+  assert.equal(Number(/\d+/.exec(note)[0]), extra + '\nLAST-LINE\n'.length);
+  assert.equal(text.length - note.length - 1, OUTPUT_TAIL_BYTES);
+  assert.ok(text.endsWith('x\nLAST-LINE\n'));
+});
+
+test('runShell with outputFile does not wait for a background process that keeps the output open', () => {
+  const outputFile = join(tmp, 'kept-background.txt');
+  const r = runShell(dir, 'sleep 4 & echo foreground-done', { timeoutSeconds: 20, env: process.env, outputFile });
+  assert.deepEqual([r.ok, r.code, r.timedOut], [true, 0, false]);
+  assert.ok(r.seconds < 3, `took ${r.seconds} s`);
+  assert.match(readFileSync(outputFile, 'utf8'), /^foreground-done$/m);
+});
+
+test('runShell reports the command result when outputFile cannot be written', () => {
+  const outputFile = join(tmp, 'no-such-directory', 'kept.txt');
+  const passed = runShell(dir, 'echo unkept', { timeoutSeconds: 5, env: process.env, outputFile });
+  assert.deepEqual([passed.ok, passed.code, passed.timedOut], [true, 0, false]);
+  const failed = runShell(dir, 'exit 3', { timeoutSeconds: 5, env: process.env, outputFile });
+  assert.deepEqual([failed.ok, failed.code, failed.timedOut], [false, 3, false]);
+  assert.equal(existsSync(outputFile), false);
+});
+
+test('runShell writes no file without outputFile', () => {
+  const before = new Set(readdirSyncNames(tmp));
+  assert.equal(runShell(dir, 'echo unkept', { timeoutSeconds: 5, env: process.env }).ok, true);
+  assert.deepEqual(readdirSyncNames(tmp).filter((name) => !before.has(name)), []);
 });
 
 test('a case with a removed worktree clones from path', () => {

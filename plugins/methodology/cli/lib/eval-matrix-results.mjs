@@ -59,6 +59,11 @@ export function transcriptPath(evals, unit) {
   return join(matrixDir(evals), 'transcripts', `${sha256(unitKey(unit))}.jsonl`);
 }
 
+// The file that keeps what the grader's test command printed for one unit, named like its transcript and in a directory of its own.
+export function testOutputPath(evals, unit) {
+  return join(matrixDir(evals), 'test-output', `${sha256(unitKey(unit))}.txt`);
+}
+
 // The last result line of a stream-json text and the distinct models of its assistant messages, in first-seen order.
 // Lines that do not parse are skipped.
 export function parseStream(text) {
