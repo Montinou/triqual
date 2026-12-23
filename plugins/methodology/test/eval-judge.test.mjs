@@ -42,10 +42,10 @@ const TAILS = {
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'cm-evjudge-'));
 const MODEL = 'claude-opus-5-5';
-const writePrompt = (dir, id = 'stalls', model = MODEL) => {
+const writePrompt = (dir, id = 'stalls', model = MODEL, effort) => {
   mkdirSync(dir, { recursive: true });
   const f = join(dir, `${id}.md`);
-  writeFileSync(f, `---\nmodel: ${model}\n---\nDecide whether the session shows the failure.\n`);
+  writeFileSync(f, `---\nmodel: ${model}\n${effort ? `effort: ${effort}\n` : ''}---\nDecide whether the session shows the failure.\n`);
   return f;
 };
 const turn = (role, text, extra = {}) => JSON.stringify({ type: role, timestamp: '2026-11-10T10:00:00Z', cwd: '/home/x/proj', message: { role, content: typeof text === 'string' ? text : text }, ...extra });
@@ -172,10 +172,21 @@ test('the judge argv carries --setting-sources project, --strict-mcp-config and 
   assert.equal(args[i('--tools') + 1], '');
   const schema = JSON.parse(args[i('--json-schema') + 1]);
   assert.deepEqual(schema.required.sort(), ['critique', 'result']);
-  assert.deepEqual(schema.properties.result.enum, ['pass', 'fail']);
+  assert.deepEqual(schema.properties.result.enum, ['pass', 'fail', 'unknown']);
+  assert.ok(!args.includes('--effort'), 'a prompt with no effort passes none');
   assert.equal(opts.cwd, '/judge-cwd');
   assert.match(opts.input, /JUDGE-BODY/);
   assert.match(opts.input, /hello/);
+});
+
+test('effort is passed and changes the version', async () => {
+  const withMedium = writePrompt(tmp(), 'stalls', MODEL, 'medium');
+  const withHigh = writePrompt(tmp(), 'stalls', MODEL, 'high');
+  const calls = [];
+  await judgeSession({ ...base({ prompt: loadJudgePrompt(withMedium) }), spawn: spawnReturning(resultJson(), { calls }) });
+  const { args } = calls[0];
+  assert.equal(args[args.indexOf('--effort') + 1], 'medium');
+  assert.notEqual(loadJudgePrompt(withMedium).hash, loadJudgePrompt(withHigh).hash);
 });
 
 test('the spawned env has no TRIQUAL_EVAL_ARM: the caller env is passed as given, the CLI strips it', async () => {
@@ -233,6 +244,7 @@ process.stdin.on('end', () => {
   else if (mode === 'error') { out = { type: 'result', is_error: true, result: 'Overloaded', api_error_status: 529 }; code = 1; }
   else if (mode === 'garbage') out = 'not json';
   else if (mode === 'nostruct') out = { type: 'result', is_error: false, result: 'text only' };
+  else if (mode === 'unknown') out = ok('unknown');
   else out = ok(stdin.includes('MARK-FAIL') ? 'fail' : 'pass');
   process.stdout.write(typeof out === 'string' ? out : JSON.stringify(out));
   process.exitCode = code;
@@ -311,6 +323,15 @@ test('pass and fail are recorded once per prompt hash', async () => {
   writeFileSync(join(e.judges, 'stalls.md'), `---\nmodel: ${MODEL}\n---\nAnother wording.\n`);
   await run(e, ['--category', 'stalls', '--sessions', e.sessionsFile]);
   assert.equal(lines(e).length, 4);
+});
+
+test('unknown is stored as undecided with reason unknown', async () => {
+  const e = fixture({ sessions: ['s1'], mode: 'unknown' });
+  const r = await run(e, ['--category', 'stalls', '--sessions', e.sessionsFile]);
+  assert.equal(r.code, 0, r.err);
+  const [line] = lines(e);
+  assert.equal(line.result, 'undecided');
+  assert.equal(line.reason, 'unknown');
 });
 
 test('the taxonomy is read from <evals>/taxonomy.json, not from the config dir', async () => {

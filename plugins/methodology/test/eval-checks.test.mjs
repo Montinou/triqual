@@ -190,6 +190,13 @@ for (const id of JUDGE_IDS) {
   test(`the ${id} judge prompt loads, pins a full model and names one failure`, () => {
     const p = loadJudgePrompt(`${JUDGES}${id}.md`);
     assert.match(p.model, /^claude-/);
+    assert.equal(p.effort, 'medium');
+    assert.ok(p.body.includes('pass, fail or unknown'), 'the output line offers unknown');
+    assert.ok(p.body.includes('When the session does not show enough to decide (the turns that would settle it are cut or not shown), the result is unknown. Use unknown only then: when the session shows the work and no failure in it, the result is pass.'));
+    assert.ok(!p.body.includes('When the transcript is ambiguous'));
+    assert.ok(p.body.includes('Then give the result: "fail" if the failure occurred, "pass" if it did not, "unknown" if the session does not show enough to decide.'), 'the closing line offers unknown');
+    assert.ok(!p.body.includes('missing or doubtful, the result is pass'), 'a condition that is not shown is not a pass');
+    if (id === 'stopped-early') assert.ok(p.body.includes('If the session shows that a condition is not met, or leaves it doubtful with the work shown, the result is pass; if the turns that would settle a condition are cut or not shown, the result is unknown.'));
     assert.match(p.body, /PASS:/);
     assert.match(p.body, /FAIL:/);
     assert.match(p.body, /Critique:/);
