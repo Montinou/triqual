@@ -132,18 +132,65 @@ test('runShell keeps the output of a command it killed on timeout', () => {
   assert.match(readFileSync(outputFile, 'utf8'), /^before-the-hang$/m);
 });
 
-test('runShell keeps only the end of a long output and says how much it dropped', () => {
+test('runShell keeps only the end of a long output, from a whole line, and says how much it dropped', () => {
   const outputFile = join(tmp, 'kept-tail.txt');
-  const extra = 4096;
-  const flood = `head -c ${OUTPUT_TAIL_BYTES + extra} /dev/zero | tr '\\0' x; echo; echo LAST-LINE`;
+  const line = '0123456789\n';
+  const lines = Math.ceil((OUTPUT_TAIL_BYTES + 4096) / line.length);
+  const flood = `awk 'BEGIN { for (i = 0; i < ${lines}; i++) print "0123456789" }'; echo LAST-LINE`;
   const r = runShell(dir, flood, { timeoutSeconds: 20, env: process.env, outputFile });
   assert.equal(r.ok, true);
   const text = readFileSync(outputFile, 'utf8');
   const [note] = text.split('\n', 1);
   assert.match(note, /^\[\d+ bytes of earlier output dropped\]$/);
-  assert.equal(Number(/\d+/.exec(note)[0]), extra + '\nLAST-LINE\n'.length);
-  assert.equal(text.length - note.length - 1, OUTPUT_TAIL_BYTES);
-  assert.ok(text.endsWith('x\nLAST-LINE\n'));
+  const body = text.slice(note.length + 1);
+  assert.equal(Number(/\d+/.exec(note)[0]) + body.length, lines * line.length + 'LAST-LINE\n'.length);
+  assert.ok(body.length <= OUTPUT_TAIL_BYTES && body.length > OUTPUT_TAIL_BYTES - line.length, `kept ${body.length} bytes`);
+  assert.ok(body.startsWith(line), `the kept output starts with ${JSON.stringify(body.slice(0, 15))}`);
+  assert.ok(body.endsWith(`${line}LAST-LINE\n`));
+});
+
+test('runShell keeps none of a single line longer than the limit', () => {
+  const outputFile = join(tmp, 'kept-one-line.txt');
+  const size = OUTPUT_TAIL_BYTES + 4096;
+  const r = runShell(dir, `head -c ${size} /dev/zero | tr '\\0' x`, { timeoutSeconds: 20, env: process.env, outputFile });
+  assert.equal(r.ok, true);
+  const text = readFileSync(outputFile, 'utf8');
+  assert.ok(text === `[${size} bytes of earlier output dropped]\n`, `${text.length} bytes kept, starting ${JSON.stringify(text.slice(0, 60))}`);
+});
+
+test('runShell replaces the mask text in the kept output before the file is written, and the command never has it', () => {
+  const outputFile = join(tmp, 'kept-masked.txt');
+  const mask = 'not-a-real-credential';
+  // The command reads the text from a file, so its own words do not hold it.
+  const printed = join(tmp, 'printed.txt');
+  writeFileSync(printed, `${mask}\n`);
+  const command = [
+    `echo "printed $(cat '${printed}') and again $(cat '${printed}')"`,
+    'echo "stdin=[$(cat)]"',
+    `echo "in-environment=$(env | grep -c -F -f '${printed}')"`,
+    `echo "in-parent-arguments=$(ps -ww -o args= -p $PPID | grep -c -F -f '${printed}')"`,
+  ].join('; ');
+  const r = runShell(dir, command, { timeoutSeconds: 10, env: process.env, outputFile, mask });
+  assert.equal(r.ok, true);
+  assert.equal(
+    readFileSync(outputFile, 'utf8'),
+    'printed [credential removed] and again [credential removed]\nstdin=[]\nin-environment=0\nin-parent-arguments=0\n',
+  );
+});
+
+test('runShell leaves no end of the mask text when the cut falls inside it', () => {
+  const outputFile = join(tmp, 'kept-split.txt');
+  const mask = 'not-a-real-credential';
+  const printed = join(tmp, 'printed-split.txt');
+  writeFileSync(printed, `${mask}\n`);
+  // The first line is the text; what follows it leaves room for the last 11 bytes of that line only.
+  const rest = OUTPUT_TAIL_BYTES - 'credential\n'.length;
+  const flood = `cat '${printed}'; head -c ${rest - 1} /dev/zero | tr '\\0' x; echo`;
+  const r = runShell(dir, flood, { timeoutSeconds: 20, env: process.env, outputFile, mask });
+  assert.equal(r.ok, true);
+  const text = readFileSync(outputFile, 'utf8');
+  const expected = `[${mask.length + 1} bytes of earlier output dropped]\n${'x'.repeat(rest - 1)}\n`;
+  assert.ok(text === expected, `${text.length} bytes kept, starting ${JSON.stringify(text.slice(0, 80))}`);
 });
 
 test('runShell with outputFile does not wait for a background process that keeps the output open', () => {

@@ -140,6 +140,14 @@ test('the test command output is kept in outputFile: a failing run shows which t
   assert.match(text, /mul/);
   assert.match(text, /0 !== 6/);
 });
+test('the mask text is replaced in the kept test output', () => {
+  const outputFile = join(scratch, 'grade-masked.txt');
+  write(clone, 'src/b.mjs', 'console.log("printed not-a-real-credential");\nexport function mul() { return 0; }\n');
+  assert.equal(grade({ outputFile, mask: 'not-a-real-credential' }).outcome, 'tests-failed');
+  const text = readFileSync(outputFile, 'utf8');
+  assert.match(text, /printed \[credential removed\]/);
+  assert.doesNotMatch(text, /not-a-real-credential/);
+});
 test('a run with no change leaves no outputFile: its tests never ran', () => {
   const outputFile = join(scratch, 'grade-no-change.txt');
   assert.equal(grade({ outputFile }).outcome, 'no-change');

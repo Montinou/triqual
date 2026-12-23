@@ -408,6 +408,14 @@ export async function runMatrix({
   async function startUnit({ kase, id }, entry, box) {
     const none = { modelsSeen: [], usage: null, usd: null, seconds: null, turns: null };
     const { unit, profileFile } = box;
+    // The transcript and what the grader's test command prints are kept per unit: files an earlier attempt left would describe that
+    // attempt, also when this one ends before the agent starts.
+    const output = transcriptPath(evals, id);
+    const testOutput = testOutputPath(evals, id);
+    for (const file of [output, testOutput]) {
+      ensureDir(dirname(file));
+      rmSync(file, { force: true });
+    }
     const ready = prepare(kase, unit);
     if (ready === null) return { ...none, class: 'setup' };
     // Checked after setup, which can write these files.
@@ -417,13 +425,6 @@ export async function runMatrix({
       return { ...none, class: 'setup' };
     }
 
-    const output = transcriptPath(evals, id);
-    ensureDir(dirname(output));
-    rmSync(output, { force: true });
-    // What the grader's test command prints is kept per unit; a file an earlier attempt left would describe that attempt.
-    const testOutput = testOutputPath(evals, id);
-    ensureDir(dirname(testOutput));
-    rmSync(testOutput, { force: true });
     const agents = agentsJson(roleText, role, id);
     const argv = sandbox.wrap([claudeBin, ...claudeArgs({ role, agents, model: id.model, effort: id.effort, pluginDir })], { profileFile });
     const oauth = childEnv(entry, {}, { home }).CLAUDE_CODE_OAUTH_TOKEN;
@@ -465,13 +466,11 @@ export async function runMatrix({
     try {
       graded = gradeRun({
         repo: ready.source, clone: unit.clone, cloneBase: ready.base, kase: { ...kase, setupPaths: ready.setupPaths },
-        env: envFor(unit), unit, profileFile, wrap: sandbox.wrap, outputFile: testOutput,
+        // The tests run on what the agent wrote, and the agent can write what it was given.
+        env: envFor(unit), unit, profileFile, wrap: sandbox.wrap, outputFile: testOutput, mask: oauth,
       }).outcome;
     } catch {
       graded = 'setup-failed';
-    } finally {
-      // The tests run on what the agent wrote, and the agent can write what it was given.
-      redact(testOutput, oauth);
     }
     // `timeout` is the agent's own limit; a test command that passes the grader's limit is a failed one.
     if (graded === 'timeout') graded = 'tests-failed';

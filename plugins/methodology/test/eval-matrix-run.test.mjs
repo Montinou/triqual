@@ -11,7 +11,7 @@ import { main } from '../cli/eval-matrix-run.mjs';
 import { pluginId } from '../cli/lib/brand.mjs';
 import { sandboxNote } from '../cli/lib/eval-matrix-agent.mjs';
 import { casesDir } from '../cli/lib/eval-matrix-cases.mjs';
-import { readErrors, readResults, roleHash, testOutputPath } from '../cli/lib/eval-matrix-results.mjs';
+import { readErrors, readResults, roleHash, testOutputPath, transcriptPath } from '../cli/lib/eval-matrix-results.mjs';
 import { replayReposPath } from '../cli/lib/eval-matrix-repos.mjs';
 import { sandboxAvailable } from '../cli/lib/eval-matrix-sandbox.mjs';
 
@@ -336,6 +336,16 @@ test('a rerun of a unit replaces the test output an earlier attempt left', async
   assert.equal((await run(one)).code, 0);
   assert.equal(readFileSync(stale, 'utf8').includes('FIRST-ATTEMPT'), false);
   assert.match(readFileSync(stale, 'utf8'), /^SECOND-ATTEMPT$/m);
+});
+
+test('a rerun that fails before the agent starts leaves no test output and no transcript of an earlier attempt', async () => {
+  addCase('case-a', { original: 'f'.repeat(40) });
+  const id = { role: 'tdd-implementer', roleHash: roleHash(ROLE_TEXT), model: S, effort: 'low', case: 'case-a', run: 1 };
+  const stale = [testOutputPath(f.evals, id), transcriptPath(f.evals, id)];
+  for (const file of stale) put(file, 'FIRST-ATTEMPT\n', 0o600);
+  assert.equal((await run(one)).code, 0);
+  assert.deepEqual(readErrors(f.evals).map((e) => `${e.case} ${e.class}`), ['case-a setup']);
+  assert.deepEqual(stale.filter((file) => existsSync(file)), []);
 });
 
 test('max_tokens, a serving error and a failed setup go to errors.jsonl', async () => {
@@ -713,4 +723,35 @@ test('the credential is never in clear in the transcript of a runner that is int
     assert.doesNotMatch(written(), /tok-pro/, signal);
     assert.match(written(), /\[credential removed\]/, signal);
   }
+});
+
+test('the credential is never in clear in the test output of a runner that is killed while the hidden tests run', async () => {
+  const started = join(f.dir, 'tests-started');
+  addCase('case-a', { testCommand: `echo printed tok-pro; touch '${started}'; sleep 2; false` });
+  const runner = put(join(f.dir, 'runner.mjs'), [
+    `import { main } from ${JSON.stringify(new URL('../cli/eval-matrix-run.mjs', import.meta.url).href)};`,
+    'const sandbox = { available: () => true, wrap: (argv) => argv };',
+    'process.exitCode = await main(process.argv.slice(2), { sandbox });',
+    '',
+  ].join('\n'));
+  const argv = [runner, '--role', 'tdd-implementer', '--models', S, '--efforts', 'low', '--cases', 'case-a', '--role-file', f.roleFile];
+  const env = { ...f.env, TMPDIR: privateTmp, GIT_CONFIG_NOSYSTEM: '1' };
+  const kept = testOutputPath(f.evals, { role: 'tdd-implementer', roleHash: roleHash(ROLE_TEXT), model: S, effort: 'low', case: 'case-a', run: 1 });
+  const until = async (seen) => {
+    for (let i = 0; i < 300 && !seen(); i += 1) await new Promise((r) => setTimeout(r, 100));
+  };
+  const child = spawn(process.execPath, argv, { env, cwd: f.dir, stdio: 'ignore' });
+  const exited = new Promise((done) => child.on('exit', done));
+  try {
+    await until(() => existsSync(started));
+    assert.ok(existsSync(started), 'the hidden tests started');
+  } finally {
+    // The runner alone, with no chance to tidy up: what it started goes on and writes the file.
+    child.kill('SIGKILL');
+    await exited;
+  }
+  await until(() => existsSync(kept));
+  const text = readFileSync(kept, 'utf8');
+  assert.doesNotMatch(text, /tok-pro/);
+  assert.match(text, /^printed \[credential removed\]$/m);
 });

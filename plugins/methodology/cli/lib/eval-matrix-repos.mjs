@@ -75,7 +75,7 @@ export function loadReplayRepos(file) {
   return out;
 }
 
-// What runShell keeps of a command's output in `outputFile`: its last bytes.
+// What runShell keeps of a command's output in `outputFile`: at most its last bytes.
 export const OUTPUT_TAIL_BYTES = 1024 * 1024;
 // How long the launcher goes on reading the output after the command has ended: a background process the command left behind can
 // hold the output open for as long as it lives, and the result does not wait for it.
@@ -84,11 +84,14 @@ const OUTPUT_DRAIN_MS = 500;
 // Launcher run by node: starts the command argv[1] (a JSON array: program and arguments) as the leader of its own process group,
 // and on timeout (argv[2] ms) SIGKILLs the whole group. Prints {code, timedOut} as JSON on stdout. With an output file (argv[3])
 // it reads the command's stdout and stderr and writes their last argv[4] bytes there, mode 0600, with a first line that counts
-// what was dropped; without one the output is discarded.
+// what was dropped; without one the output is discarded. A text to replace in what is kept arrives on the launcher's own stdin:
+// it is in no argument and no environment, the command never has it, and the file never holds it, whatever ends the caller.
 const LAUNCHER = `
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const [argv, ms, out, cap, drainMs] = [JSON.parse(process.argv[1]), Number(process.argv[2]), process.argv[3], Number(process.argv[4]), Number(process.argv[5])];
+// latin1 holds every byte as one character, so the output is written back as it was read.
+const mask = out ? fs.readFileSync(0, 'latin1') : '';
 const child = spawn(argv[0], argv.slice(1), { detached: true, stdio: out ? ['ignore', 'pipe', 'pipe'] : 'ignore' });
 const chunks = [];
 let kept = 0;
@@ -117,11 +120,20 @@ const finish = () => {
   result = null;
   clearTimeout(timer);
   if (out) {
+    let body = Buffer.concat(chunks);
+    // A cut inside a line can leave the end of the text to replace, which no longer matches it: what is kept starts at a line.
+    if (dropped > 0) {
+      const newline = body.indexOf(10);
+      const cut = newline < 0 ? body.length : newline + 1;
+      dropped += cut;
+      body = body.subarray(cut);
+    }
     const note = dropped > 0 ? '[' + dropped + ' bytes of earlier output dropped]\\n' : '';
+    const text = body.toString('latin1');
     // The file is for reading a result afterwards: a file that cannot be written never changes the result.
     try {
       fs.rmSync(out, { force: true });
-      fs.writeFileSync(out, Buffer.concat([Buffer.from(note), ...chunks]), { mode: 0o600 });
+      fs.writeFileSync(out, Buffer.from(note + (mask ? text.split(mask).join('[credential removed]') : text), 'latin1'), { mode: 0o600 });
     } catch {}
   }
   process.stdout.write(JSON.stringify(done), () => process.exit(0));
@@ -136,17 +148,19 @@ child.on('close', finish);
 `;
 
 // Runs `/bin/sh -c command` in `dir` (in its own process group, killed whole on timeout) with a timeout in seconds. Its output is
-// discarded, or with `outputFile` kept there: the last OUTPUT_TAIL_BYTES of stdout and stderr together, in a file of mode 0600 that
-// replaces any earlier one (the directory is the caller's to create; a file that cannot be written leaves the result as it is).
+// discarded, or with `outputFile` kept there: the whole lines within the last OUTPUT_TAIL_BYTES of stdout and stderr together, in a
+// file of mode 0600 that replaces any earlier one (the directory is the caller's to create; a file that cannot be written leaves
+// the result as it is). With `mask`, a text of one line, every occurrence of it is replaced before the file is written.
 // With `wrap`, the command is wrap(['/bin/sh', '-c', command], { profileFile }) instead: the sandbox of a replay unit.
-export function runShell(dir, command, { timeoutSeconds, env, wrap, profileFile, outputFile }) {
+export function runShell(dir, command, { timeoutSeconds, env, wrap, profileFile, outputFile, mask }) {
   const argv = wrap ? wrap(['/bin/sh', '-c', command], { profileFile }) : ['/bin/sh', '-c', command];
   const start = Date.now();
   const launch = [JSON.stringify(argv), String(timeoutSeconds * 1000), outputFile ?? '', String(OUTPUT_TAIL_BYTES), String(OUTPUT_DRAIN_MS)];
   const r = spawnSync(process.execPath, ['-e', LAUNCHER, ...launch], {
     cwd: dir,
     env,
-    stdio: ['ignore', 'pipe', 'ignore'],
+    input: mask ?? '',
+    stdio: ['pipe', 'pipe', 'ignore'],
     encoding: 'utf8',
   });
   const seconds = (Date.now() - start) / 1000;
