@@ -3,7 +3,8 @@
 // that refuses while legacy (pre-split) headings sit outside that section, and disable at user scope every enabled
 // plugin the manifest supersedes (`<name>@*` matches any marketplace) unless keepSuperseded is set in
 // ~/.config/triqual/config.json (or under the legacy dir until migration).
-// With no --harness, the Claude steps run, then the steps of every harness config.json records as enabled
+// With no --harness, the Claude steps run, then `role-settings` (the per-role model and effort of config.json written into
+// the installed roles plugin), then the steps of every harness config.json records as enabled
 // (lib/harness-sync.mjs); with --harness, only the named harnesses run, with no Claude steps. --remove-harness replays
 // that harness's harnesses.json entry in reverse (removeHarness) and sets harnesses.<id>.enabled false in config.json.
 // Every step reports done, already, skipped or failed; nothing throws out of sync(), syncHarness() or removeHarness().
@@ -22,6 +23,7 @@ import {
 } from './lib/settings.mjs';
 import { HARNESS_IDS } from './lib/harnesses.mjs';
 import { removeHarness, syncHarness } from './lib/harness-sync.mjs';
+import { applyClaudeRoles, pendingClaudeRoles, readRoleSettings } from './lib/role-settings.mjs';
 import { realRun } from './lib/run.mjs';
 
 const readJson = (path) => JSON.parse(readFileSync(path, 'utf8'));
@@ -114,6 +116,19 @@ export function sync({ home, pluginRoot, now = new Date() }) {
   const backupDir = backupDirFor(home, now);
   const steps = [...rulesSteps({ home, pluginRoot, backupDir }), supersedesStep({ home, pluginRoot, backupDir })];
   return { steps, ok: steps.every((s) => s.status !== 'failed') };
+}
+
+// The `role-settings` step, since a plugin update installs a fresh roles copy. None without a Claude setting, a role file
+// that differs or an invalid entry; an invalid entry makes it failed, with the valid ones applied all the same.
+function roleSettingsSteps({ home, cwd, now }) {
+  const { claude, problems } = readRoleSettings(home);
+  const pending = pendingClaudeRoles({ home, cwd });
+  const { status, detail } = applyClaudeRoles({ home, cwd, now });
+  const id = 'role-settings';
+  // A config that cannot be read is both a problem and why nothing was applied: said once.
+  if (problems.length > 0) return [{ id, status: 'failed', detail: [...new Set([...problems, detail])].join('; ') }];
+  if (Object.keys(claude).length === 0 && pending.length === 0) return [];
+  return [{ id, status, detail }];
 }
 
 // The first line stays `usage: triqual sync`: callers match it.
@@ -234,6 +249,7 @@ export async function syncCli(argv, {
   const explicit = ids.length > 0;
   if (!explicit) {
     steps.push(...sync({ home, pluginRoot, now }).steps);
+    steps.push(...roleSettingsSteps({ home, cwd: process.cwd(), now }));
     const { harnesses } = readMethodologyConfig(home);
     ids = HARNESS_IDS.filter((id) => harnesses[id]?.enabled === true);
   }

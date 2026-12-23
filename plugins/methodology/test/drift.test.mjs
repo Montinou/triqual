@@ -6,6 +6,8 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { drift, sessionContext } from '../cli/drift.mjs';
+import { syncCli } from '../cli/sync.mjs';
+import { BRAND } from '../cli/lib/brand.mjs';
 import { MARKERS } from '../cli/lib/fsx.mjs';
 import { expectedRules, harnessPaths } from '../cli/lib/harnesses.mjs';
 
@@ -580,6 +582,80 @@ test('TRIQUAL_REPLAY=1: the hook writes no arm record and prints no evals notice
     assert.equal(contextOf(replay).includes('the last round had failed steps'), false);
     assert.equal(existsSync(join(evals, 'session-arms.jsonl')), false);
   });
+});
+
+// Role settings (spec U10): a plugin update installs a fresh roles copy, so the session says which roles differ from the
+// settings until `triqual sync` writes them again.
+const ROLES_PLUGIN = join(PLUGIN_ROOT, '..', 'roles');
+const ROLES_ID = `roles@${BRAND.marketplace}`;
+const ROLE_NOTICE = /role settings/;
+const SET_EFFORT = { 'tdd-implementer': { effort: 'xhigh' } };
+const noRun = async () => { throw new Error('no harness is set up, so nothing is run'); };
+
+// A temp home with current rules, the CLI, the given Claude role settings (null: no config) and a fresh copy of
+// plugins/roles in its plugin cache, installed at user scope, or for the project `<home>/project`.
+function rolesHome(t, roles, { cli = true, scope = 'user' } = {}) {
+  const home = mkdtempSync(join(tmpdir(), 'cm-drift-roles-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const project = join(home, 'project');
+  const installPath = join(home, '.claude', 'plugins', 'cache', BRAND.marketplace, 'roles', '0.12.0');
+  cpSync(join(ROLES_PLUGIN, 'agents'), join(installPath, 'agents'), { recursive: true });
+  cpSync(join(ROLES_PLUGIN, 'role-defaults.json'), join(installPath, 'role-defaults.json'));
+  const entry = { scope, installPath, version: '0.12.0', ...(scope === 'project' ? { projectPath: project } : {}) };
+  writeFileSync(join(home, '.claude', 'plugins', 'installed_plugins.json'),
+    JSON.stringify({ version: 2, plugins: { [ROLES_ID]: [entry] } }));
+  writeFileSync(join(home, '.claude', 'CLAUDE.md'), current());
+  writeFileSync(join(home, '.claude', 'settings.json'), '{}\n');
+  if (cli) {
+    mkdirSync(join(home, '.local', 'bin'), { recursive: true });
+    writeFileSync(join(home, '.local', 'bin', 'triqual.mjs'), '// The `triqual` shim.\n');
+  }
+  if (roles !== null) writeConfig(home, { roles: { claude: roles } });
+  const args = { home, pluginRoot: PLUGIN_ROOT, source: 'startup', cwd: home, env: {} };
+  return { home, project, installPath, args };
+}
+
+// The `<id>: <status> — <detail>` line of a syncCli result, or undefined.
+const step = (result, id) => {
+  const line = result.stdout.split('\n').find((l) => l.startsWith(`${id}: `));
+  return line === undefined ? undefined : { status: line.slice(id.length + 2).split(' ')[0], line };
+};
+
+test('a fresh plugin copy gives the notice and sync clears it', async (t) => {
+  const { home, args } = rolesHome(t, SET_EFFORT);
+  assert.match(sessionContext(args), /triqual: role settings not applied \(tdd-implementer\): run triqual sync/);
+  const synced = await syncCli([], { home, pluginRoot: PLUGIN_ROOT, run: noRun });
+  assert.equal(step(synced, 'role-settings').status, 'done');
+  assert.doesNotMatch(sessionContext(args) ?? '', ROLE_NOTICE);
+});
+
+test('with no setting there is no notice and no role-settings step', async (t) => {
+  const { home, installPath, args } = rolesHome(t, null);
+  const agent = join(installPath, 'agents', 'tdd-implementer.md');
+  const shipped = readFileSync(agent, 'utf8');
+  assert.doesNotMatch(sessionContext(args), ROLE_NOTICE);
+  const synced = await syncCli([], { home, pluginRoot: PLUGIN_ROOT, run: noRun });
+  assert.equal(synced.code, 0, synced.stdout);
+  assert.equal(step(synced, 'role-settings'), undefined, synced.stdout);
+  assert.equal(readFileSync(agent, 'utf8'), shipped);
+});
+
+test('the role notice names every role, on Claude\'s path only and only while triqual sync is installed', (t) => {
+  const two = { ...SET_EFFORT, hunter: { model: 'opus' } };
+  const { args } = rolesHome(t, two);
+  assert.ok(sessionContext(args).split('\n').includes('triqual: role settings not applied (hunter, tdd-implementer): run triqual sync'));
+  for (const harness of ['codex', 'grok']) assert.doesNotMatch(sessionContext({ ...args, harness }), ROLE_NOTICE, harness);
+  assert.doesNotMatch(sessionContext(rolesHome(t, two, { cli: false }).args), ROLE_NOTICE);
+});
+
+test('the role notice is about the roles install of the session\'s directory', (t) => {
+  const { home, project, args } = rolesHome(t, SET_EFFORT, { scope: 'project' });
+  assert.match(sessionContext({ ...args, cwd: project }), ROLE_NOTICE);
+  assert.doesNotMatch(sessionContext(args), ROLE_NOTICE);
+  assert.doesNotThrow(() => sessionContext({ ...args, cwd: undefined }));
+  // As a hook the directory is the payload's cwd.
+  const r = runHook(PLUGIN_ROOT, home, JSON.stringify({ source: 'resume', cwd: project }));
+  assert.match(contextOf(r), ROLE_NOTICE);
 });
 
 // Last in the file: every hook above ran with XDG_DATA_HOME and TRIQUAL_EVALS_DIR set to the decoys in this process.
