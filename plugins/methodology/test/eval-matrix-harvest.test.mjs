@@ -454,6 +454,24 @@ test('a brief read whole, printed with cat or written by the dispatcher is store
   }
 });
 
+test('a brief printed in one command with another file, an echoed line between them, is stored with the case', () => {
+  const brief = (name) => join(root, 'briefs', name);
+  const common = 'Rules for every task.\n';
+  const { r, read, file } = run([
+    dispatch('m1', 'bee', sha.bee, {
+      prompt: `Read ${brief('four.md')} and ${brief('common.md')} about bee.mjs.`,
+      steps: [
+        ran(`cat ${brief('four.md')}; echo ----; cat ${brief('common.md')}`, `Add it in ${join(listed, 'src', 'x.mjs')}.\n----\n${common}`),
+        ...steps('bee', sha.bee),
+      ],
+    }),
+  ]);
+  assert.equal(r.kept, 1);
+  assert.equal(read('m1').prompt, 'Read {{CASE}}/files/four.md and {{CASE}}/files/common.md about bee.mjs.');
+  assert.equal(file('m1', 'four.md'), 'Add it in {{WORK}}/src/x.mjs.\n');
+  assert.equal(file('m1', 'common.md'), common);
+});
+
 test('a quiet commit is found by subject, which counts only when one commit of it is in the dispatch window', () => {
   const quiet = (name, subject) => [ran(`node --test test/${name}.test.mjs`), ran(`git commit -q -m "${subject}"`)];
   const { r, read } = run([
