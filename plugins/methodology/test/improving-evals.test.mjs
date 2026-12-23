@@ -88,6 +88,12 @@ test('the skill keeps a file only on a dev line that ends better, and reverts ot
   assert.match(flat, /a rewrite is a candidate, never an improvement until measured/);
 });
 
+test('the skill names the verdicts of the score step, and no retired one', () => {
+  for (const needle of ['not-enough-data', 'worse', 'unchanged', 'dev: first']) assert.ok(body.includes(needle), `the body lacks: ${needle}`);
+  assert.doesNotMatch(flat, /not-better/);
+  assert.doesNotMatch(flat, /first version/);
+});
+
 test('the report names the failed steps, and a failed round still has a usable revise', () => {
   assert.match(flat, /`failed` is not empty, name those steps in the final report/);
   assert.match(flat, /still has a usable `revise`/);
