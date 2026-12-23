@@ -8,9 +8,11 @@
 // launcher name), migrates the older setup (rules sync behind its gate, legacy agents, the legacy workflow-gate hook,
 // the superseded plugins that `sync` disables, the `language` key after confirmation), offers the `Bash(triqual
 // tracking:*)` allow rule (after confirmation), then runs `triqual doctor` through that shim. It also offers to
-// set up each detected harness (Codex, Grok) through `triqual sync --harness <id>`'s syncHarness.
-// Usage: node bin/bootstrap.mjs [--yes] [--keep-language] [--no-harness] (bin/bootstrap.mjs re-exports this file,
-// plugins/methodology/setup/bootstrap.mjs, which runs the same way). Exit 1 when any step failed, else 0.
+// set up each detected harness (Codex, Grok) through `triqual sync --harness <id>`'s syncHarness, and applies the role
+// flags as `triqual roles set` does, for Claude only (a Codex role is set with `triqual roles set --harness codex`).
+// Usage: node bin/bootstrap.mjs [--yes] [--keep-language] [--no-harness] [--role-model <role>=<model>]...
+// [--role-effort <role>=<level>]... (bin/bootstrap.mjs re-exports this file, plugins/methodology/setup/bootstrap.mjs,
+// which runs the same way). Exit 2 on a bad role flag, before any step; 1 when any step failed, else 0.
 // Every step returns { status: 'done' | 'already' | 'skipped' | 'failed', detail }. A step lists the steps it needs;
 // when one of them failed or was skipped, the step is skipped without running (detail: its `blocked` text for that
 // step, else "<step> failed|skipped"). Every file a run changes under
@@ -31,7 +33,9 @@ import { backupDirFor, backupFile, sha256, writeAtomic } from '../cli/lib/fsx.mj
 import { syncHarness } from '../cli/lib/harness-sync.mjs';
 import { detect } from '../cli/lib/harnesses.mjs';
 import { migrate } from '../cli/lib/migrate-steps.mjs';
+import { rolesInstall, settingError, shippedDefaults } from '../cli/lib/role-settings.mjs';
 import { editSettings, readMethodologyConfig, setHarnessEnabled } from '../cli/lib/settings.mjs';
+import { setRoles } from '../cli/roles.mjs';
 import { sync } from '../cli/sync.mjs';
 
 // The floor for the CLI and hooks: node:sqlite (the tracking store) needs 22.13. Compared on major and minor.
@@ -357,6 +361,48 @@ async function harnesses({ home, argv, run, now, isTTY, confirm, log, ask }) {
   return { status, detail: parts.join('; ') };
 }
 
+const ROLE_FLAGS = { '--role-model': 'model', '--role-effort': 'effort' };
+
+// The role flags of argv as setRoles changes, `{ changes }`, or `{ error }`. Without `roles` (the shipped names, known
+// once the roles plugin is installed) only the shape of a role name is checked.
+function roleFlags(argv, roles) {
+  const changes = [];
+  for (let i = 0; i < argv.length; i++) {
+    const flag = argv[i];
+    // Any other --role- spelling is refused too: the other unknown arguments are ignored, a role setting must not be.
+    if (!flag.startsWith('--role-')) continue;
+    if (!Object.hasOwn(ROLE_FLAGS, flag)) return { error: `unknown argument ${flag}` };
+    const key = ROLE_FLAGS[flag];
+    const given = argv[++i] ?? '';
+    const at = given.indexOf('=');
+    if (at < 1) return { error: `${flag} needs <role>=<${key === 'model' ? 'model' : 'level'}>` };
+    const change = { harness: 'claude', role: given.slice(0, at), [key]: given.slice(at + 1) };
+    const error = settingError({ ...change, roles });
+    if (error) {
+      const badModel = key === 'model' && !settingError({ harness: 'claude', role: change.role, roles });
+      return { error: badModel ? `${error}; a Codex model is set with ${BRAND.cli} roles set --harness codex` : error };
+    }
+    changes.push(change);
+  }
+  return { changes };
+}
+
+// The role names of the roles install that applies to the cwd, or undefined before there is one.
+function shippedRoleNames(home, cwd) {
+  const path = rolesInstall(home, cwd)?.path;
+  const defaults = path === undefined ? null : shippedDefaults(path);
+  return defaults ? Object.keys(defaults) : undefined;
+}
+
+// Applies the role flags, after install so the roles plugin that ships the role names is there.
+async function roleSettings({ home, cwd, now, argv }) {
+  const { changes, error } = roleFlags(argv);
+  if (error) return { status: 'failed', detail: error };
+  if (changes.length === 0) return { status: 'already', detail: 'no --role-model or --role-effort' };
+  const { code, lines } = await setRoles({ home, cwd, now, changes });
+  return { status: code === 0 ? 'done' : 'failed', detail: lines.join('; ') };
+}
+
 function readLegacy(path) {
   const legacy = JSON.parse(readFileSync(path, 'utf8'));
   const hashes = isObject(legacy) && isObject(legacy.agents) ? Object.values(legacy.agents) : null;
@@ -603,6 +649,7 @@ export const STEPS = [
   { id: 'legacy-gate', needs: ['prereqs', 'migrate', 'rules'], blocked: RULES_NOT_SYNCED, run: legacyGate },
   { id: 'supersedes', needs: ['prereqs', 'migrate'], run: syncStep('supersedes') },
   { id: 'harnesses', needs: ['prereqs', 'migrate', 'install', 'shim'], run: harnesses },
+  { id: 'role-settings', needs: ['prereqs', 'migrate', 'install'], run: roleSettings },
   { id: 'language', needs: ['prereqs'], run: language },
   { id: 'tracking-permission', needs: ['prereqs'], run: trackingPermission },
   { id: 'doctor', needs: ['prereqs', 'shim'], run: doctor },
@@ -611,10 +658,10 @@ export const STEPS = [
 // `now` names the run's single backup dir; `legacyPath` is setup/legacy.json unless a test injects another.
 export async function runSteps(steps, {
   home, argv = [], run, isTTY, confirm, log = () => {}, nodeVersion = process.versions.node, now = new Date(),
-  legacyPath = LEGACY_PATH,
+  legacyPath = LEGACY_PATH, cwd = process.cwd(),
 }) {
   const ctx = {
-    home, argv, run, nodeVersion, now, legacyPath, backupDir: backupDirFor(home, now), ask: makeAsk({ argv, isTTY, confirm }),
+    home, cwd, argv, run, nodeVersion, now, legacyPath, backupDir: backupDirFor(home, now), ask: makeAsk({ argv, isTTY, confirm }),
     isTTY, confirm, log, // for syncHarness: the Codex AGENTS.md split prompt and the harness step lines
     legacyCli: legacyCliPresent(home), // read before any step: whether the shim step installs the cm alias
   };
@@ -658,15 +705,23 @@ async function ttyConfirm(message) {
 }
 
 // Runs bootstrap on this machine with the terminal for confirmation and stdout for the step lines. Returns the exit
-// code: 1 when a step failed, else 0.
-export async function main(argv) {
+// code: 2 on a bad role flag (no step runs), 1 when a step failed, else 0. The options are for tests.
+export async function main(argv, {
+  home = homedir(), cwd = process.cwd(), run = realRun, stdout = process.stdout, stderr = process.stderr,
+} = {}) {
+  const { error } = roleFlags(argv, shippedRoleNames(home, cwd));
+  if (error) {
+    stderr.write(`bootstrap: ${error}\n`);
+    return 2;
+  }
   const { steps } = await bootstrap({
-    home: homedir(),
+    home,
+    cwd,
     argv,
-    run: realRun,
+    run,
     isTTY: Boolean(process.stdin.isTTY && process.stdout.isTTY),
     confirm: ttyConfirm,
-    log: (line) => process.stdout.write(`${line}\n`),
+    log: (line) => stdout.write(`${line}\n`),
   });
   return steps.some((s) => s.status === 'failed') ? 1 : 0;
 }

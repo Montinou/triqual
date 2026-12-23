@@ -3,6 +3,29 @@
 What changed in each plugin, newest first. The plugin version in each entry is the one the release sets in its
 `plugin.json`; the plugins table in the [README](README.md) shows what the marketplace carries now.
 
+## methodology 1.22.0
+
+- methodology: all six judges are a new version. Each judge prompt now has an `effort:` line in its front matter, next to `model:`, so the prompt hash of every judge changed, and each judge is a new version to score.
+- methodology: a judge answers `unknown` when a session does not show enough to decide. It is recorded as `undecided`, and `score` counts an undecided verdict as wrong. The `judge` and `review propose` lines count `gone` (no transcript and no kept render: no model call, not an error, not left) besides `empty`.
+- methodology: `triqual eval score` verdicts are `better`, `worse` and `not-enough-data`, and a line with no previous version is `dev: first` or, for the version already scored, `dev: unchanged`. The old `not-better` and `first version` are gone. `methodology:improving-evals` keeps a rewrite only when its `dev:` line ends `better`.
+- methodology: `triqual eval review serve --rule` serves the owner's rulings on the judge test sessions (`rulings.jsonl`, `source: owner`). `triqual eval validate` on the test split counts only those rulings, and names the command when there are too few.
+- methodology: `triqual eval matrix` measures one role across full model ids and efforts, on replay cases harvested from this machine's past `tdd-implementer` and `complex-implementer` dispatches. Five actions: `harvest`, `screen`, `run`, `report` and `compare`. Runs are sandboxed and use subscription entries only. Results are kept under `<evals>/matrix/`. A role change is reviewed with the `compare` output (see CONTRIBUTING.md, "Role changes").
+- methodology: `triqual eval replay` is removed. `triqual eval report` still reads `<evals>/replay/results.jsonl` for a replay block, but no command writes that file any more.
+- methodology: `triqual eval report` flags a role experiment's units with no observed model id, and an arm whose subagents ran two or more ids of its model family (mixed models, which force insufficient data).
+- methodology: `triqual roles` lists, sets and resets the model and effort of each role on this machine (`roles set <role> [--model] [--effort]`, `roles reset <role>|--all`, `--harness claude` or `codex`). A setting is saved as `roles.<harness>.<role>` in `~/.config/triqual/config.json` and applied at once. For Claude only the installed roles plugin's cache copy is rewritten; a copy loaded with `--plugin-dir` or from a checkout is left alone.
+- methodology: `npx triqual setup` and `bootstrap` take `--role-model <role>=<model>` and `--role-effort <role>=<level>`, which set Claude only. `bootstrap` has a `role-settings` step after `harnesses`. `triqual sync` re-applies the saved settings, because a plugin update installs fresh role files, and the SessionStart drift notice says `triqual: role settings not applied` while a saved setting is missing from them.
+- Update the plugins, then rerun `/methodology:setup` (or `npx triqual setup`) so the installed `triqual` command learns `roles` (a plugin update does not replace that command), then run `triqual sync --yes`.
+
+## roles 0.13.0 / workflow-gate 0.5.0
+
+- roles: `role-defaults.json` ships the model and effort of each role, which `triqual roles` reads to tell `default` from `yours`. A saved setting is written to the role file of the installed copy; `triqual sync` and the next `roles set` or `roles reset` apply the saved settings again.
+- workflow-gate: a role model you set with `triqual roles set` (`roles.claude.<role>.model` in `config.json`) counts under the costlier of its shipped family and yours, so a raised role is counted under that model and a lowered one stays under the family above it. A missing or broken config keeps the shipped table.
+- Update the plugins, rerun `/methodology:setup` (or `npx triqual setup`) as in the methodology 1.22.0 note above, and run `triqual sync` (or `/reload-plugins`).
+
+## triqual 0.2.0
+
+- npm package: `npx triqual setup` takes the repeatable `--role-model <role>=<model>` and `--role-effort <role>=<level>` flags (Claude only; for Codex use `triqual roles set --harness codex`). If the installed methodology does not take them, setup says so and sets nothing up.
+
 ## methodology 1.21.0
 
 - methodology: Windows. The executing-plans scripts run on Windows without local patches: `test-lock` checks liveness with signal 0 where Git Bash `ps` has no `-o` and never reuses an inherited marker (there is no portable parent walk), tolerates the `EPERM` a guard directory race gives, does not detach its child (a detached child opens its own console window that steals focus) and hides the window, kills the whole tree with `taskkill /T` on an interrupt, and starts the `npm`, `npx`, `pnpm` and `yarn` .cmd shims through a shell as one command string (an args array with `shell: true` is Node's DEP0190 warning). `stack.mjs` and `task-common` compare the paths of `git worktree list` (forward slashes, any case) with the ones `join()` builds through one helper (`samePath`), so phase and task worktrees are found. Off Windows nothing changes. These scripts are now shared through `scripts/lib/platform.mjs`.

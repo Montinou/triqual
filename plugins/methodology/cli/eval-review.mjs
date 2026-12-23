@@ -12,16 +12,20 @@
 // --since compares a session's last activity (its end), not its start. A candidate with nothing to judge (an unreadable transcript, or one with no user or assistant text) or
 // that may still be running (its transcript was modified within the last hour) is passed over and the draw goes on, so k rows are added when enough candidates are usable. It prints counts, ids and paths, never transcript text. Exit codes: 0 done; 1 the store could not be updated, a sample exists (no --force), there is
 // no sample to serve, or the server could not start; 2 usage.
+// `serve --rule [--port <p>]` serves instead the owner's rulings on the judge test sessions (lib/eval-serve-rule.mjs): one
+// unruled test session at a time, each judge category answered present, absent or cannot tell; POST /rule appends one owner
+// row per category to <evals>/rulings.jsonl. It needs a sample, prints `Review page: <url>`, and runs until SIGINT or SIGTERM.
 // `propose [--accept] [--paid]` has a model read each sample session (lib/eval-reference.mjs: the redacted rendering, never the
 // raw transcript, and never a session under the taxonomy's judgeExclude) and append its proposed label and categories to
 // <evals>/review/reference.jsonl, once per session. --accept then copies the proposals into the label files for the
 // sessions that have no human line. A chain entry marked paid is used only with --paid. A session with nothing to judge
-// (its kept render, else its transcript, holds no user or assistant text) is skipped: no model call, not an error, not left.
-// The last stdout line is `proposed <n>: <entry> <k>[, ...]; errors <e>; left <m>; empty <k>`; the exit is 0 when `left` is
-// 0, else 1.
+// (its kept render, else its transcript, holds no user or assistant text) is skipped: no model call, not an error, not left;
+// so is a session that is gone (no readable transcript and no kept render), counted apart.
+// The last stdout line is `proposed <n>: <entry> <k>[, ...]; errors <e>; left <m>; empty <k>; gone <g>`; the exit is 0 when
+// `left` is 0, else 1.
 // node: built-ins only. main() is exported for tests and runs only when this file is the entry point.
 import { randomBytes } from 'node:crypto';
-import { readFileSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -35,6 +39,7 @@ import { drawSample, moreRandom, SampleExists, writeSample } from './lib/eval-sa
 import { readJsonl, refreshSessions } from './lib/eval-store.mjs';
 import { startServer } from './lib/eval-serve.mjs';
 import { startSlicesServer } from './lib/eval-serve-slices.mjs';
+import { startRuleServer } from './lib/eval-serve-rule.mjs';
 import { slicesPaths } from './lib/eval-slices-paths.mjs';
 import { TaxonomyError, loadLabelCategories, loadTaxonomy } from './lib/eval-taxonomy.mjs';
 
@@ -71,6 +76,11 @@ const USAGE = [
   '      Appends { pairId, label, at } to <evals>/slices/gold.jsonl once per pair. The first start draws the set from',
   '      <evals>/slices/verdicts.jsonl into calibration.jsonl (kept afterwards). Needs no sample. Same guards as',
   '      serve; prints the URL and the gold path; runs until SIGINT.',
+  '  triqual eval review serve --rule [--port <n>]',
+  '      Serves the owner\'s rulings on the judge test sessions: one unruled test session at a time (not under a judgeExclude',
+  '      pattern, with text to judge), each judge category of the taxonomy answered present, absent or cannot tell. Appends one',
+  '      { sessionId, category, present, source: "owner", at } row per category to <evals>/rulings.jsonl once per session.',
+  '      Needs a sample; same guards as serve; prints the URL; runs until SIGINT.',
   '  triqual eval review propose [--accept] [--paid]',
   '      A model reads each session of the sample (the redacted rendering; never a session under a judgeExclude',
   '      pattern of <evals>/taxonomy.json) and proposes the good/bad label and the failure categories present,',
@@ -79,9 +89,11 @@ const USAGE = [
   '      with --paid. --accept then adds a label (review/labels.jsonl) and a category line (label-categories.jsonl)',
   '      for each proposed session that has none there; existing lines are never changed. Needs a sample. A session whose',
   '      text (its kept render in <evals>/review/renders/<id>.txt, else its transcript) is empty is skipped: no model',
-  '      call, not an error, not left; a kept render is read in place of a deleted transcript. The examples of the taxonomy',
-  '      are not required here: proposing is how the first labels are made (start from evals/taxonomy.example.json).',
-  '      Last line: proposed <n>: <entry> <k>[, ...]; errors <e>; left <m>; empty <k>. Exit 0 when left is 0, else 1.',
+  '      call, not an error, not left; a kept render is read in place of a deleted transcript, and a session with neither',
+  '      is gone: no model call, not an error, not left. The examples of the taxonomy are not required here: proposing is',
+  '      how the first labels are made (start from evals/taxonomy.example.json).',
+  '      Last line: proposed <n>: <entry> <k>[, ...]; errors <e>; left <m>; empty <k>; gone <g>. Exit 0 when left is 0,',
+  '      else 1.',
   '  triqual eval review --help',
   '',
 ].join('\n');
@@ -238,14 +250,33 @@ export async function main(argv, {
       stdout.write(`accepted: labels ${a.labels}, categories ${a.categories}\n`);
     }
     const pairs = Object.entries(result.byEntry).map(([name, k]) => `${name} ${k}`).join(', ');
-    stdout.write(`proposed ${result.proposed}: ${pairs === '' ? 'none' : pairs}; errors ${result.errors}; left ${result.left}; empty ${result.empty}\n`);
+    stdout.write(`proposed ${result.proposed}: ${pairs === '' ? 'none' : pairs}; errors ${result.errors}; left ${result.left}; empty ${result.empty}; gone ${result.gone}\n`);
     return result.left > 0 ? 1 : 0;
   }
 
-  const { opts, error } = parse(rest, { port: 'value', slices: 'bool' });
+  const { opts, error } = parse(rest, { port: 'value', slices: 'bool', rule: 'bool' });
   if (error) return usage(error);
   const port = opts.port === undefined ? 0 : Number(opts.port);
   if (!/^\d+$/.test(String(opts.port ?? 0)) || port > 65535) return usage('--port needs a port number, 0 to 65535');
+  if (opts.slices === true && opts.rule === true) return usage('--slices and --rule are two pages; pass one');
+  if (opts.rule === true) {
+    const evals = evalsDir(env, home);
+    if (!existsSync(sampleFile)) {
+      stderr.write(`triqual eval review: no sample at ${sampleFile}; run "triqual eval review sample" first\n`);
+      return 1;
+    }
+    let server;
+    try {
+      server = await startRuleServer({ evals, port, token: randomBytes(16).toString('hex'), home, platform });
+    } catch (err) {
+      stderr.write(`triqual eval review: the server could not start: ${err?.code ?? err?.message ?? 'error'}\n`);
+      return 1;
+    }
+    stdout.write(`Review page: ${server.url}\nRulings are appended to ${join(evals, 'rulings.jsonl')}. Ctrl-C stops the server.\n`);
+    await (until ?? stopOnSignal());
+    await server.close();
+    return 0;
+  }
   if (opts.slices === true) {
     const paths = slicesPaths(env, home);
     let server;

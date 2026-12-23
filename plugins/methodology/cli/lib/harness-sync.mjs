@@ -16,6 +16,7 @@ import {
   bridgeId, codexCloneDir, detect, EVENTS, expectedRules, harnessPaths, HARNESS_IDS, HOOK_TIMEOUTS,
 } from './harnesses.mjs';
 import { enabledInClaude } from './resolve.mjs';
+import { readRoleSettings } from './role-settings.mjs';
 import { configPath, readMethodologyConfig, supersededEnabled } from './settings.mjs';
 import {
   editTomlFile, foreignTableKey, hasTopLevelKey, insertTopLevel, removeTableIfEmpty, removeTableKey, removeTopLevelKey,
@@ -209,7 +210,9 @@ const linkCtx = (ctx) => ({
   home: ctx.home, dir: ctx.paths.skills, installs: ctx.installs, supersedes: ctx.supersedes,
   keepSuperseded: keepingSuperseded(ctx.config),
 });
-const agentCtx = (ctx) => ({ dir: ctx.paths.agents, installs: ctx.installs, backupDir: ctx.backupDir });
+const agentCtx = (ctx) => ({
+  dir: ctx.paths.agents, installs: ctx.installs, backupDir: ctx.backupDir, overrides: readRoleSettings(ctx.home).codex,
+});
 
 const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})/;
 const FENCE_CLOSE = /^ {0,3}(`{3,}|~{3,})\s*$/;
@@ -266,6 +269,16 @@ export function splitAgentsMd(text, { legacy, legacyChildren }) {
 
 const skillsStep = (ctx) => record(ctx, (entry) => applyLinks(linkCtx(ctx), entry));
 const agentsStep = (ctx) => record(ctx, (entry) => applyAgents(agentCtx(ctx), entry));
+
+// The codex-agents step alone, for a changed role setting: no CLI call. Returns { status, detail }.
+export async function applyCodexRoleAgents({ home, now = new Date(), lockWaitMs }) {
+  const ctx = {
+    home, id: 'codex', lockWaitMs, installs: userInstalls(home), paths: harnessPaths(home, 'codex'),
+    backupDir: join(backupDirFor(home, now), 'codex'),
+  };
+  const { status, detail } = await step('codex-agents', () => agentsStep(ctx));
+  return { status, detail };
+}
 
 const NEEDS_HUMAN = 'the one-time split needs a human: run triqual sync --harness codex';
 const SPLIT_PROMPT = 'Split ~/.codex/AGENTS.md as shown?';

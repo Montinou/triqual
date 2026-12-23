@@ -1,0 +1,539 @@
+// `matrix run`: one role over models x efforts on the same replay cases. Each attempt of a unit gets a new root, a one-commit
+// clone, the repository's setup, the agent under the sandbox profile and the grade inside the same profile; a graded run is a
+// row of results.jsonl and anything that is not the model's doing is a row of errors.jsonl. Only subscription entries are used.
+// The messages it returns hold counts, ids and names, never case or transcript text. node: built-ins only.
+//
+// Setup, cloning and grading are synchronous, so they block this process while other agents run. Each agent therefore runs
+// under a small launcher process that keeps its own time limit and writes the stream to the transcript file as it arrives,
+// with the token replaced, so that no transcript holds it, also when the run is interrupted.
+import { spawnSync } from 'node:child_process';
+import {
+  accessSync, constants, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir, userInfo } from 'node:os';
+import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  AuthError, ChainExhausted, LIMIT_NOTE, authPath, childEnv, isLimit, loadChain, withChain,
+} from './eval-auth.mjs';
+import { spawnCapture } from './eval-judge.mjs';
+import {
+  agentsJson, claudeArgs, fillPrompt, hasEmptyToken, methodologyPluginDir, modelOk, subscriptionEntries, writeShim,
+} from './eval-matrix-agent.mjs';
+import { caseRole, loadCases, namesLostBrief } from './eval-matrix-cases.mjs';
+import { cloneAt } from './eval-matrix-clone.mjs';
+import { mainCheckout } from './eval-matrix-git.mjs';
+import { gradeRun, gradingEnv } from './eval-matrix-grade.mjs';
+import { gitEnv, loadReplayRepos, replayReposPath, runSetup, sourceRepo } from './eval-matrix-repos.mjs';
+import {
+  appendError, appendResult, doneKeys, parseStream, roleHash, transcriptPath, unitKey,
+} from './eval-matrix-results.mjs';
+import {
+  agentEnv, installDirs, sandboxAvailable, sandboxProfile, sandboxed, unitDirs,
+} from './eval-matrix-sandbox.mjs';
+import { ensureDir } from './eval-paths.mjs';
+import { userInstalls } from './harness-sync.mjs';
+
+export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+// A full model id, never an alias, a date suffix or a `[...]` variant: the run must be checkable against what served it.
+const MODEL_ID = /^claude-[a-z]+-\d{1,2}(-\d{1,2})?$/;
+const ROLE_NAME = /^[a-z]+(-[a-z]+)*$/;
+const RUN_RANGE = /^([1-9]\d{0,2})-([1-9]\d{0,2})$/;
+const TIMEOUT_SECONDS = 2400;
+const PROBE_TIMEOUT_MS = 60_000;
+const GIT_TIMEOUT_MS = 60_000;
+// The launcher's backstop beyond the agent's own limit.
+const LAUNCHER_MARGIN_MS = 600_000;
+// Each try waits up to the store lock's 2 s, so the tries outlast a stale lock (30 s).
+const LOCK_TRIES = 30;
+// The names of a settings `env` entry that would move a run to another credential or endpoint.
+const PROVIDER_SETTING = /^(ANTHROPIC_|CLAUDE_CODE_USE_|CLAUDE_CODE_OAUTH_TOKEN$)/;
+const HERE = dirname(fileURLToPath(import.meta.url));
+
+// Run by node with one JSON argument: starts `argv` as the leader of its own process group with stdin from the file `input`,
+// writes its stdout into the file `output` (0600) one whole line at a time, with the CLAUDE_CODE_OAUTH_TOKEN of its
+// environment replaced, and prints { code, timedOut } or { spawnError }. At `ms`, and again when the
+// leader exits, it stops and then kills what it can prove descends from the agent: Claude Code starts each shell command in
+// a group of its own, so killing the agent's group is not enough. It reads the process table every 200 ms; a process is
+// proven by its parent, or by a group a proven process was in, and stays known by pid and start time after it is
+// reparented. Not covered: a process that lost its parent and left every known group before a reading saw it.
+const LAUNCHER = `
+const { spawn, spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const spec = JSON.parse(process.argv[1]);
+const input = fs.openSync(spec.input, 'r');
+const output = fs.openSync(spec.output, 'w', 0o600);
+fs.fchmodSync(output, 0o600);
+const oauth = process.env.CLAUDE_CODE_OAUTH_TOKEN;
+const write = (text) => fs.writeFileSync(output, oauth ? text.split(oauth).join('[credential removed]') : text);
+const child = spawn(spec.argv[0], spec.argv.slice(1), { detached: true, stdio: [input, 'pipe', 'ignore'] });
+// A token holds no newline, so a whole line holds all of it or none; the unfinished line is kept here.
+let partial = [];
+child.stdout?.setEncoding('utf8').on('data', (chunk) => {
+  const end = chunk.lastIndexOf('\\n') + 1;
+  if (end === 0) { partial.push(chunk); return; }
+  write(partial.join('') + chunk.slice(0, end));
+  partial = [chunk.slice(end)];
+});
+let known = new Map();
+let groups = new Set([child.pid]);
+const table = () => {
+  const r = spawnSync('/bin/ps', ['-A', '-o', 'pid=,ppid=,pgid=,lstart='], { encoding: 'utf8', timeout: 10000, maxBuffer: 16777216 });
+  if (r.status !== 0 || r.error) return null;
+  return r.stdout.split('\\n').map((line) => line.trim().split(/\\s+/)).filter((c) => c.length > 3)
+    .map(([pid, ppid, pgid, ...start]) => ({ pid: Number(pid), ppid: Number(ppid), pgid: Number(pgid), start: start.join(' ') }));
+};
+// The agent's live descendants. This process, its ancestors and their groups are never among them.
+const descendants = () => {
+  const rows = table();
+  if (rows === null) return [];
+  const byPid = new Map(rows.map((r) => [r.pid, r]));
+  const above = new Map();
+  for (let r = byPid.get(process.pid); r && r.pid > 1 && !above.has(r.pid); r = byPid.get(r.ppid)) above.set(r.pid, r.pgid);
+  const aboveGroups = new Set([0, 1, ...above.values()]);
+  const found = new Map();
+  for (let size = -1; size !== found.size;) {
+    size = found.size;
+    for (const r of rows) {
+      if (r.pid <= 1 || above.has(r.pid) || aboveGroups.has(r.pgid)) continue;
+      if ((r.pid === child.pid && r.ppid === process.pid) || known.get(r.pid) === r.start || groups.has(r.pgid)
+        || found.has(r.ppid)) found.set(r.pid, r);
+    }
+  }
+  const live = [...found.values()];
+  known = new Map(live.map((r) => [r.pid, r.start]));
+  groups = new Set(live.map((r) => r.pgid));
+  return live;
+};
+const signal = (pid, name) => { try { process.kill(pid, name); } catch {} };
+// Stopped first, so that nothing forks or loses its parent while the tree is read again.
+const sweep = () => {
+  const stopped = new Set();
+  for (let round = 0; round < 10; round += 1) {
+    const fresh = descendants().filter((r) => !stopped.has(r.pid));
+    if (fresh.length === 0) break;
+    for (const r of fresh) { signal(r.pid, 'SIGSTOP'); stopped.add(r.pid); }
+  }
+  signal(-child.pid, 'SIGKILL');
+  for (const pid of stopped) signal(pid, 'SIGKILL');
+};
+let timedOut = false;
+let sampler;
+let timer;
+if (child.pid) {
+  descendants();
+  sampler = setInterval(descendants, 200);
+  timer = setTimeout(() => { timedOut = true; sweep(); }, spec.ms);
+  for (const name of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(name, () => { sweep(); process.exit(1); });
+}
+const done = (out) => { clearInterval(sampler); clearTimeout(timer); process.stdout.write(JSON.stringify(out)); };
+child.on('error', (err) => done({ spawnError: err.code || 'error' }));
+child.on('exit', (code) => {
+  clearInterval(sampler);
+  clearTimeout(timer);
+  sweep();
+  // What is left in the pipe is read first; a process the sweep missed must not hold it open.
+  let grace;
+  const finish = () => {
+    clearTimeout(grace);
+    child.removeListener('close', finish);
+    child.stdout?.destroy();
+    write(partial.join(''));
+    done({ code, timedOut });
+  };
+  child.on('close', finish);
+  grace = setTimeout(finish, 2000);
+});
+`;
+
+// A failure that ends the whole run; its message is safe to print.
+class Stop extends Error {}
+
+const real = (path) => {
+  try { return realpathSync(path); } catch { return null; }
+};
+const clip = (s) => (String(s).length > 60 ? `${String(s).slice(0, 60)}...` : String(s));
+
+// plugins/roles/agents/<role>.md of the first git top level that holds it: of this command's directory, else of `cwd`.
+function defaultRoleFile(role, cwd) {
+  for (const dir of [HERE, cwd]) {
+    const r = spawnSync('git', ['-C', dir, 'rev-parse', '--show-toplevel'], { env: gitEnv(), encoding: 'utf8', timeout: GIT_TIMEOUT_MS });
+    if (r.status !== 0 || r.error) continue;
+    const file = join(r.stdout.trim(), 'plugins', 'roles', 'agents', `${role}.md`);
+    if (existsSync(file)) return file;
+  }
+  return null;
+}
+
+// Rewrites every file under `dir` with `fill`, as the prompt is.
+function fillFiles(dir, fill) {
+  for (const entry of readdirSync(dir, { recursive: true, withFileTypes: true })) {
+    if (!entry.isFile()) continue;
+    const file = join(entry.parentPath, entry.name);
+    const text = readFileSync(file, 'utf8');
+    const filled = fill(text);
+    if (filled !== text) writeFileSync(file, filled);
+  }
+}
+
+// The real path of `claude` on the caller's PATH, or null.
+function findClaude(env) {
+  for (const entry of (env.PATH ?? '').split(delimiter)) {
+    if (!isAbsolute(entry)) continue;
+    const file = join(entry, 'claude');
+    try {
+      accessSync(file, constants.X_OK);
+      if (statSync(file).isFile()) return realpathSync(file);
+    } catch { /* not here */ }
+  }
+  return null;
+}
+
+// The paths `git status` lists in a clone right after setup (setup's output, not the agent's change), or null.
+function setupPathsOf(clone) {
+  const r = spawnSync('git', ['-C', clone, 'status', '--porcelain', '--untracked-files=all', '--no-renames', '-z'], {
+    env: gitEnv(), encoding: 'utf8', timeout: GIT_TIMEOUT_MS, maxBuffer: 256 * 1024 * 1024,
+  });
+  if (r.status !== 0 || r.error) return null;
+  return r.stdout.split('\0').filter(Boolean).map((line) => line.slice(3));
+}
+
+// The first setting of the clone's own Claude settings files that could replace the subscription, as "<file> <what>" with
+// no value, or null.
+function providerSetting(clone) {
+  for (const name of ['.claude/settings.json', '.claude/settings.local.json']) {
+    let settings;
+    try {
+      settings = JSON.parse(readFileSync(join(clone, name), 'utf8'));
+    } catch (err) {
+      if (err.code === 'ENOENT') continue;
+      return `${name} cannot be read as JSON`;
+    }
+    if (settings?.apiKeyHelper !== undefined) return `${name} sets apiKeyHelper`;
+    const found = Object.keys(settings?.env ?? {}).find((entry) => PROVIDER_SETTING.test(entry));
+    if (found !== undefined) return `${name} sets env.${clip(found)}`;
+  }
+  return null;
+}
+
+// Replaces every occurrence of `credential` in the file, if there is one: the agent can print what it was given.
+function redact(file, credential) {
+  if (!existsSync(file)) return;
+  const text = readFileSync(file, 'utf8');
+  if (text.includes(credential)) writeFileSync(file, text.replaceAll(credential, '[credential removed]'), { mode: 0o600 });
+}
+
+function parseOptions({ role, models, efforts, runs, concurrency }) {
+  if (typeof role !== 'string' || !ROLE_NAME.test(role)) return { error: '--role needs a role name' };
+  const list = (value) => [...new Set((value ?? []).filter(Boolean))];
+  const ids = list(models);
+  const levels = list(efforts);
+  if (ids.length === 0 || !ids.every((id) => MODEL_ID.test(id))) {
+    return { error: '--models needs full model id(s) claude-<family>-<version>, never an alias' };
+  }
+  if (levels.length === 0 || !levels.every((level) => EFFORTS.includes(level))) return { error: `--efforts needs effort level(s): ${EFFORTS.join(', ')}` };
+  const range = RUN_RANGE.exec(runs);
+  const [from, to] = range ? [Number(range[1]), Number(range[2])] : [1, 0];
+  if (from > to) return { error: '--runs needs <from>-<to>, such as 1-3' };
+  if (!Number.isSafeInteger(concurrency) || concurrency < 1) return { error: '--concurrency needs a positive integer' };
+  const combos = ids.flatMap((model) => levels.map((effort) => ({ model, effort })));
+  return { combos, runNumbers: Array.from({ length: to - from + 1 }, (_, i) => from + i) };
+}
+
+// Every unit of the matrix, case by case; the order of the combinations rotates from case to case.
+function unitsOf({ role, hash, cases, combos, runNumbers }) {
+  return cases.flatMap((kase, index) => {
+    const at = index % combos.length;
+    const rotated = [...combos.slice(at), ...combos.slice(0, at)];
+    return runNumbers.flatMap((run) => rotated.map(({ model, effort }) => (
+      { kase, id: { role, roleHash: hash, model, effort, case: kase.id, run } }
+    )));
+  });
+}
+
+const tally = (map, key) => { map[key] = (map[key] ?? 0) + 1; };
+
+export async function runMatrix({
+  role, models, efforts, roleFile, cases: caseIds, runs = '1-1', concurrency = 3, dryRun = false, evals, env = process.env,
+  home, cwd = process.cwd(), spawn = spawnCapture, sandbox = { available: sandboxAvailable, wrap: sandboxed },
+  timeoutSeconds = TIMEOUT_SECONDS,
+}) {
+  const usage = (message) => ({ code: 2, summary: { message } });
+  const refuse = (message) => ({ code: 1, summary: { message } });
+
+  const options = parseOptions({ role, models, efforts, runs, concurrency });
+  if (options.error) return usage(options.error);
+  const file = roleFile === undefined ? defaultRoleFile(role, cwd) : resolve(cwd, roleFile);
+  let roleText;
+  try { roleText = readFileSync(file, 'utf8'); } catch { return usage(`no role file for ${role}: pass --role-file <path>`); }
+
+  const stored = loadCases(evals, { role: caseRole(role) });
+  let cases;
+  let unchecked = 0;
+  if (caseIds === undefined) {
+    const fair = stored.filter((c) => c.fair === true);
+    cases = fair.filter((c) => c.check === 'pass');
+    unchecked = fair.length - cases.length;
+  } else {
+    const unknown = caseIds.filter((id) => !stored.some((c) => c.id === id));
+    if (unknown.length > 0) return usage(`unknown case ${unknown.map(clip).join(', ')}`);
+    cases = stored.filter((c) => caseIds.includes(c.id));
+  }
+  const pluginDir = methodologyPluginDir(home);
+  const lost = cases.filter((c) => namesLostBrief(c.prompt, pluginDir)).map((c) => c.id);
+  cases = cases.filter((c) => !lost.includes(c.id));
+  // What was left out, said with whatever the run returns.
+  const left = [
+    unchecked > 0 && `${unchecked} fair case(s) left out: no passing check`,
+    lost.length > 0 && `not run, a brief the prompt names is not there: case ${lost.join(', ')}`,
+  ].filter(Boolean);
+  if (cases.length === 0) return refuse(left.join('; ') || `no fair case for ${caseRole(role)} in the case store`);
+
+  const hash = roleHash(roleText);
+  const all = unitsOf({ role, hash, cases, ...options });
+  const done = doneKeys(evals);
+  const pending = all.filter((u) => !done.has(unitKey(u.id)));
+  const summary = { units: all.length, done: all.length - pending.length };
+  if (dryRun) {
+    const repos = {};
+    for (const kase of cases) tally(repos, kase.repoName);
+    const noiseFloor = 1 / Math.sqrt(cases.length * options.runNumbers.length);
+    const message = left.join('; ') || undefined;
+    return { code: 0, summary: { ...summary, cases: repos, noiseFloor, message } };
+  }
+
+  let repos;
+  try { repos = loadReplayRepos(replayReposPath(env, home)); } catch (err) { return usage(err.message); }
+
+  // Everything below refuses the run before any clone is made.
+  if (!sandbox.available()) return refuse('the sandbox (sandbox-exec) is not available: nothing runs without it');
+  let chain;
+  try {
+    chain = subscriptionEntries(loadChain(authPath(env, home)));
+    if (hasEmptyToken(chain, home)) return refuse('a credential entry has an empty token');
+  } catch (err) {
+    if (err instanceof AuthError) return refuse(err.message);
+    throw err;
+  }
+  if (chain.length === 0) return refuse('no subscription entry in the credential chain (only CLAUDE_CODE_OAUTH_TOKEN entries that are not paid)');
+  if (pluginDir === null || !existsSync(pluginDir)) return refuse('the methodology plugin is not installed at user scope');
+  const pluginVersion = userInstalls(home).methodology.version;
+  const claudeBin = findClaude(env);
+  if (claudeBin === null) return refuse('claude is not on PATH');
+
+  // The preferences and the files of the account's own home must be closed, whatever HOME says.
+  const accountHome = userInfo().homedir;
+  const sources = new Map(cases.map((kase) => {
+    const entry = Object.hasOwn(repos, kase.repoName) ? repos[kase.repoName] : null;
+    return [kase.id, { entry, source: entry === null ? null : sourceRepo(kase, entry) }];
+  }));
+  const closed = [evals, real(home) === real(accountHome) ? null : home];
+  for (const kase of cases) {
+    const { entry, source } = sources.get(kase.id);
+    for (const repo of [source, kase.repo, entry?.path]) {
+      if (repo && existsSync(repo)) closed.push(repo, mainCheckout(repo));
+    }
+  }
+
+  ensureDir(evals);
+  // Every run's root lies under one fixed parent, which the profile closes: also the roots that other runs hold or left.
+  ensureDir(join(tmpdir(), 'triqual-matrix'));
+  const runsRoot = realpathSync(join(tmpdir(), 'triqual-matrix'));
+  const runRoot = mkdtempSync(join(runsRoot, 'r'));
+  const allowRead = installDirs({ claudeBin, execPath: process.execPath, pluginDir });
+  const denyRead = [...new Set(closed.filter(Boolean).map(real).filter(Boolean))];
+
+  // A new root for one attempt. Its profile file lies outside the unit root, where the sandboxed process cannot rewrite it.
+  const newUnit = () => {
+    const dir = mkdtempSync(join(runRoot, 'u-'));
+    const unit = unitDirs(join(dir, 'unit'));
+    writeShim(unit.bin);
+    const profileFile = join(dir, 'unit.sb');
+    writeFileSync(profileFile, sandboxProfile({ home: accountHome, runRoot: runsRoot, unitRoot: unit.root, allowRead, denyRead }), { mode: 0o600 });
+    return { dir, unit, profileFile };
+  };
+  // What a unit's processes run with; no credential unless `token` is given.
+  const envFor = (unit, token) => agentEnv({ env, unit, token, home: accountHome });
+  const drop = (dir) => {
+    try { rmSync(dir, { recursive: true, force: true }); } catch { /* what a unit left unremovable stays in the temp directory */ }
+  };
+
+  // node, npm and claude must run under the real profile. Returns { claudeVersion } or { failed }.
+  const probe = () => {
+    const box = newUnit();
+    try {
+      let out = '';
+      for (const argv of [['node', '--version'], ['npm', '--version'], [claudeBin, '--version']]) {
+        const [bin, ...args] = sandbox.wrap(argv, { profileFile: box.profileFile });
+        const r = spawnSync(bin, args, { cwd: box.unit.root, env: envFor(box.unit), encoding: 'utf8', timeout: PROBE_TIMEOUT_MS });
+        if (r.status !== 0 || r.error) return { failed: argv[0] === claudeBin ? 'claude' : argv[0] };
+        out = r.stdout.trim().split('\n')[0];
+      }
+      return { claudeVersion: out };
+    } finally {
+      drop(box.dir);
+    }
+  };
+
+  const chained = withChain(chain, (job, entry) => job.attempt(entry));
+  // Which case was not run for which setting, once each.
+  const barred = new Set();
+
+  // The clone, set up, with the case's files and the prompt beside it: { source, base, setupPaths, input }, or null on any failure.
+  const prepare = (kase, unit) => {
+    const { entry, source } = sources.get(kase.id);
+    if (source === null) return null;
+    try {
+      const { base } = cloneAt(source, kase.base, { exclude: entry.exclude ?? [], dir: unit.clone });
+      if (!runSetup(unit.clone, entry, { repo: source, env: gradingEnv(env) }).ok) return null;
+      const setupPaths = setupPathsOf(unit.clone);
+      if (setupPaths === null) return null;
+      const caseDir = join(unit.root, 'case');
+      mkdirSync(caseDir, { recursive: true });
+      const fill = (text) => fillPrompt(text, { work: unit.clone, caseDir, bin: unit.bin });
+      if (existsSync(join(kase.dir, 'files'))) {
+        cpSync(join(kase.dir, 'files'), join(caseDir, 'files'), { recursive: true });
+        fillFiles(join(caseDir, 'files'), fill);
+      }
+      const input = join(unit.tmp, 'prompt.txt');
+      writeFileSync(input, fill(kase.prompt), { mode: 0o600 });
+      return { source, base, setupPaths, input };
+    } catch {
+      return null;
+    }
+  };
+
+  // One start of a unit on one credential entry: { limit } or { outcome | class, modelsSeen, usage, usd, seconds, turns }.
+  async function startUnit({ kase, id }, entry, box) {
+    const none = { modelsSeen: [], usage: null, usd: null, seconds: null, turns: null };
+    const { unit, profileFile } = box;
+    const ready = prepare(kase, unit);
+    if (ready === null) return { ...none, class: 'setup' };
+    // Checked after setup, which can write these files.
+    const setting = providerSetting(unit.clone);
+    if (setting !== null) {
+      barred.add(`case ${id.case}: ${setting}`);
+      return { ...none, class: 'setup' };
+    }
+
+    const output = transcriptPath(evals, id);
+    ensureDir(dirname(output));
+    rmSync(output, { force: true });
+    const agents = agentsJson(roleText, role, id);
+    const argv = sandbox.wrap([claudeBin, ...claudeArgs({ role, agents, model: id.model, effort: id.effort, pluginDir })], { profileFile });
+    const oauth = childEnv(entry, {}, { home }).CLAUDE_CODE_OAUTH_TOKEN;
+    const spec = JSON.stringify({ argv, input: ready.input, output, ms: timeoutSeconds * 1000 });
+    const launched = await spawn(process.execPath, ['-e', LAUNCHER, spec], {
+      env: envFor(unit, oauth), cwd: unit.clone, timeoutMs: timeoutSeconds * 1000 + LAUNCHER_MARGIN_MS,
+    });
+    // Before anything reads the transcript or fails on what the launcher said.
+    redact(output, oauth);
+    let ended;
+    try { ended = JSON.parse(launched.stdout); } catch { throw new Stop('the agent launcher failed'); }
+    if (ended.spawnError) throw new Stop(`the agent could not be started (${ended.spawnError})`);
+
+    let text = '';
+    try { text = readFileSync(output, 'utf8'); } catch { /* no transcript reads as no result */ }
+    const { result, modelsSeen } = parseStream(text);
+    const wrongModel = (used) => !modelOk(used, id.model);
+    if (result === null) {
+      // A time-out with no model seen is a stalled API or network, not the model's doing.
+      if (!ended.timedOut || modelsSeen.length === 0) return { ...none, modelsSeen, class: 'serving' };
+      if (wrongModel(Object.fromEntries(modelsSeen.map((m) => [m, {}])))) return { ...none, modelsSeen, class: 'model-mismatch' };
+      return { ...none, modelsSeen, seconds: timeoutSeconds, outcome: 'timeout' };
+    }
+    if (isLimit(result)) return { limit: true };
+    const figures = {
+      modelsSeen,
+      usage: result.usage ?? null,
+      usd: result.total_cost_usd ?? null,
+      seconds: typeof result.duration_ms === 'number' ? result.duration_ms / 1000 : null,
+      turns: result.num_turns ?? null,
+    };
+    const stop = result.stop_reason;
+    if (result.is_error === true && stop !== 'max_tokens' && stop !== 'refusal') return { ...figures, class: 'serving' };
+    if (wrongModel(result.modelUsage ?? {})) return { ...figures, class: 'model-mismatch' };
+    if (stop === 'max_tokens') return { ...figures, class: 'output-limit' };
+    if (stop === 'refusal') return { ...figures, outcome: 'refusal' };
+
+    let graded;
+    try {
+      graded = gradeRun({
+        repo: ready.source, clone: unit.clone, cloneBase: ready.base, kase: { ...kase, setupPaths: ready.setupPaths },
+        env: envFor(unit), unit, profileFile, wrap: sandbox.wrap,
+      }).outcome;
+    } catch {
+      graded = 'setup-failed';
+    }
+    // `timeout` is the agent's own limit; a test command that passes the grader's limit is a failed one.
+    if (graded === 'timeout') graded = 'tests-failed';
+    return graded === 'setup-failed' ? { ...figures, class: 'setup' } : { ...figures, outcome: graded };
+  }
+
+  // A row is never dropped silently: a held store lock is waited out, and a row that still cannot be written ends the run.
+  const record = (append, row) => {
+    for (let tries = 1; ; tries += 1) {
+      try {
+        append(evals, row);
+        return;
+      } catch (err) {
+        if (!String(err?.message).startsWith('lock timeout')) throw err;
+        if (tries >= LOCK_TRIES) {
+          throw new Stop(`a row was not recorded, the store is locked: case ${row.case}, ${row.model}, ${row.effort}, run ${row.run}`);
+        }
+      }
+    }
+  };
+
+  summary.results = {};
+  summary.errors = {};
+  let claudeVersion;
+
+  async function runUnit(job) {
+    let attempts = 0;
+    const attempt = async (entry) => {
+      attempts += 1;
+      const box = newUnit();
+      try {
+        return await startUnit(job, entry, box);
+      } finally {
+        drop(box.dir);
+      }
+    };
+    const { result, entry } = await chained.run({ attempt });
+    const { outcome, class: errorClass, modelsSeen, usage: used, usd, seconds, turns } = result;
+    const row = {
+      v: 1, at: new Date().toISOString(), role, roleHash: hash, pluginVersion, claudeVersion, model: job.id.model, modelsSeen,
+      effort: job.id.effort, case: job.id.case, run: job.id.run, account: entry.name,
+      ...(errorClass ? { class: errorClass } : { outcome }), usage: used, usd, seconds, turns, attempts,
+    };
+    record(errorClass ? appendError : appendResult, row);
+    tally(errorClass ? summary.errors : summary.results, errorClass ?? outcome);
+  }
+
+  try {
+    const probed = probe();
+    if (probed.failed) return refuse(`${probed.failed} does not run inside the sandbox: nothing was run`);
+    ({ claudeVersion } = probed);
+
+    let next = 0;
+    let failure = null;
+    const worker = async () => {
+      while (failure === null && next < pending.length) {
+        const job = pending[next];
+        next += 1;
+        try { await runUnit(job); } catch (err) { failure ??= err; }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(concurrency, pending.length) }, worker));
+    if (failure instanceof ChainExhausted) summary.message = `${LIMIT_NOTE} (tried: ${failure.tried.join(', ')}); run again to finish`;
+    else if (failure instanceof Stop || failure instanceof AuthError) summary.message = failure.message;
+    else if (failure !== null) summary.message = `a unit failed (${failure?.code ?? failure?.name ?? 'error'})`;
+    const skipped = barred.size > 0 ? `not run, ${[...barred].join('; ')}` : null;
+    summary.message = [summary.message, skipped, ...left].filter(Boolean).join('; ') || undefined;
+    return { code: failure === null ? 0 : 1, summary };
+  } finally {
+    drop(runRoot);
+  }
+}

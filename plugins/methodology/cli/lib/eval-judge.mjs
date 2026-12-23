@@ -1,4 +1,4 @@
-// The session judges of the evals: the judge prompt files (a pinned model), the redaction of what a judge may read,
+// The session judges of the evals: the judge prompt files (a pinned model and effort), the redaction of what a judge may read,
 // the transcript rendering and one judge call. No secret reaches a judge: the rendered text passes through
 // redactSecrets before the cap. node: built-ins only.
 import { spawn as nodeSpawn } from 'node:child_process';
@@ -20,7 +20,8 @@ const JUDGE_TIMEOUT_MS = 600_000;
 // opus, haiku, default, opus[1m]) have not. The model is pinned so a prompt's hash names the judge it was validated with.
 const FULL_MODEL = /^(?=.*\d)(?=.*-)[A-Za-z0-9][A-Za-z0-9._:/-]*$/;
 
-// Reads <id>.md: front matter with `model: <full model id>`, then the prompt body. hash = SHA-256 of the file.
+// Reads <id>.md: front matter with `model: <full model id>` and an optional `effort: <level>`, then the prompt body.
+// hash = SHA-256 of the file.
 export function loadJudgePrompt(file) {
   let text;
   try { text = readFileSync(file, 'utf8'); } catch { throw new JudgePromptError('judge prompt: unreadable'); }
@@ -28,7 +29,8 @@ export function loadJudgePrompt(file) {
   const model = fm && /^model:[ \t]*(\S+)[ \t]*$/m.exec(fm[1])?.[1];
   if (!model) throw new JudgePromptError('judge prompt: front matter needs model: <full model id>');
   if (!FULL_MODEL.test(model)) throw new JudgePromptError('judge prompt: model must be a full model id, not an alias');
-  return { model, body: fm[2], hash: createHash('sha256').update(text).digest('hex') };
+  const effort = /^effort:[ \t]*(\S+)[ \t]*$/m.exec(fm[1])?.[1];
+  return { model, ...(effort ? { effort } : {}), body: fm[2], hash: createHash('sha256').update(text).digest('hex') };
 }
 
 const REDACTED = '[redacted]';
@@ -98,7 +100,7 @@ export function renderForJudge(file) {
 
 const SCHEMA = JSON.stringify({
   type: 'object',
-  properties: { critique: { type: 'string' }, result: { type: 'string', enum: ['pass', 'fail'] } },
+  properties: { critique: { type: 'string' }, result: { type: 'string', enum: ['pass', 'fail', 'unknown'] } },
   required: ['critique', 'result'],
 });
 
@@ -141,7 +143,7 @@ export async function judgeSession({ category, prompt, session, render, spawn = 
   if (transcript.trim() === '') return { error: 'the transcript is unreadable or empty' };
   const input = `${prompt.body.trimEnd()}\n\nFailure category: ${category}\n\n--- session transcript ---\n${transcript}\n`;
   const args = ['-p', '--no-session-persistence', '--model', prompt.model, '--output-format', 'json', '--json-schema', SCHEMA,
-    '--setting-sources', 'project', '--strict-mcp-config', '--tools', ''];
+    '--setting-sources', 'project', '--strict-mcp-config', '--tools', '', ...(prompt.effort ? ['--effort', prompt.effort] : [])];
   let out;
   try { out = await spawn(bin, args, { input, env, cwd }); } catch { return { error: 'the judge could not be started' }; }
   const result = parseResult(String(out?.stdout ?? ''));
@@ -149,8 +151,9 @@ export async function judgeSession({ category, prompt, session, render, spawn = 
   if (isLimit(result)) return { limit: true };
   if (result.is_error === true) return { error: String(result.result ?? '').slice(0, ERROR_CHARS) };
   const so = result.structured_output;
-  if (so !== null && typeof so === 'object' && (so.result === 'pass' || so.result === 'fail') && typeof so.critique === 'string') {
-    return { result: so.result, reason: so.critique };
+  if (so !== null && typeof so === 'object' && typeof so.critique === 'string') {
+    if (so.result === 'pass' || so.result === 'fail') return { result: so.result, reason: so.critique };
+    if (so.result === 'unknown') return { result: 'undecided', reason: 'unknown' };
   }
   return { result: 'undecided', reason: 'no valid structured output' };
 }

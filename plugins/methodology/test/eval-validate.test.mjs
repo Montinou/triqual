@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path';
 import { main } from '../cli/eval-validate.mjs';
 import { main as reviewMain } from '../cli/eval-review.mjs';
 import { FewShotLeak, splitOf, validateCategory } from '../cli/lib/eval-validate.mjs';
+import { loadRulings } from '../cli/lib/eval-taxonomy.mjs';
 
 const CAT = 'stalls';
 const HASH = 'a'.repeat(64);
@@ -18,16 +19,21 @@ function ids(split, n, prefix = 's') {
   return out;
 }
 
-// A validation fixture: `pos` and `neg` are [agree, disagree] counts of judged sessions of the split.
+// The rulings map entry of one session, as loadRulings returns it.
+const ruled = (sessionId, present, source = 'owner') => [`${sessionId}\0${CAT}`, { sessionId, category: CAT, present, source }];
+
+// A validation fixture: `pos` and `neg` are [agree, disagree] counts of judged sessions of the split. Each session is
+// labeled and has an owner ruling of the same truth.
 function build({ split = 'test', pos = [15, 0], neg = [15, 0], undecided = 0, prefix = 's', hash = HASH } = {}) {
   const pool = ids(split, pos[0] + pos[1] + neg[0] + neg[1] + undecided, prefix);
-  const sample = []; const labels = []; const judgments = []; const labelCategories = new Map();
+  const sample = []; const labels = []; const judgments = []; const labelCategories = new Map(); const rulings = new Map();
   let at = 0;
   const add = (positive, judged) => {
     const id = pool[at]; at += 1;
     sample.push({ sessionId: id, stratum: 'random' });
     labels.push({ sessionId: id, label: positive ? 'bad' : 'good' });
     if (positive) labelCategories.set(id, [CAT]);
+    rulings.set(...ruled(id, positive));
     if (judged !== null) judgments.push({ sessionId: id, category: CAT, result: judged, promptHash: hash, model: MODEL, at: '2026-11-16T10:00:00Z' });
   };
   for (let i = 0; i < pos[0]; i += 1) add(true, 'fail');
@@ -35,7 +41,7 @@ function build({ split = 'test', pos = [15, 0], neg = [15, 0], undecided = 0, pr
   for (let i = 0; i < neg[0]; i += 1) add(false, 'pass');
   for (let i = 0; i < neg[1]; i += 1) add(false, 'fail');
   for (let i = 0; i < undecided; i += 1) add(i % 2 === 0, i % 4 === 0 ? 'undecided' : null);
-  return { category: CAT, labels, sample, labelCategories, judgments, promptHash: HASH };
+  return { category: CAT, labels, sample, labelCategories, judgments, rulings, promptHash: HASH };
 }
 
 // ---- splitOf ----
@@ -66,7 +72,7 @@ test('a judge with 14 test positives is unusable', () => {
   assert.equal(r.positives, 14);
   assert.equal(r.negatives, 15);
   assert.equal(r.usable, false);
-  assert.match(r.reason, /positives/);
+  assert.equal(r.reason, 'not enough owner rulings (14 present, 15 absent)');
 });
 
 test('15+15 perfect agreement is usable', () => {
@@ -107,23 +113,75 @@ test('undecided judgments are counted apart and leave the rates alone', () => {
 test('only the requested split is counted', () => {
   const test = build({ split: 'test', pos: [15, 0], neg: [15, 0] });
   const dev = build({ split: 'dev', pos: [0, 15], neg: [0, 15], prefix: 'd' });
-  const merged = { ...test, sample: [...test.sample, ...dev.sample], labels: [...test.labels, ...dev.labels], judgments: [...test.judgments, ...dev.judgments], labelCategories: new Map([...test.labelCategories, ...dev.labelCategories]) };
+  const merged = { ...test, sample: [...test.sample, ...dev.sample], labels: [...test.labels, ...dev.labels], judgments: [...test.judgments, ...dev.judgments], labelCategories: new Map([...test.labelCategories, ...dev.labelCategories]), rulings: new Map([...test.rulings, ...dev.rulings]) };
   assert.deepEqual(validateCategory(merged), validateCategory(test));
   const asDev = validateCategory({ ...merged, split: 'dev' });
   assert.deepEqual([asDev.tp, asDev.fn, asDev.tn, asDev.fp], [0, 15, 0, 15]);
 });
 
-test('a stratified or unlabeled session is never counted', () => {
+test('a stratified or unruled test session is never counted', () => {
   const f = build({ pos: [15, 0], neg: [15, 0] });
   const extra = ids('test', 2, 'x');
   f.sample.push({ sessionId: extra[0], stratum: 'cost' }, { sessionId: extra[1], stratum: 'random' });
-  f.labels.push({ sessionId: extra[0], label: 'bad' }); // extra[1] has no label
+  f.labels.push({ sessionId: extra[0], label: 'bad' }, { sessionId: extra[1], label: 'good' }); // extra[1] has no ruling
   f.labelCategories.set(extra[0], [CAT]);
+  f.rulings.set(...ruled(extra[0], true));
   f.judgments.push(
     { sessionId: extra[0], category: CAT, result: 'pass', promptHash: HASH },
     { sessionId: extra[1], category: CAT, result: 'pass', promptHash: HASH },
   );
   assert.deepEqual(validateCategory(f), validateCategory(build({ pos: [15, 0], neg: [15, 0] })));
+});
+
+test('the test split counts owner rulings only', () => {
+  const f = build({ pos: [20, 0], neg: [20, 0] });
+  f.rulings = new Map(f.sample.map((row) => ruled(row.sessionId, f.labelCategories.has(row.sessionId), 'referee')));
+  const r = validateCategory(f);
+  assert.equal(r.positives, 0);
+  assert.equal(r.negatives, 0);
+  assert.equal(r.undecided, 0);
+  assert.equal(r.usable, false);
+  assert.equal(r.reason, 'not enough owner rulings (0 present, 0 absent)');
+  const none = validateCategory({ ...f, rulings: undefined });
+  assert.equal(none.positives + none.negatives + none.undecided, 0);
+});
+
+test('the truth of a test session is the owner ruling, labeled or not', () => {
+  const f = build({ pos: [15, 0], neg: [15, 0] });
+  const r = validateCategory({ ...f, labels: [], labelCategories: new Map() });
+  assert.deepEqual([r.tp, r.fn, r.tn, r.fp], [15, 0, 15, 0]);
+  assert.equal(r.usable, true);
+  // a ruling that contradicts the label wins over it
+  f.rulings.set(...ruled(f.sample[0].sessionId, false)); // labeled present, judged fail
+  const against = validateCategory(f);
+  assert.deepEqual([against.tp, against.fn, against.tn, against.fp], [14, 0, 15, 1]);
+});
+
+test('cannot tell (present null) is not counted, and dev keeps every label', () => {
+  const f = build({ pos: [15, 0], neg: [15, 0] });
+  const [extra] = ids('test', 1, 'x');
+  f.sample.push({ sessionId: extra, stratum: 'random' });
+  f.labels.push({ sessionId: extra, label: 'bad' });
+  f.labelCategories.set(extra, [CAT]);
+  f.judgments.push({ sessionId: extra, category: CAT, result: 'pass', promptHash: HASH });
+  const before = validateCategory(f);
+  f.rulings.set(...ruled(extra, null));
+  assert.deepEqual(validateCategory(f), before);
+  assert.deepEqual([before.positives, before.negatives, before.undecided], [15, 15, 0]);
+  // the same through the file: a null owner row changes nothing
+  const dir = mkdtempSync(join(tmpdir(), 'cm-evnull-'));
+  try {
+    const file = join(dir, 'rulings.jsonl');
+    const rows = [...build({ pos: [15, 0], neg: [15, 0] }).rulings.values(), { sessionId: extra, category: CAT, present: null, source: 'owner' }];
+    writeFileSync(file, rows.map((r) => `${JSON.stringify(r)}\n`).join(''));
+    assert.deepEqual(validateCategory({ ...f, rulings: loadRulings(file) }), before);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+  const dev = build({ split: 'dev', pos: [3, 1], neg: [4, 2], prefix: 'd' });
+  for (const rulings of [new Map(), new Map(dev.sample.map((row) => ruled(row.sessionId, null)))]) {
+    const r = validateCategory({ ...dev, rulings, split: 'dev' });
+    assert.deepEqual([r.tp, r.fn, r.tn, r.fp], [3, 1, 4, 2]);
+    assert.equal(r.reason, 'positives 4 < 15; negatives 6 < 15');
+  }
 });
 
 test('a prompt citing a test session id is refused', () => {
@@ -151,8 +209,8 @@ function cliFixture(opts = {}) {
   return { base, evals, judges, promptText, env: { HOME: join(base, 'home'), TRIQUAL_EVALS_DIR: evals } };
 }
 
-// Writes the sample, labels, label-categories and judgments of `fixture` (see build) into the evals dir; the judgments
-// carry the prompt hash of the prompt file.
+// Writes the sample, labels, label-categories, rulings and judgments of `fixture` (see build) into the evals dir; the
+// judgments carry the prompt hash of the prompt file.
 async function load(f, parts, hash) {
   const { createHash } = await import('node:crypto');
   const h = hash ?? createHash('sha256').update(f.promptText).digest('hex');
@@ -161,6 +219,7 @@ async function load(f, parts, hash) {
   w('review/sample.jsonl', sample);
   w('review/labels.jsonl', parts.flatMap((p) => p.labels));
   w('label-categories.jsonl', parts.flatMap((p) => [...p.labelCategories].map(([sessionId, categories]) => ({ sessionId, categories }))));
+  w('rulings.jsonl', parts.flatMap((p) => [...p.rulings.values()]));
   w(`judgments/${CAT}.jsonl`, parts.flatMap((p) => p.judgments.map((j) => ({ ...j, promptHash: h }))));
   return h;
 }
@@ -221,27 +280,64 @@ test('validate --split dev prints and writes nothing', async () => {
   } finally { rmSync(f.base, { recursive: true, force: true }); }
 });
 
-test('an unusable judge for lack of positives prints the sample-more line', async () => {
+test('missing owner rulings point to serve --rule, not to sampling', async () => {
   const f = cliFixture();
   try {
-    await load(f, [build({ pos: [5, 0], neg: [15, 0] })]);
+    const parts = build({ pos: [15, 0], neg: [15, 0] });
+    parts.rulings = new Map(parts.sample.map((row) => ruled(row.sessionId, parts.labelCategories.has(row.sessionId), 'referee')));
+    await load(f, [parts]);
     const r = await run(f, ['--category', CAT]);
+    assert.equal(r.code, 0, r.err);
+    assert.match(r.out, /^usable: no \(not enough owner rulings \(0 present, 0 absent\)\)$/m);
+    assert.match(r.out, /^rule test sessions: triqual eval review serve --rule$/m);
+    assert.doesNotMatch(r.out, /review sample --more/);
+  } finally { rmSync(f.base, { recursive: true, force: true }); }
+});
+
+test('with enough owner rulings but too few judgments the reason names the judged counts, not serve --rule', async () => {
+  const f = cliFixture();
+  try {
+    const parts = build({ pos: [20, 0], neg: [20, 0] });
+    parts.judgments = [];
+    await load(f, [parts]);
+    const r = await run(f, ['--category', CAT]);
+    assert.equal(r.code, 0, r.err);
+    assert.match(r.out, /undecided 40$/m);
+    assert.match(r.out, /^usable: no \(positives 0 < 15; negatives 0 < 15\)$/m);
+    assert.doesNotMatch(r.out, /serve --rule/);
+    assert.doesNotMatch(r.out, /review sample --more/);
+    assert.ok(!('rulingsShort' in JSON.parse(readFileSync(join(f.evals, 'validation.json'), 'utf8'))[CAT]));
+    // 15 present and 15 absent are ruled, one of the present is not judged
+    const one = build({ pos: [15, 0], neg: [15, 0] });
+    one.judgments = one.judgments.slice(1);
+    const short = validateCategory(one);
+    assert.equal(short.usable, false);
+    assert.equal(short.reason, 'positives 14 < 15');
+  } finally { rmSync(f.base, { recursive: true, force: true }); }
+});
+
+test('an unusable judge for lack of positives on dev prints the sample-more line', async () => {
+  const f = cliFixture();
+  try {
+    await load(f, [build({ split: 'dev', pos: [5, 0], neg: [15, 0] })]);
+    const r = await run(f, ['--category', CAT, '--split', 'dev']);
     assert.equal(r.code, 0, r.err);
     assert.match(r.out, /usable: no/);
     assert.match(r.out, /^sample \d+ more: triqual eval review sample --more \d+$/m);
     const k = Number(/^sample (\d+) more/m.exec(r.out)[1]);
     assert.ok(k >= 10, `k=${k}`);
-    assert.equal(JSON.parse(readFileSync(join(f.evals, 'validation.json'), 'utf8'))[CAT].usable, false);
+    assert.doesNotMatch(r.out, /serve --rule/);
   } finally { rmSync(f.base, { recursive: true, force: true }); }
 });
 
-test('a usable judge prints no sample-more line', async () => {
+test('a usable judge prints no line asking for more', async () => {
   const f = cliFixture();
   try {
     await load(f, [build({ pos: [15, 0], neg: [15, 0] })]);
     const r = await run(f, ['--category', CAT]);
     assert.match(r.out, /usable: yes/);
     assert.doesNotMatch(r.out, /more:/);
+    assert.doesNotMatch(r.out, /serve --rule/);
   } finally { rmSync(f.base, { recursive: true, force: true }); }
 });
 

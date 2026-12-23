@@ -1,12 +1,13 @@
 // The role-transcript helpers: role dispatches and subagent activity read from Claude Code transcripts (untrusted input: every line is
-// parsed defensively and every agent id is checked before it becomes a path), the files a Bash command writes (through the module's own
-// shell-command word splitting), and the task and plan names of a dispatch. node: built-ins and the eval libraries only.
+// parsed defensively and every agent id is checked before it becomes a path), the shell-command word splitting they and the text rewriting
+// of eval-matrix-text.mjs share, the files a Bash command writes, and the task and plan names of a dispatch. node: built-ins and the eval
+// libraries only.
 import { existsSync, readFileSync } from 'node:fs';
 import { basename, dirname, join, posix } from 'node:path';
 import { mainTranscripts, sessionSignals } from './eval-sessions.mjs';
 import { PRICES, subagentTranscripts } from './eval-plans.mjs';
 
-const ENV_WORD = /^\w+=/;
+export const ENV_WORD = /^\w+=/;
 const DISPATCH_TOOLS = new Set(['Agent', 'Task']);
 const AGENT_ID = /^[0-9a-f]+$/;
 const AGENT_ID_TEXT = /agentId: ([0-9a-f]+)/;
@@ -119,7 +120,7 @@ export function findDispatches(root, role, { since } = {}) {
 
 // What one subagent transcript did: the distinct cwds, the whole successful Reads (no offset, no limit; the line-number
 // prefixes stripped), each Bash command with its cwd and result, the time span of its lines ({ from, to } in ms, null when no line
-// has a timestamp) and the USD estimate of the transcript.
+// has a timestamp), the model of the last non-synthetic assistant message (null when there is none) and the USD estimate of the transcript.
 export function subagentActivity(file) {
   const recs = parseLines(file);
   const { uses, results } = indexTranscript(recs);
@@ -127,25 +128,38 @@ export function subagentActivity(file) {
   for (const rec of recs) if (typeof rec.cwd === 'string' && rec.cwd !== '') cwds.add(rec.cwd);
   const reads = [];
   const bashes = [];
+  // The files the transcript has written so far: a later read of one gives back its own work, never a brief.
+  const written = new Set();
   for (const u of uses) {
     const r = results.get(u.id);
     if (!r) continue;
-    if (u.name === 'Read' && typeof u.input.file_path === 'string' && !r.isError
+    const target = u.input.file_path ?? u.input.notebook_path;
+    if ((u.name === 'Write' || EDIT_TOOLS.has(u.name)) && typeof target === 'string' && !r.isError) {
+      written.add(posix.normalize(target));
+    } else if (u.name === 'Read' && typeof u.input.file_path === 'string' && !r.isError
+      && !written.has(posix.normalize(u.input.file_path))
       && [u.input.offset, u.input.limit].every((v) => v === undefined || v === null)) {
       const content = r.text.split('\n').map((line) => line.replace(LINE_NUMBER, '')).join('\n');
       reads.push({ path: u.input.file_path, content });
     } else if (u.name === 'Bash' && typeof u.input.command === 'string') {
-      bashes.push({ command: u.input.command, ok: !r.isError, output: r.text, cwd: typeof u.cwd === 'string' ? u.cwd : undefined });
+      const ownFiles = [...written];
+      bashes.push({
+        command: u.input.command, ok: !r.isError, output: r.text, cwd: typeof u.cwd === 'string' ? u.cwd : undefined,
+        ...(ownFiles.length > 0 && { ownFiles }),
+      });
+      // A failed command may have written its file too.
+      for (const file of bashWritesOf(u.input.command, u.cwd)) written.add(file);
     }
   }
   const times = recs.map((rec) => (typeof rec.timestamp === 'string' ? Date.parse(rec.timestamp) : NaN)).filter((t) => !Number.isNaN(t));
   const span = times.length === 0 ? null : { from: times.reduce((a, t) => Math.min(a, t)), to: times.reduce((a, t) => Math.max(a, t)) };
-  return { cwds: [...cwds], reads, bashes, span, usd: sessionSignals(file, { prices: PRICES }).usd };
+  const said = recs.findLast((rec) => rec.type === 'assistant' && typeof rec.message?.model === 'string' && rec.message.model !== '<synthetic>');
+  return { cwds: [...cwds], reads, bashes, span, model: said?.message.model ?? null, usd: sessionSignals(file, { prices: PRICES }).usd };
 }
 
 // Splits text at the positions where `at(i)` returns a separator length (> 0) outside single and double quotes. A backslash
 // outside single quotes escapes the next character. The pieces are trimmed and the empty ones dropped.
-function splitOutsideQuotes(text, at) {
+export function splitOutsideQuotes(text, at) {
   const pieces = [];
   let quote = '';
   let from = 0;
@@ -167,7 +181,7 @@ function splitOutsideQuotes(text, at) {
 }
 
 // Separators: && || ; newline | and a background &; a & inside a redirection (2>&1, &>) is not a separator.
-function separatorLength(text, i) {
+export function separatorLength(text, i) {
   const ch = text[i];
   if ((ch === '&' || ch === '|') && text[i + 1] === ch) return 2;
   if (ch === ';' || ch === '\n' || ch === '|') return 1;
@@ -176,7 +190,7 @@ function separatorLength(text, i) {
 }
 
 // The words of a segment with their start offsets; a quoted part stays inside its word, quotes included.
-function words(segment) {
+export function words(segment) {
   const out = [];
   let start = -1;
   let quote = '';
@@ -198,7 +212,7 @@ function words(segment) {
 }
 
 // One shell word without its quotes: a single-quoted word is literal, a double-quoted one keeps \" and \\ unescaped.
-function unquote(raw) {
+export function unquote(raw) {
   if (raw.length >= 2 && raw[0] === "'" && raw.endsWith("'")) return raw.slice(1, -1);
   if (raw.length >= 2 && raw[0] === '"' && raw.endsWith('"')) return raw.slice(1, -1).replace(/\\(["\\])/g, '$1');
   return raw;

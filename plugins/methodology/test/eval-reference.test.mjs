@@ -270,7 +270,7 @@ test('a model error and an answer that is not an object count as errors', async 
   assert.deepEqual(readJsonl(join(fx.evals, 'review', 'reference.jsonl')).rows, []);
 });
 
-test('a session with no transcript file writes no line and counts as an error', async () => {
+test('a session with no transcript file writes no line and counts as gone', async () => {
   const fx = fixture({ sessions: [
     { id: 's1', project: '/home/x/alpha', text: 'Please fix the parser.' },
     { id: 's2', project: '/home/x/beta', text: 'b', missing: true },
@@ -279,8 +279,9 @@ test('a session with no transcript file writes no line and counts as an error', 
   const out = await run(fx, { spawn });
   assert.equal(calls.length, 1);
   assert.equal(out.proposed, 1);
-  assert.equal(out.errors, 1);
-  assert.equal(out.left, 1);
+  assert.equal(out.errors, 0);
+  assert.equal(out.left, 0);
+  assert.equal(out.gone, 1);
   assert.deepEqual(readJsonl(join(fx.evals, 'review', 'reference.jsonl')).rows.map((r) => r.sessionId), ['s1']);
 });
 
@@ -297,13 +298,13 @@ test('a readable transcript with no text is skipped: no call, not an error, not 
   assert.equal(existsSync(join(fx.evals, 'review', 'renders')), false, 'a proposal never writes a render');
 });
 
-test('a transcript that is gone, with no kept render, is an error, is not sent and stays left; a session not in the store is the same', async () => {
+test('a transcript that is gone, with no kept render, is gone: not sent, not an error, not left; a session not in the store is the same', async () => {
   const fx = fixture({ sessions: [{ id: 's1', project: '/home/x/alpha', text: 'a' }, { id: 's2', project: '/home/x/beta', text: 'b', missing: true }] });
   unlinkSync(join(fx.root, '-home-x-s1', 's1.jsonl'));
   const { spawn, calls } = stub();
   const out = await run(fx, { spawn });
   assert.equal(calls.length, 0);
-  assert.deepEqual([out.proposed, out.errors, out.left, out.empty], [0, 2, 2, 0]);
+  assert.deepEqual([out.proposed, out.errors, out.left, out.empty, out.gone], [0, 0, 0, 0, 2]);
 });
 
 test('a session whose transcript was deleted but whose render is kept is proposed from the kept text', async () => {

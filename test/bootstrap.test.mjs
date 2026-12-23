@@ -5,8 +5,9 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, statSync, lstatSyn
 import { tmpdir } from 'node:os';
 import { basename, join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { bootstrap, cliSourceDir, installCli, makeAsk, runSteps, STEPS } from '../bin/bootstrap.mjs';
+import { bootstrap, cliSourceDir, installCli, main, makeAsk, runSteps, STEPS } from '../bin/bootstrap.mjs';
 import { BRAND } from '../plugins/methodology/cli/lib/brand.mjs';
+import { main as rolesMain } from '../plugins/methodology/cli/roles.mjs';
 import { fakeMachine, legacyMachine } from '../plugins/methodology/test/fixtures/migrate-machine.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -102,7 +103,7 @@ async function boot(home, run, extra = {}) {
 
 const byId = (result) => Object.fromEntries(result.steps.map((s) => [s.id, s]));
 
-const STEP_IDS = ['prereqs', 'migrate', 'marketplace', 'install', 'shim', 'rules-gate', 'rules', 'legacy-agents', 'legacy-gate', 'supersedes', 'harnesses', 'language', 'tracking-permission', 'doctor'];
+const STEP_IDS = ['prereqs', 'migrate', 'marketplace', 'install', 'shim', 'rules-gate', 'rules', 'legacy-agents', 'legacy-gate', 'supersedes', 'harnesses', 'role-settings', 'language', 'tracking-permission', 'doctor'];
 
 test('the step ids run in order: prereqs, migrate, marketplace, install, shim, the migration steps, doctor', async () => {
   const home = tempHome();
@@ -1532,6 +1533,153 @@ test("syncHarness receives the installed pluginRoot and ctx's isTTY and confirm"
     assert.ok(agentsMd.includes(marker), agentsMd);
     assert.ok(agentsMd.includes('## Spark subagent routing'));
     assert.ok(!agentsMd.includes('Old rules.'));
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+// ---- Role flags (spec U10): --role-model and --role-effort ----
+
+const DEFAULTS = join(ROOT, 'plugins', 'roles', 'role-defaults.json');
+const ROLE_NAMES = Object.keys(JSON.parse(readFileSync(DEFAULTS, 'utf8')));
+const quiet = { write: () => true };
+
+// harnessHome with role-defaults.json beside the agent files, as a roles install with role settings ships it.
+function rolesHome(options = { codex: false, grok: false }) {
+  const { home } = harnessHome(options);
+  const rolesPath = join(home, '.claude', 'plugins', 'cache', BRAND.marketplace, 'roles', '0.1.0');
+  cpSync(DEFAULTS, join(rolesPath, 'role-defaults.json'));
+  const agent = (role) => readFileSync(join(rolesPath, 'agents', `${role}.md`), 'utf8');
+  return { home, rolesPath, agent };
+}
+
+// Runs main() on a temp home with HOME and PATH pinned there, so nothing it does can reach this machine.
+async function setupMain(home, argv, run = fakeRun().run) {
+  const { HOME, PATH } = process.env;
+  Object.assign(process.env, { HOME: home, PATH: join(home, 'nobin') });
+  const out = [];
+  const err = [];
+  try {
+    const code = await main(argv, {
+      home, cwd: home, run, stdout: { write: (s) => out.push(s) }, stderr: { write: (s) => err.push(s) },
+    });
+    return { code, out: out.join(''), err: err.join('') };
+  } finally {
+    Object.assign(process.env, { HOME, PATH });
+  }
+}
+
+test('the setup flags give the same config and files as roles set', async () => {
+  const setup = rolesHome();
+  const set = rolesHome();
+  try {
+    const r = await setupMain(setup.home, ['--yes', '--role-model', 'tdd-implementer=opus',
+      '--role-effort', 'tdd-implementer=low', '--role-effort', 'hunter=high'], harnessRun().run);
+    assert.equal(r.code, 0, r.out + r.err);
+    assert.match(r.out, /^role-settings: done — /m);
+    const opts = { env: { HOME: set.home }, cwd: set.home, stdout: quiet, stderr: quiet };
+    assert.equal(await rolesMain(['set', 'tdd-implementer', '--model', 'opus', '--effort', 'low'], opts), 0);
+    assert.equal(await rolesMain(['set', 'hunter', '--effort', 'high'], opts), 0);
+    assert.deepEqual(readConfig(setup.home).roles, readConfig(set.home).roles);
+    for (const role of ROLE_NAMES) assert.equal(setup.agent(role), set.agent(role), role);
+    assert.match(setup.agent('tdd-implementer'), /^model: opus$/m);
+    assert.match(setup.agent('hunter'), /^effort: high$/m);
+  } finally {
+    rmSync(setup.home, { recursive: true, force: true });
+    rmSync(set.home, { recursive: true, force: true });
+  }
+});
+
+test('with no role flag the role-settings step is already and writes no setting', async () => {
+  const { home } = rolesHome();
+  try {
+    const steps = byId(await boot(home, harnessRun().run, { argv: ['--yes'] }));
+    assert.equal(steps['role-settings'].status, 'already', steps['role-settings'].detail);
+    assert.equal(existsSync(methodologyConfig(home)), false);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('a malformed flag exits 2 before any step', async () => {
+  const fresh = tempHome();
+  const installed = rolesHome();
+  try {
+    const cases = [
+      [fresh, ['--role-effort', 'hunter=loud'], /loud/],
+      [fresh, ['--role-effort', 'hunter=low', '--role-model'], /--role-model needs <role>=<model>/],
+      [fresh, ['--role-effort', 'hunter'], /--role-effort needs <role>=<level>/],
+      [fresh, ['--role-model', '=opus'], /--role-model needs <role>=<model>/],
+      [fresh, ['--role-effort=hunter=low'], /unknown argument --role-effort=hunter=low/],
+      [fresh, ['--role-model', 'bad role=opus'], /unknown role "bad role"/],
+      // Role names are checked too once roles is installed.
+      [installed.home, ['--role-model', 'huntr=opus'], /unknown role "huntr": use one of /],
+    ];
+    for (const [home, argv, message] of cases) {
+      const { run, calls } = fakeRun();
+      const r = await setupMain(home, ['--yes', ...argv], run);
+      assert.equal(r.code, 2, argv.join(' '));
+      assert.match(r.err, message);
+      assert.deepEqual(calls, [], argv.join(' '));
+      assert.equal(r.out, '', argv.join(' '));
+      assert.equal(existsSync(methodologyConfig(home)), false, argv.join(' '));
+    }
+  } finally {
+    rmSync(fresh, { recursive: true, force: true });
+    rmSync(installed.home, { recursive: true, force: true });
+  }
+});
+
+test('a codex model token exits 2 and names roles set --harness codex', async () => {
+  const home = tempHome();
+  try {
+    const { run, calls } = fakeRun();
+    const r = await setupMain(home, ['--role-model', 'hunter=gpt-6-luna'], run);
+    assert.equal(r.code, 2);
+    assert.match(r.err, /gpt-6-luna/);
+    assert.match(r.err, /triqual roles set --harness codex/);
+    assert.deepEqual(calls, []);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('on a fresh machine the flags apply after install, and an unknown role name fails role-settings, writing nothing', async () => {
+  for (const [flag, status] of [['hunter=opus', 'done'], ['huntr=opus', 'failed']]) {
+    const home = tempHome();
+    try {
+      // Installing roles here is what `claude plugin install` does on a real machine.
+      const rolesPath = join(home, '.claude', 'plugins', 'cache', BRAND.marketplace, 'roles', '0.1.0');
+      const { run } = fakeRun({
+        [installCall('roles')]: () => {
+          cpSync(join(ROOT, 'plugins', 'roles', 'agents'), join(rolesPath, 'agents'), { recursive: true });
+          cpSync(DEFAULTS, join(rolesPath, 'role-defaults.json'));
+          writePlugins(home, 'installed_plugins.json', {
+            version: 2, plugins: { [`roles@${BRAND.marketplace}`]: [{ scope: 'user', installPath: rolesPath, version: '0.1.0' }] },
+          });
+          return { code: 0, stdout: '', stderr: '' };
+        },
+      });
+      const steps = byId(await boot(home, run, { argv: ['--role-model', flag], cwd: home }));
+      assert.equal(steps['role-settings'].status, status, steps['role-settings'].detail);
+      assert.equal(existsSync(methodologyConfig(home)), status === 'done', flag);
+      if (status === 'failed') assert.match(steps['role-settings'].detail, /unknown role "huntr"/);
+      else assert.deepEqual(readConfig(home).roles, { claude: { hunter: { model: 'opus' } } });
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  }
+});
+
+test('the flags never write a codex setting, even when setup sets up codex', async () => {
+  const { home } = rolesHome({ grok: false });
+  try {
+    const steps = byId(await boot(home, harnessRun().run, {
+      argv: ['--yes', '--role-model', 'hunter=opus', '--role-effort', 'hunter=low'], cwd: home,
+    }));
+    assert.equal(steps.harnesses.detail, 'set up codex');
+    assert.equal(steps['role-settings'].status, 'done', steps['role-settings'].detail);
+    assert.deepEqual(readConfig(home).roles, { claude: { hunter: { model: 'opus', effort: 'low' } } });
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

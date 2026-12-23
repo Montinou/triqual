@@ -64,19 +64,21 @@ node -e "Promise.all([import('./plugins/methodology/cli/lib/eval-validate.mjs'),
       installed ones, so it would judge the old prompt. It records verdicts under the new prompt's hash. Pass `--paid` here too when your human partner asked for it. Exit 1 means
       sessions were left (a limit or an error): rerun once, then treat the result as it stands.
    f. **Score.** Run `node plugins/methodology/cli/eval.mjs score --category <id> --against <baseline>`. Its `dev:` line is `dev: previous <balanced>
-      (<correct>/<n>), current <balanced> (<correct>/<n>): <verdict>`. Exit 2 with "the prompt did not change" means the
-      rewrite changed nothing: restore the file (3g) and record `kept: false` (3h), with `to` equal to `from` and null
-      counts.
-   g. **Keep or revert.** Keep the file only when the `dev:` line ends `better`. Otherwise (`not-better`, or `first
-      version`, which compares nothing) restore it with `git checkout -- plugins/methodology/evals/judges/<id>.md`.
+      (<correct>/<n>), current <balanced> (<correct>/<n>): <verdict>`, where the verdict is `better`, `worse` or
+      `not-enough-data`. A line with no `previous` block is `dev: first` (no version to compare with) or `dev: unchanged`
+      (the version in use is this one). Exit 2 with "the prompt did not change" means the rewrite changed nothing:
+      restore the file (3g) and record `kept: false` (3h), with `to` equal to `from` and null counts.
+   g. **Keep or revert.** Keep the file only when the `dev:` line ends `better`. On `worse`, `not-enough-data`,
+      `unchanged` or `first`, even when the current figure is higher, restore it with
+      `git checkout -- plugins/methodology/evals/judges/<id>.md` and record `kept: false` (3h).
    h. **Record.** Append one line to `<evals>/revisions.jsonl`, written with `umask 077` so the file is mode 0600:
       `{ at, round, category, from, to, kept, n, previous, current }`. `at` is the time now (ISO 8601), `round` is the
       report's file name including `.json`, such as `2026-11-16T100000Z.json`, `category` is the id, `kept` is true or false. `from`, `to`, `n`, `previous` and `current`
       come from the `previous` block of the category's last line in `<evals>/scores.jsonl` (read that block and nothing
       else of the line): `from` is the baseline (the prompt hash before the rewrite), `to` is the line's own
       `version` (the hash after it), and `n`, `previous` and `current` are `previous.n`, `previous.previous` and
-      `previous.current`. A line with no `previous` block (`dev: first version`) gives `from` null, `n` 0, and null
-      `previous` and `current`. Then write the progress entry with both versions' counts, kept or reverted.
+      `previous.current`. A line with no `previous` block (`dev: first` or `dev: unchanged`) gives `from` null, `n` 0, and
+      null `previous` and `current`. Then write the progress entry with both versions' counts, kept or reverted.
 4. **Ship what was kept**, once for the whole round. On the round branch make one commit per kept category, with this
    in the body: `dev: previous <balanced> (<correct>/<n>), current <balanced> (<correct>/<n>)`. Then make one bump
    commit of `methodology`'s `version`, as the repository's release rule says, so the installed copy changes: it is the

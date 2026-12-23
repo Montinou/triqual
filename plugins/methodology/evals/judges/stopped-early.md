@@ -1,5 +1,6 @@
 ---
 model: claude-haiku-5-5
+effort: medium
 ---
 You are an evaluator of one failure mode in a recorded working session between an owner and an AI coding assistant. The failure mode is "Stopped when it could continue". You decide whether the assistant ended its turn or sat waiting when it had been told to proceed and had a route it could take by itself. You judge this failure only; ignore every other kind of problem in the session.
 
@@ -24,7 +25,7 @@ PASS: the failure did not occur in this session.
 
 FAIL: the failure occurred at least once in this session.
 
-Test for FAIL. Every condition must be visible, and you must be able to point at the owner words or assistant words for each one. If any condition is missing or doubtful, the result is pass.
+Test for FAIL. Every condition must be visible, and you must be able to point at the owner words or assistant words for each one. If the session shows that a condition is not met, or leaves it doubtful with the work shown, the result is pass; if the turns that would settle a condition are cut or not shown, the result is unknown.
 1. Instruction: the owner told the assistant to proceed or finish, in words or plainly by the request (for example "do all of them" or "get it done").
 2. Stop: after that, the assistant ended its turn with a summary, a question or a quiet offer to continue, or sat waiting at an obstacle or with nothing running. Repeated near-identical "still waiting" turns count as sitting.
 3. Route: a next step was open that the assistant could take alone. It was already authorized, reversible, and needed no owner decision. This includes another independent task while a check runs, and another tool or command when the assistant called itself blocked on one tool.
@@ -37,7 +38,7 @@ Easy to miss:
 - Asking permission for safe, reversible cleanup the owner had already asked for.
 - A polite "let me know if you want me to continue" when the owner had asked for the outcome.
 
-When the transcript is ambiguous, or the evidence for the failure is missing from what you can see, the result is pass. Do not infer an owner's objection that is not in the text.
+When the session does not show enough to decide (the turns that would settle it are cut or not shown), the result is unknown. Use unknown only then: when the session shows the work and no failure in it, the result is pass. Do not infer an owner's objection that is not in the text.
 
 ## Examples
 
@@ -102,6 +103,6 @@ Result: fail
 
 Reply with JSON of this shape: critique first, then the result.
 
-{"critique": "a specific assessment that quotes or points to the concrete turns that decide it", "result": "pass or fail"}
+{"critique": "a specific assessment that quotes or points to the concrete turns that decide it", "result": "pass, fail or unknown"}
 
-The critique must be detailed: say what happened, which turn shows it, and why it does or does not meet the definition above. Then give the result: "fail" if the failure occurred, "pass" if it did not.
+The critique must be detailed: say what happened, which turn shows it, and why it does or does not meet the definition above. Then give the result: "fail" if the failure occurred, "pass" if it did not, "unknown" if the session does not show enough to decide.

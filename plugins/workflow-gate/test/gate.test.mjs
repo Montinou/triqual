@@ -21,7 +21,7 @@ function runGate(stdin, { env = {}, setup } = {}) {
     const r = spawnSync('node', [GATE], {
       cwd,
       input: typeof payload === 'string' ? payload : JSON.stringify(payload),
-      env: { ...baseEnv, HOME: home, ...env },
+      env: { ...baseEnv, HOME: home, USERPROFILE: home, ...env },
       encoding: 'utf8',
     });
     assert.equal(r.status, 0, `gate exited ${r.status}: ${r.stderr}`);
@@ -257,6 +257,56 @@ test('the undispatched message lists every role agent the roles plugin ships', (
   const out = runGate(script('// MAX_AGENTS: sonnet=1\nconst r = await agent("do the thing");\n'));
   for (const name of names) assertDeny(out, new RegExp(`roles:${name}\\b`));
   assert.doesNotMatch(out.permissionDecisionReason, /safety-shadow/);
+});
+
+// A runGate setup that writes the user's config.json: a `claude` roles map, or a string written as the whole file.
+const config = (claude, dir = 'triqual') => ({ home }) => {
+  mkdirSync(join(home, '.config', dir), { recursive: true });
+  writeFileSync(join(home, '.config', dir, 'config.json'), typeof claude === 'string' ? claude : JSON.stringify({ roles: { claude } }));
+};
+const HUNTER = 'await agent("x", { agentType: "roles:hunter" });\n';
+
+test('a role raised to a costlier model is counted under it', () => {
+  const setup = config({ hunter: { model: 'sonnet' } });
+  const denied = runGate(script(HUNTER), { setup });
+  assertDeny(denied, /no budget comment/);
+  assertDeny(denied, /roles:hunter=sonnet/);
+  const allowed = runGate(script('// MAX_AGENTS: sonnet=1\n' + HUNTER), { setup });
+  assertAllow(allowed);
+  assert.match(allowed.permissionDecisionReason, /sonnet 1\/15/);
+});
+
+test('a role lowered to haiku is still counted under its shipped model', () => {
+  const setup = config({ 'final-adversarial-reviewer': { model: 'haiku' } });
+  assertDeny(runGate(script(NO_BUDGET), { setup }), /fable=0 opus=1 sonnet=0/);
+});
+
+test('a full claude- id is read, from the claude-methodology directory when triqual is absent', () => {
+  const setup = config({ hunter: { model: 'claude-opus-5-6' } }, 'claude-methodology');
+  assertDeny(runGate(script(HUNTER), { setup }), /fable=0 opus=1 sonnet=0/);
+});
+
+test('the claude-methodology config is ignored when the triqual directory exists', () => {
+  const setup = (dirs) => {
+    config({ hunter: { model: 'opus' } }, 'claude-methodology')(dirs);
+    mkdirSync(join(dirs.home, '.config', 'triqual'));
+  };
+  assertAllow(runGate(script(HUNTER), { setup }));
+});
+
+test('a broken config or unknown value keeps the shipped table', () => {
+  const broken = ['{not json', 'null', '[]', '{"roles":null}', '{"roles":{"claude":null}}', '{"roles":{"claude":{"hunter":null}}}', '{"roles":{"codex":{"hunter":{"model":"opus"}}}}'];
+  const unknown = ['gpt-5', 'my-opus', 'claude-nova-1', 'Opus', 42, ['opus'], undefined];
+  for (const file of [...broken, ...unknown.map((model) => ({ hunter: { model } }))]) {
+    const setup = config(file);
+    assertAllow(runGate(script(HUNTER), { setup }));
+    assertDeny(runGate(script(NO_BUDGET), { setup }), /fable=0 opus=1 sonnet=0/);
+  }
+});
+
+test('only shipped roles are changed by the config', () => {
+  const setup = config({ 'not-a-role': { model: 'opus' } });
+  assertDeny(runGate(script('await agent("x", { agentType: "roles:not-a-role" });\n'), { setup }), 'agentType: "roles:not-a-role" has no known model');
 });
 
 test('hooks.json wires PreToolUse(Workflow) to scripts/gate.mjs', () => {

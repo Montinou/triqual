@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { TaxonomyError, judgeExcluded, loadLabelCategories, loadTaxonomy } from '../cli/lib/eval-taxonomy.mjs';
+import { TaxonomyError, judgeExcluded, loadLabelCategories, loadRulings, loadTaxonomy } from '../cli/lib/eval-taxonomy.mjs';
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'cm-evtax-'));
 const labels = new Set(['s1', 's2', 's3', 's4']);
@@ -58,6 +58,22 @@ test('loadLabelCategories maps sessionId to ids, skipping malformed lines', () =
   const m = loadLabelCategories(f);
   assert.deepEqual([...m], [['s1', ['loops']], ['s2', []]]);
   assert.equal(loadLabelCategories(join(tmp(), 'none.jsonl')).size, 0);
+});
+
+const rulingsFile = (rows) => { const f = join(tmp(), 'rulings.jsonl'); writeFileSync(f, rows.map((r) => `${JSON.stringify(r)}\n`).join('')); return f; };
+const ruling = (present, source, over = {}) => ({ sessionId: 's1', category: 'cat', present, source, ...over });
+
+test('an owner ruling added after a referee ruling wins', () => {
+  const file = rulingsFile([ruling(true, 'referee'), ruling(false, 'owner')]);
+  assert.equal(loadRulings(file).get('s1\0cat').source, 'owner');
+  assert.equal(loadRulings(file).get('s1\0cat').present, false);
+});
+
+test('between two rulings of the same kind the first line of a key wins', () => {
+  const owners = loadRulings(rulingsFile([ruling(true, 'referee'), ruling(false, 'owner'), ruling(true, 'owner'), ruling(true, 'referee')]));
+  assert.equal(owners.get('s1\0cat').present, false);
+  const referees = loadRulings(rulingsFile([ruling(false, 'referee'), ruling(true, 'referee')]));
+  assert.equal(referees.get('s1\0cat').present, false);
 });
 
 const opts = { home: '/home/x', platform: 'darwin' };

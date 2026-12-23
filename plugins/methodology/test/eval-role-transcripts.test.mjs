@@ -147,6 +147,29 @@ test('subagentActivity gives each bash its cwd and the transcript its time span'
   withTranscripts({ 'b.jsonl': [] }, (root) => assert.equal(subagentActivity(join(root, 'b.jsonl')).span, null));
 });
 
+test('subagentActivity gives the model of the last non-synthetic assistant message, or null', () => {
+  const said = (type, model) => line({ type, timestamp: '2026-11-20T10:00:00Z', cwd: '/w', message: { role: type, model, content: [] } });
+  const lines = [
+    said('assistant', 'claude-opus-5-5'),
+    said('assistant', 'claude-haiku-5-5'),
+    said('assistant', '<synthetic>'),
+    said('assistant', undefined),
+    said('user', 'not-an-assistant-model'),
+  ];
+  withTranscripts({ 'm.jsonl': lines }, (root) => {
+    const file = join(root, 'm.jsonl');
+    assert.equal(subagentActivity(file).model, 'claude-haiku-5-5');
+  });
+  withTranscripts({ 'n.jsonl': [said('assistant', '<synthetic>'), said('user', 'x')] }, (root) => {
+    assert.equal(subagentActivity(join(root, 'n.jsonl')).model, null);
+  });
+});
+
+test('the shell-word helpers are exported for the matrix text rewriting', () => {
+  assert.ok(role.ENV_WORD instanceof RegExp);
+  for (const name of ['separatorLength', 'splitOutsideQuotes', 'unquote', 'words']) assert.equal(typeof role[name], 'function', name);
+});
+
 test('taskOf and planOf', () => {
   assert.equal(taskOf('T7 fix round 1 fixer'), 'T7');
   assert.equal(taskOf('P2 review-fixer'), null);
