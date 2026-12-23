@@ -1,0 +1,496 @@
+import { test, before, after, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import {
+  chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync,
+} from 'node:fs';
+import { tmpdir, userInfo } from 'node:os';
+import { basename, delimiter, dirname, join } from 'node:path';
+import { main } from '../cli/eval-matrix-run.mjs';
+import { pluginId } from '../cli/lib/brand.mjs';
+import { casesDir } from '../cli/lib/eval-matrix-cases.mjs';
+import { readErrors, readResults, roleHash } from '../cli/lib/eval-matrix-results.mjs';
+import { replayReposPath } from '../cli/lib/eval-matrix-repos.mjs';
+import { sandboxAvailable } from '../cli/lib/eval-matrix-sandbox.mjs';
+
+// Invented repository, invented credentials and a fake `claude`. Homes, the evals store, TMPDIR and the git config are all
+// temporary: nothing reads the real store, ~/.claude or ~/.config, and no model is called.
+const root = realpathSync(mkdtempSync(join(tmpdir(), 'cm-matrix-run-')));
+const privateTmp = join(root, 'tmp');
+mkdirSync(privateTmp);
+const savedEnv = { ...process.env };
+const S = 'claude-sonnet-5-6';
+const O = 'claude-opus-5-6';
+const ROLE_TEXT = '---\nname: tdd-implementer\ndescription: "Implements."\nmodel: sonnet\neffort: high\ndisallowedTools: Agent\n---\n\nImplement the brief.\n';
+
+const put = (file, text, mode) => {
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, text);
+  if (mode) chmodSync(file, mode);
+  return file;
+};
+
+const FAKE_CLAUDE = `#!/usr/bin/env node
+const fs = require('node:fs');
+const path = require('node:path');
+const argv = process.argv.slice(2);
+if (argv[0] === '--version') { process.stdout.write('9.9.9 (Claude Code)\\n'); process.exit(0); }
+const arg = (name) => argv[argv.indexOf(name) + 1];
+const model = arg('--model');
+const effort = arg('--effort');
+const oauth = process.env.CLAUDE_CODE_OAUTH_TOKEN ?? null;
+const prompt = fs.readFileSync(0, 'utf8');
+const name = /CASE-NAME:(\\S+)/.exec(prompt)[1];
+const caseDir = /CASE-DIR:(\\S+)/.exec(prompt)[1];
+const plan = JSON.parse(fs.readFileSync(path.join(__dirname, 'plan.json'), 'utf8'));
+const mode = plan.byToken?.[oauth] ?? plan.byCase?.[name] ?? plan.byModel?.[model] ?? 'good';
+const log = (row) => { try { fs.appendFileSync(path.join(__dirname, 'log.jsonl'), JSON.stringify(row) + '\\n'); } catch {} };
+log({
+  argv, prompt, model, effort, case: name, token: oauth, cwd: process.cwd(), env: process.env,
+  caseNote: fs.existsSync(caseDir + '/files/note.txt'), caseJson: fs.existsSync(caseDir + '/case.json'),
+  hasHidden: fs.existsSync('test/b.test.mjs'),
+  shim: fs.readFileSync(path.join(process.env.PATH.split(':')[0], 'triqual'), 'utf8'),
+});
+const emit = (line) => process.stdout.write(JSON.stringify(line) + '\\n');
+const used = mode === 'other-model' ? 'claude-opus-5-5' : model;
+emit({ type: 'system', subtype: 'init' });
+emit({ type: 'assistant', message: { model: used, content: [{ type: 'text', text: 'SECRET-BRIEF-MARKER' }] } });
+const result = (extra = {}) => emit({
+  type: 'result', is_error: false, stop_reason: 'end_turn', result: 'SECRET-BRIEF-MARKER', modelUsage: { [used]: {} },
+  usage: { input_tokens: 10, output_tokens: 5 }, total_cost_usd: 0.5, num_turns: 3, duration_ms: 1500, ...extra,
+});
+const original = () => fs.writeFileSync('src/b.mjs', 'export function mul(a, b) { return a * b; }\\n');
+// What Claude Code's Bash tool does: a command in its own process group. It ends on its own after 15 s.
+const background = () => {
+  const child = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 15000)'], { detached: true, stdio: 'ignore' });
+  child.unref();
+  fs.writeFileSync(path.join(__dirname, 'child.pid'), String(child.pid));
+};
+if (mode === 'child-then-hang') {
+  background();
+  setInterval(() => {}, 100);
+} else if (mode === 'child-then-exit') {
+  background();
+  original();
+  setTimeout(() => result(), 1500);
+} else if (mode === 'hang') {
+  const beat = () => log({ beat: Date.now(), case: name });
+  beat();
+  setInterval(beat, 100);
+} else if (mode === 'limit') {
+  result({ is_error: true, api_error: 'usage_limit_reached', result: "You've hit your limit", modelUsage: {} });
+} else if (mode === 'serving') {
+  result({ is_error: true, result: 'API Error: 529 SECRET-BRIEF-MARKER', modelUsage: {} });
+} else if (mode === 'no-result') {
+  process.exit(1);
+} else if (mode === 'refusal') result({ stop_reason: 'refusal' });
+else if (mode === 'max-tokens') { original(); result({ stop_reason: 'max_tokens' }); }
+else if (mode === 'no-usage') { original(); result({ modelUsage: undefined }); }
+else if (mode === 'nothing') result();
+else { original(); result(); }
+`;
+
+const git = (cwd, ...args) => {
+  const r = spawnSync('git', args, { cwd, encoding: 'utf8', timeout: 60_000 });
+  if (r.status !== 0) throw new Error(`git ${args.join(' ')} failed: ${r.stderr}`);
+  return r.stdout.trim();
+};
+const commitAll = (cwd, message) => {
+  git(cwd, 'add', '-A');
+  git(cwd, '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', message);
+  return git(cwd, 'rev-parse', 'HEAD');
+};
+
+let repo; let base; let original; let fakeDir; let realGit;
+const gitLog = join(root, 'git.log');
+const setupLog = join(root, 'setup.log');
+
+before(() => {
+  const gitHome = join(root, 'git-home');
+  mkdirSync(gitHome);
+  Object.assign(process.env, { HOME: gitHome, XDG_CONFIG_HOME: join(gitHome, 'xdg'), GIT_CONFIG_NOSYSTEM: '1', TMPDIR: privateTmp });
+  delete process.env.NODE_TEST_CONTEXT;
+  realGit = spawnSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
+  // Every git call of the runner goes through this shim, so a test can count the clones that were made.
+  const shimDir = join(root, 'git-shim');
+  put(join(shimDir, 'git'), `#!/bin/sh\necho "$@" >> '${gitLog}'\nexec '${realGit}' "$@"\n`, 0o755);
+  process.env.PATH = `${shimDir}${delimiter}${savedEnv.PATH}`;
+  repo = join(root, 'app');
+  mkdirSync(repo);
+  git(repo, 'init', '-q', '-b', 'main');
+  put(join(repo, 'src/a.mjs'), 'export function add(a, b) { return a + b; }\n');
+  base = commitAll(repo, 'feat: a');
+  put(join(repo, 'src/b.mjs'), 'export function mul(a, b) { return a * b; }\n');
+  put(join(repo, 'test/b.test.mjs'), [
+    "import test from 'node:test';",
+    "import assert from 'node:assert/strict';",
+    "import { mul } from '../src/b.mjs';",
+    "test('mul', () => { assert.equal(mul(2, 3), 6); });",
+    '',
+  ].join('\n'));
+  original = commitAll(repo, 'feat: b');
+  fakeDir = join(root, 'fake-bin');
+  put(join(fakeDir, 'claude'), FAKE_CLAUDE, 0o755);
+});
+
+after(() => {
+  for (const key of Object.keys(process.env)) if (!(key in savedEnv)) delete process.env[key];
+  Object.assign(process.env, savedEnv);
+  rmSync(root, { recursive: true, force: true });
+});
+
+let seq = 0;
+let f;
+
+const addCase = (id, over = {}) => {
+  const dir = join(casesDir(f.evals), id);
+  put(join(dir, 'files', 'note.txt'), 'a case file\n');
+  put(join(dir, 'case.json'), JSON.stringify({
+    v: 1, id, role: 'tdd-implementer', repo, repoName: 'app', base, original, fair: true,
+    prompt: `Implement mul in {{WORK}}. CASE-NAME:${id} CASE-DIR:{{CASE}} SECRET-BRIEF-MARKER`,
+    hiddenTests: ['test/b.test.mjs'], supportFiles: [], testCommand: 'node --test test/b.test.mjs', ...over,
+  }));
+};
+const plan = (p) => put(join(fakeDir, 'plan.json'), JSON.stringify(p));
+const chain = (entries) => put(f.env.TRIQUAL_EVAL_AUTH_FILE, JSON.stringify({ chain: entries }));
+const OAUTH_VAR = 'CLAUDE_CODE_OAUTH_TOKEN';
+const sub = (name) => ({ name, env: { [OAUTH_VAR]: `tok-${name}` } });
+const repos = (entry) => put(replayReposPath(f.env, f.home), JSON.stringify({ app: entry }));
+const SETUP = () => ({ setup: `echo "GIT_DIR=$GIT_DIR OAUTH=$CLAUDE_CODE_OAUTH_TOKEN" >> '${setupLog}'; echo out > setup-output` });
+
+beforeEach(() => {
+  const dir = join(root, `t${seq += 1}`);
+  const home = join(dir, 'home');
+  const pluginDir = join(dir, 'plugin');
+  mkdirSync(pluginDir, { recursive: true });
+  put(join(home, '.claude', 'plugins', 'installed_plugins.json'), JSON.stringify({
+    plugins: { [pluginId(home, 'methodology')]: [{ scope: 'user', installPath: pluginDir, version: '7.7.7' }] },
+  }));
+  f = {
+    dir,
+    home,
+    pluginDir,
+    evals: join(dir, 'evals'),
+    roleFile: put(join(dir, 'role.md'), ROLE_TEXT),
+    wraps: [],
+    env: {
+      HOME: home,
+      XDG_CONFIG_HOME: join(home, '.config'),
+      PATH: `${fakeDir}${delimiter}${process.env.PATH}`,
+      TRIQUAL_EVALS_DIR: join(dir, 'evals'),
+      TRIQUAL_EVAL_AUTH_FILE: join(dir, 'auth.json'),
+      GH_TOKEN: 'fake-gh',
+      ANTHROPIC_API_KEY: 'fake-key',
+      GIT_DIR: join(dir, 'nowhere'),
+    },
+  };
+  chain([{ name: 'api', paid: true, env: { ANTHROPIC_API_KEY: 'paid-key' } }, sub('pro'), sub('work')]);
+  repos(SETUP());
+  plan({});
+  addCase('case-a');
+  addCase('case-b');
+  for (const file of [gitLog, setupLog, join(fakeDir, 'log.jsonl'), join(fakeDir, 'child.pid')]) rmSync(file, { force: true });
+});
+
+const fakeSandbox = (over = {}) => ({
+  available: () => true,
+  wrap: (argv, { profileFile }) => {
+    f.wraps.push({ argv, profileFile, profile: readFileSync(profileFile, 'utf8') });
+    return argv;
+  },
+  ...over,
+});
+
+const sink = () => {
+  const s = { text: '', write(chunk) { s.text += chunk; return true; } };
+  return s;
+};
+
+const run = async (flags = {}, deps = {}) => {
+  const all = { role: 'tdd-implementer', models: `${S},${O}`, efforts: 'low,high', 'role-file': f.roleFile, ...flags };
+  const argv = Object.entries(all).flatMap(([k, v]) => {
+    if (v === undefined) return [];
+    return v === true ? [`--${k}`] : [`--${k}`, String(v)];
+  });
+  const stdout = sink();
+  const stderr = sink();
+  const code = await main(argv, { env: f.env, cwd: f.dir, stdout, stderr, sandbox: fakeSandbox(), ...deps });
+  return { code, out: stdout.text + stderr.text, stdout: stdout.text, stderr: stderr.text };
+};
+
+const lines = (file) => (existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter(Boolean) : []);
+const claudeLog = () => lines(join(fakeDir, 'log.jsonl')).map((l) => JSON.parse(l));
+const calls = () => claudeLog().filter((r) => r.argv);
+const clonesMade = () => lines(gitLog).filter((l) => l.includes('checkout -q --detach')).length;
+const transcripts = () => {
+  const dir = join(f.evals, 'matrix', 'transcripts');
+  return existsSync(dir) ? readdirSync(dir).map((name) => join(dir, name)) : [];
+};
+const one = { models: S, efforts: 'low', cases: 'case-a' };
+
+test('2 models x 2 efforts x 2 cases write 8 rows and 8 transcripts, and a rerun writes 0', async () => {
+  const first = await run();
+  assert.equal(first.code, 0, first.out);
+  const rows = readResults(f.evals);
+  assert.equal(rows.length, 8);
+  assert.equal(transcripts().length, 8);
+  assert.equal(clonesMade(), 8);
+  for (const file of transcripts()) assert.equal(statSync(file).mode & 0o777, 0o600);
+  const { at, ...row } = rows.find((r) => r.model === S && r.effort === 'low' && r.case === 'case-a');
+  assert.ok(!Number.isNaN(Date.parse(at)));
+  assert.deepEqual(row, {
+    v: 1, role: 'tdd-implementer', roleHash: roleHash(ROLE_TEXT), pluginVersion: '7.7.7', claudeVersion: '9.9.9 (Claude Code)',
+    model: S, modelsSeen: [S], effort: 'low', case: 'case-a', run: 1, account: 'pro', outcome: 'pass',
+    usage: { input_tokens: 10, output_tokens: 5 }, usd: 0.5, seconds: 1.5, turns: 3, attempts: 1,
+  });
+  assert.equal(readErrors(f.evals).length, 0);
+  // fresh units, removed afterwards, and clones beside no other clone
+  assert.equal(new Set(calls().map((c) => c.cwd)).size, 8);
+  assert.deepEqual(readdirSync(privateTmp), []);
+  const c = calls()[0];
+  assert.deepEqual([c.caseNote, c.caseJson, c.hasHidden], [true, false, false]);
+  assert.match(c.shim, /triqual disabled/);
+  assert.equal(c.argv[c.argv.indexOf('--plugin-dir') + 1], f.pluginDir);
+  assert.equal(c.env.CLAUDE_CODE_OAUTH_TOKEN, 'tok-pro');
+  for (const key of ['GH_TOKEN', 'ANTHROPIC_API_KEY', 'GIT_DIR', 'TRIQUAL_EVALS_DIR']) assert.equal(key in c.env, false, key);
+  assert.deepEqual(lines(setupLog), Array(8).fill('GIT_DIR= OAUTH='));
+  // claude is launched by its absolute path
+  assert.ok(f.wraps.some((w) => w.argv[0] === realpathSync(join(fakeDir, 'claude')) && w.argv[1] === '-p'));
+
+  rmSync(join(fakeDir, 'log.jsonl'), { force: true });
+  const second = await run();
+  assert.equal(second.code, 0, second.out);
+  assert.equal(readResults(f.evals).length, 8);
+  assert.equal(calls().length, 0);
+  assert.match(second.stdout, /already done 8/);
+});
+
+test('--runs adds the runs of the range', async () => {
+  assert.equal((await run({ ...one, runs: '2-3' })).code, 0);
+  assert.deepEqual(readResults(f.evals).map((r) => r.run).sort(), [2, 3]);
+});
+
+test('another model is an error with modelsSeen, not a result, and a rerun tries it again', async () => {
+  plan({ byCase: { 'case-a': 'other-model', 'case-b': 'no-usage' } });
+  const flags = { models: S, efforts: 'low' };
+  assert.equal((await run(flags)).code, 0);
+  assert.equal(readResults(f.evals).length, 0);
+  const errors = readErrors(f.evals).sort((a, b) => a.case.localeCompare(b.case));
+  assert.deepEqual(errors.map((e) => [e.case, e.class, e.modelsSeen]), [
+    ['case-a', 'model-mismatch', ['claude-opus-5-5']], ['case-b', 'model-mismatch', [S]],
+  ]);
+  plan({});
+  assert.equal((await run(flags)).code, 0);
+  assert.equal(readResults(f.evals).length, 2);
+});
+
+test('a timeout and a refusal are results with their own outcome', async () => {
+  plan({ byCase: { 'case-a': 'hang', 'case-b': 'refusal' } });
+  const r = await run({ models: S, efforts: 'low' }, { timeoutSeconds: 2 });
+  assert.equal(r.code, 0, r.out);
+  const rows = readResults(f.evals).sort((a, b) => a.case.localeCompare(b.case));
+  assert.deepEqual(rows.map((x) => [x.case, x.outcome, x.usd, x.turns, x.seconds]), [
+    ['case-a', 'timeout', null, null, 2], ['case-b', 'refusal', 0.5, 3, 1.5],
+  ]);
+  assert.equal(rows[0].usage, null);
+});
+
+test('the grade decides pass, tests-failed and no-change, setup output is not a change', async () => {
+  plan({ byCase: { 'case-a': 'nothing' } });
+  addCase('case-b', { testCommand: 'false' });
+  assert.equal((await run({ models: S, efforts: 'low' })).code, 0);
+  const rows = readResults(f.evals).sort((a, b) => a.case.localeCompare(b.case));
+  assert.deepEqual(rows.map((r) => r.outcome), ['no-change', 'tests-failed']);
+});
+
+test('max_tokens, a serving error and a failed setup go to errors.jsonl', async () => {
+  plan({ byCase: { 'case-a': 'max-tokens', 'case-b': 'serving', 'case-c': 'no-result' } });
+  addCase('case-c');
+  addCase('case-d', { repoName: 'unlisted' });
+  addCase('case-e', { original: 'f'.repeat(40) });
+  addCase('case-f', { prompt: undefined });
+  const r = await run({ models: S, efforts: 'low' });
+  assert.equal(r.code, 0, r.out);
+  assert.equal(readResults(f.evals).length, 0);
+  assert.deepEqual(readErrors(f.evals).map((e) => `${e.case} ${e.class}`).sort(), [
+    'case-a output-limit', 'case-b serving', 'case-c serving', 'case-d setup', 'case-e setup', 'case-f setup',
+  ]);
+  assert.equal(calls().length, 3);
+
+  rmSync(join(f.evals, 'matrix'), { recursive: true, force: true });
+  rmSync(join(fakeDir, 'log.jsonl'), { force: true });
+  repos({ setup: 'false' });
+  assert.equal((await run(one)).code, 0);
+  assert.deepEqual(readErrors(f.evals).map((e) => e.class), ['setup']);
+  assert.equal(calls().length, 0);
+});
+
+test('a limit moves to the next entry; all limited exits 1', async () => {
+  plan({ byToken: { 'tok-pro': 'limit' } });
+  const flags = { models: S, efforts: 'low', concurrency: 1 };
+  assert.equal((await run(flags)).code, 0);
+  assert.deepEqual(readResults(f.evals).map((r) => [r.account, r.attempts, r.outcome]), [['work', 2, 'pass'], ['work', 1, 'pass']]);
+  assert.equal(calls().filter((c) => c.token === 'tok-pro').length, 1);
+  assert.equal(new Set(calls().map((c) => c.cwd)).size, 3);
+
+  rmSync(join(f.evals, 'matrix'), { recursive: true, force: true });
+  plan({ byToken: { 'tok-pro': 'limit', 'tok-work': 'limit' } });
+  const r = await run(flags);
+  assert.equal(r.code, 1);
+  assert.match(r.stderr, /usage limit.*pro, work/);
+  assert.equal(readResults(f.evals).length, 0);
+  assert.equal(readErrors(f.evals).length, 0);
+});
+
+test('no usable subscription entry, no sandbox or an alias is refused before any clone', async () => {
+  const refused = async (flags, deps, code, pattern) => {
+    const r = await run(flags, deps);
+    assert.equal(r.code, code, r.out);
+    assert.match(r.stderr, pattern);
+  };
+  await refused({ models: 'sonnet' }, {}, 2, /full model id/);
+  await refused({ models: 'claude-sonnet' }, {}, 2, /full model id/);
+  await refused({ efforts: 'huge' }, {}, 2, /effort/);
+  await refused({ paid: true }, {}, 2, /unknown argument/);
+  await refused({ runs: '2-1' }, {}, 2, /--runs/);
+  await refused({ concurrency: '0' }, {}, 2, /--concurrency/);
+  await refused({ cases: 'nope' }, {}, 2, /unknown case nope/);
+  await refused({}, { sandbox: fakeSandbox({ available: () => false }) }, 1, /sandbox/);
+  chain([{ name: 'api', paid: true, env: { ANTHROPIC_API_KEY: 'paid-key' } }, { name: 'key', env: { ANTHROPIC_API_KEY: 'k' } }]);
+  await refused({}, {}, 1, /subscription/);
+  rmSync(f.env.TRIQUAL_EVAL_AUTH_FILE);
+  await refused({}, {}, 1, /subscription/);
+  chain([{ name: 'pro', env: { CLAUDE_CODE_OAUTH_TOKEN: { file: join(f.dir, 'absent') } } }]);
+  await refused({}, {}, 1, /pro: CLAUDE_CODE_OAUTH_TOKEN/);
+  chain([sub('pro')]);
+  rmSync(join(f.home, '.claude'), { recursive: true });
+  await refused({}, {}, 1, /methodology plugin/);
+  assert.equal(clonesMade(), 0);
+  assert.equal(calls().length, 0);
+});
+
+test('node or npm failing under the profile is exit 1 with no clone', async () => {
+  for (const tool of ['node', 'npm']) {
+    const wrap = (argv) => (argv[0] === tool ? ['/usr/bin/false'] : argv);
+    const r = await run({}, { sandbox: fakeSandbox({ wrap }) });
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.stderr, new RegExp(`${tool} does not run inside the sandbox`));
+  }
+  assert.equal(clonesMade(), 0);
+  assert.equal(calls().length, 0);
+});
+
+test('grading runs through the sandbox without the credential', async () => {
+  const seen = join(f.dir, 'grade-env.json');
+  addCase('case-a', { testCommand: `node -e 'require("fs").writeFileSync("${seen}", JSON.stringify(process.env))' && node --test test/b.test.mjs` });
+  assert.equal((await run(one)).code, 0);
+  assert.equal(readResults(f.evals)[0].outcome, 'pass');
+  const env = JSON.parse(readFileSync(seen, 'utf8'));
+  for (const key of ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY', 'GH_TOKEN', 'GIT_DIR']) assert.equal(key in env, false, key);
+  assert.equal(env.PATH.split(delimiter)[0], join(dirname(env.HOME), 'bin'));
+  const shell = f.wraps.find((w) => w.argv[0] === '/bin/sh');
+  const agent = f.wraps.find((w) => w.argv[1] === '-p');
+  assert.ok(shell && f.wraps.some((w) => w.argv[0] === 'git'));
+  assert.equal(shell.profileFile, agent.profileFile);
+  // the profile file is outside the unit root; the account's home, the evals store and the source repository are closed
+  assert.equal(dirname(env.HOME), join(dirname(agent.profileFile), 'unit'));
+  for (const path of [userInfo().homedir, f.evals, repo, f.home]) {
+    assert.ok(agent.profile.includes(JSON.stringify(realpathSync(existsSync(path) ? path : dirname(path)))), basename(path));
+  }
+});
+
+test('the order of combinations rotates from case to case', async () => {
+  addCase('case-c');
+  assert.equal((await run({ concurrency: 1 })).code, 0);
+  const order = (name) => calls().filter((c) => c.case === name).map((c) => `${c.model} ${c.effort}`);
+  const combos = [`${S} low`, `${S} high`, `${O} low`, `${O} high`];
+  assert.deepEqual(order('case-a'), combos);
+  assert.deepEqual(order('case-b'), [...combos.slice(1), combos[0]]);
+  assert.deepEqual(order('case-c'), [...combos.slice(2), ...combos.slice(0, 2)]);
+});
+
+test('dry-run prints units, cases per repository and the noise floor, and starts nothing', async () => {
+  addCase('case-c', { repoName: 'other' });
+  addCase('case-d', { fair: false });
+  addCase('case-e', { fair: undefined });
+  rmSync(f.env.TRIQUAL_EVAL_AUTH_FILE);
+  const r = await run({ 'dry-run': true, runs: '1-3' }, { sandbox: fakeSandbox({ available: () => false }) });
+  assert.equal(r.code, 0, r.out);
+  assert.equal(r.stdout, 'units 36, already done 0\ncases app 2\ncases other 1\nnoise floor 0.333\n');
+  assert.equal(clonesMade(), 0);
+  assert.equal(calls().length, 0);
+  assert.equal(existsSync(join(f.evals, 'matrix')), false);
+});
+
+test('complex-implementer uses the tdd-implementer cases, and the role file defaults to the checkout', async () => {
+  const r = await run({ role: 'complex-implementer', 'role-file': undefined, 'dry-run': true });
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.stdout, /units 8,/);
+  const none = await run({ role: 'no-such-role', 'role-file': undefined, 'dry-run': true });
+  assert.equal(none.code, 2);
+  assert.match(none.stderr, /--role-file/);
+});
+
+test('output holds counts and ids only', async () => {
+  plan({ byCase: { 'case-b': 'serving' } });
+  const r = await run({ models: S, efforts: 'low' });
+  assert.equal(r.code, 0);
+  assert.doesNotMatch(r.out, /SECRET-BRIEF-MARKER|tok-pro|feat: /);
+  assert.equal(r.stdout, 'units 2: run 2, already done 0\nresults pass 1\nerrors serving 1\n');
+});
+
+test('an agent keeps its time limit while another unit is graded', async () => {
+  // grading is synchronous: case-a's test command blocks the runner for longer than case-b's agent may run
+  addCase('case-a', { testCommand: 'sleep 6 && node --test test/b.test.mjs' });
+  plan({ byCase: { 'case-b': 'hang' } });
+  const r = await run({ models: S, efforts: 'low', concurrency: 2 }, { timeoutSeconds: 2 });
+  assert.equal(r.code, 0, r.out);
+  const beats = claudeLog().filter((x) => x.beat).map((x) => x.beat);
+  assert.ok(beats.at(-1) - beats[0] < 4000, `ran ${beats.at(-1) - beats[0]} ms`);
+  assert.deepEqual(readResults(f.evals).map((x) => x.outcome).sort(), ['pass', 'timeout']);
+});
+
+const alive = (pid) => {
+  try { process.kill(pid, 0); return true; } catch { return false; }
+};
+const gone = async (pid) => {
+  for (let i = 0; i < 20 && alive(pid); i += 1) await new Promise((r) => setTimeout(r, 100));
+  return !alive(pid);
+};
+const childPid = () => Number(readFileSync(join(fakeDir, 'child.pid'), 'utf8'));
+
+test('the time limit also ends a detached child of the agent', async () => {
+  plan({ byCase: { 'case-a': 'child-then-hang' } });
+  const r = await run(one, { timeoutSeconds: 2 });
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(readResults(f.evals).map((x) => x.outcome), ['timeout']);
+  assert.equal(await gone(childPid()), true, 'the detached child outlived the time limit');
+});
+
+test('a detached child of an agent that exits is ended before the grade', async () => {
+  // the test command passes only when the child is already gone while the grade runs
+  const pidFile = join(fakeDir, 'child.pid');
+  addCase('case-a', { testCommand: `! kill -0 "$(cat '${pidFile}')" 2>/dev/null && node --test test/b.test.mjs` });
+  plan({ byCase: { 'case-a': 'child-then-exit' } });
+  const r = await run(one);
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(readResults(f.evals).map((x) => x.outcome), ['pass']);
+  assert.equal(await gone(childPid()), true, 'the detached child outlived the agent');
+});
+
+test('a row is not lost while the store lock is held', async () => {
+  const lock = put(join(f.evals, 'matrix', 'results.jsonl.lock'), 'another run\n');
+  const release = spawn(process.execPath, ['-e', 'setTimeout(() => require("fs").unlinkSync(process.argv[1]), 5000)', lock], { stdio: 'ignore' });
+  const r = await run(one);
+  release.kill();
+  assert.equal(r.code, 0, r.out);
+  assert.equal(readResults(f.evals).length, 1);
+});
+
+test('the real sandbox runs a unit end to end', { skip: !sandboxAvailable() }, async () => {
+  const r = await run(one, { sandbox: undefined });
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(readResults(f.evals).map((x) => [x.outcome, x.modelsSeen]), [['pass', [S]]]);
+  assert.equal(transcripts().length, 1);
+  assert.match(readFileSync(transcripts()[0], 'utf8'), /"type":"result"/);
+});

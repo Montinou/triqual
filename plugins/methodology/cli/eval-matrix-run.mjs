@@ -1,0 +1,92 @@
+// `triqual eval matrix run`: runs one role over models x efforts on the replay cases (cli/lib/eval-matrix-run.mjs) and prints
+// counts and ids only. Exit codes: 0 every unit was recorded (or --help, --dry-run); 1 refused, a usage limit on every entry or
+// a failed run; 2 usage. node: built-ins only. main() is exported for tests and runs only when this file is the entry point.
+import { realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { pathToFileURL } from 'node:url';
+import { runMatrix } from './lib/eval-matrix-run.mjs';
+import { evalsDir } from './lib/eval-paths.mjs';
+
+export const SUMMARY = 'run a role over models x efforts on the replay cases (matrix run)';
+
+const USAGE = [
+  'usage:',
+  '  triqual eval matrix run --role <R> --models <id,...> --efforts <level,...> [--role-file <path>] [--cases <id,...>]',
+  '                          [--runs <from-to>] [--concurrency <c>] [--dry-run]',
+  '      Runs role <R> on each replay case for every model and effort, sandboxed (macOS sandbox-exec), and grades it with the',
+  '      hidden tests. A graded run is a line of <evals dir>/matrix/results.jsonl; setup failures, serving errors, another model',
+  '      and output cut at the token limit go to errors.jsonl and are tried again on a rerun. Recorded units are skipped.',
+  '      A model is a full id (claude-<family>-<version>), never an alias. Efforts: low, medium, high, xhigh, max.',
+  '      --role-file defaults to plugins/roles/agents/<R>.md of the checkout; --cases to every fair case; --runs to 1-1;',
+  '      --concurrency to 3. --dry-run prints the units, the cases per repository and the noise floor, and starts nothing.',
+  '      Only subscription entries of the credential chain are used; there is no paid option.',
+  '  triqual eval matrix run --help',
+  '',
+].join('\n');
+
+const FLAGS = ['role', 'models', 'efforts', 'role-file', 'cases', 'runs', 'concurrency'];
+const clip = (s) => (s.length > 40 ? `${s.slice(0, 40)}...` : s);
+
+function parseArgs(argv) {
+  const opts = { dryRun: false };
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--dry-run') { opts.dryRun = true; continue; }
+    const m = /^--([a-z-]+)(?:=(.*))?$/s.exec(arg);
+    if (!m || !FLAGS.includes(m[1])) return { error: `unknown argument ${clip(arg)}` };
+    const value = m[2] ?? argv[++i];
+    if (value === undefined || value === '' || (m[2] === undefined && value.startsWith('--'))) return { error: `--${m[1]} needs a value` };
+    opts[m[1]] = value;
+  }
+  return { opts };
+}
+
+const counts = (map) => Object.keys(map).sort().map((k) => `${k} ${map[k]}`).join(', ') || 'none';
+
+function report(summary) {
+  if (summary.cases) {
+    const cases = Object.keys(summary.cases).sort().map((repo) => `cases ${repo} ${summary.cases[repo]}\n`).join('');
+    return `units ${summary.units}, already done ${summary.done}\n${cases}noise floor ${summary.noiseFloor.toFixed(3)}\n`;
+  }
+  if (!summary.results) return '';
+  const recorded = [summary.results, summary.errors].flatMap(Object.values).reduce((a, b) => a + b, 0);
+  return `units ${summary.units}: run ${recorded}, already done ${summary.done}\nresults ${counts(summary.results)}\nerrors ${counts(summary.errors)}\n`;
+}
+
+export async function main(argv, {
+  env = process.env, stdout = process.stdout, stderr = process.stderr, cwd = process.cwd(), spawn, sandbox, timeoutSeconds,
+} = {}) {
+  if (argv.includes('--help') || argv.includes('-h')) { stdout.write(USAGE); return 0; }
+  const usage = (message) => { stderr.write(`triqual eval matrix run: ${message}\n${USAGE}`); return 2; };
+  const { opts, error } = parseArgs(argv);
+  if (error) return usage(error);
+  for (const flag of ['role', 'models', 'efforts']) if (opts[flag] === undefined) return usage(`--${flag} is needed`);
+
+  const home = env.HOME || homedir();
+  const list = (value) => value?.split(',').map((s) => s.trim()).filter(Boolean);
+  const { code, summary } = await runMatrix({
+    role: opts.role,
+    models: list(opts.models),
+    efforts: list(opts.efforts),
+    roleFile: opts['role-file'],
+    cases: list(opts.cases),
+    runs: opts.runs,
+    concurrency: opts.concurrency === undefined ? undefined : Number(opts.concurrency),
+    dryRun: opts.dryRun,
+    evals: evalsDir(env, home),
+    env,
+    home,
+    cwd,
+    spawn,
+    sandbox,
+    timeoutSeconds,
+  });
+  if (code === 2) return usage(summary.message);
+  stdout.write(report(summary));
+  if (summary.message) stderr.write(`triqual eval matrix run: ${summary.message}\n`);
+  return code;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
+  process.exitCode = await main(process.argv.slice(2));
+}
