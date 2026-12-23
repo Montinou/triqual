@@ -22,7 +22,7 @@ import { SESSION_ARMS_FILE } from './lib/eval-arms.mjs';
 import { appendPrivate } from './lib/eval-ask.mjs';
 import { loadExperiments, validateExperiments } from './lib/eval-experiments.mjs';
 import { ensureDir, evalsDir, experimentsPath, transcriptsRoot } from './lib/eval-paths.mjs';
-import { buildRows, loadSnapshot, replayRows, roleRows, sessionUnits, skillUnits } from './lib/eval-report.mjs';
+import { buildRows, familyIds, loadSnapshot, replayRows, roleRows, sessionUnits, skillUnits } from './lib/eval-report.mjs';
 import { readJsonl } from './lib/eval-store.mjs';
 import { loadRoleRecords, taskSnapshots } from './lib/eval-tasks.mjs';
 import { storePath, withStoreLock } from './lib/role-eval.mjs';
@@ -101,6 +101,7 @@ function textOf(e, experiment) {
   for (const r of e.rows) {
     lines.push(`  ${r.arm}${r.control ? ' (control)' : ''}  n ${r.n}  excluded: contaminated ${r.excluded.contaminated}, undecided ${r.excluded.undecided}`);
     lines.push(`    healthy ${pct(r.rate)} ${pair(r.rateCI, pct)}  cost median ${num(r.costMedian)} ${pair(r.costCI, num)}  models ${r.models.join(', ') || '-'}`);
+    if (r.mixed) lines.push(`    mixed models: ${familyIds(r.models, experiment.arms[r.arm].model).join(', ')}; restart the experiment with a new start date`);
     if (r.parallelismMedian !== null) lines.push(`    parallelism median ${num(r.parallelismMedian)} ${pair(r.parallelismCI, num)}${r.control ? '' : `  p ${num(r.p)} ${pair(r.pCI, num)}`}`);
     if (Object.hasOwn(r, 'cleanTaskRate')) lines.push(`    clean-task rate ${pct(r.cleanTaskRate)}  wall-clock hours ${num(r.wallClockHours)}`);
     if (!r.control) {

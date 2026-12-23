@@ -218,17 +218,31 @@ export function sessionUnits({ sessions, experiment, snapshot, judgments, file, 
   return units;
 }
 
+// The ids of the family of `armModel` ("sonnet" for "sonnet" and for "claude-sonnet-5-5") among `models`, each without its
+// `-YYYYMMDD` date and `[...]` suffix, sorted. An alias is no id.
+export function familyIds(models, armModel) {
+  const family = armModel.replace(/^claude-/, '').split('-')[0];
+  const bare = models.map((id) => id.replace(/\[.*\]$/, '').replace(/-\d{8}$/, ''));
+  return [...new Set(bare.filter((id) => id.startsWith(`claude-${family}-`)))].sort();
+}
+
 // The rows of a role experiment: [control row, arm row] over its units. An experiment of the planner is scored per plan
 // (planUnits over the `plan-review` records, the rows with their parallelism figures and, per arm, the descriptive
 // cleanTaskRate and wallClockHours from `snapshots`, the parsed `triqual tasks export --json --all`); any other role per
 // task (taskUnits over `assignments`, the parsed role-assignments.jsonl, the clean-task rate as the healthy rate and the
-// subagent cost of the task under `root` as the cost). `records` are the valid records of the role-eval store.
+// subagent cost of the task under `root` as the cost). `records` are the valid records of the role-eval store. A task row
+// with two or more ids of its arm's family has `mixed: true`; an arm that is mixed, or whose control is, has no verdict
+// but "insufficient data".
 export function roleRows({ experiment, records, assignments, root, snapshots }) {
   if (Object.values(experiment.arms)[0]?.role === 'planner') {
     const units = planUnits(records, experiment);
     return planDescriptives(buildRows(units, experiment), units, { records, snapshots });
   }
-  return buildRows(taskUnits({ experiment, assignments, records, root }), experiment);
+  const rows = buildRows(taskUnits({ experiment, assignments, records, root }), experiment);
+  for (const row of rows) if (familyIds(row.models, experiment.arms[row.arm].model).length > 1) row.mixed = true;
+  const [control] = rows;
+  for (const row of rows) if (!row.control && (row.mixed || control.mixed)) row.verdict = 'insufficient data';
+  return rows;
 }
 
 // The units of a skill experiment: one per case of the suite run each arm wrote, <evalsDir>/skill-runs/<id>/<arm>.json as

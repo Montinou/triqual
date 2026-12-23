@@ -105,8 +105,9 @@ function firstUserText(transcript) {
 
 // The cost of the subagents described `T<N> <role>` under the transcripts `root`: one row per (project, task, role),
 // { project (the project directory name), task ("T<N>"), role, runs, usd (an estimate at the list prices of prices.json),
-// firstAt (the first timestamp of its earliest run) }. A run counts when its first timestamp lies in since..until (ISO
-// instants, both ends included, either may be undefined); `project` keeps one project directory only. With `mentions`
+// firstAt (the first timestamp of its earliest run), models (the model ids of its runs, sorted) }. A run counts when its
+// first timestamp lies in since..until (ISO instants, both ends included, either may be undefined); `project` keeps one
+// project directory only. With `mentions`
 // (a plan's base name), a run in another project directory also counts when its dispatch prompt names `mentions`: a plan
 // run from a worktree records the worktree as its cwd while the controller's transcripts live under the main checkout's
 // project directory. Rows from such runs carry `mentioned: true` and are grouped apart from the project's own. `task`
@@ -126,9 +127,10 @@ export function subagentTaskCosts(root, { since, until, project, mentions, task:
     const mentioned = !inProject;
     if (mentioned && !run.prompt.includes(mentions)) continue;
     const key = `${run.dir}\0${run.task}\0${run.role}\0${mentioned}`;
-    const row = groups.get(key) ?? { project: run.dir, task: run.task, role: run.role, runs: 0, usd: 0, firstAt: null, ...(mentioned ? { mentioned: true } : {}) };
+    const row = groups.get(key) ?? { project: run.dir, task: run.task, role: run.role, runs: 0, usd: 0, firstAt: null, models: [], ...(mentioned ? { mentioned: true } : {}) };
     row.runs += 1;
     row.usd += signals.usd;
+    row.models = [...new Set([...row.models, ...Object.keys(signals.models)])].sort();
     if (signals.start !== null && (row.firstAt === null || start < ms(row.firstAt))) row.firstAt = signals.start;
     groups.set(key, row);
   }
@@ -138,16 +140,22 @@ export function subagentTaskCosts(root, { since, until, project, mentions, task:
 // The project directory of a working directory: every non-alphanumeric character becomes "-".
 const projectDirOf = (cwd) => (typeof cwd === 'string' ? cwd.replace(/[^A-Za-z0-9]/g, '-') : null);
 
-// The USD of the assignment's task: the sum over the `costs` rows (subagentTaskCosts) of the assignment's task, of its
-// project directory or `mentioned` (the dispatch named the plan), whose `firstAt` is from the assignment's `at` to
-// `until` (the task's `task-review` `at`; open at the end when undefined). null when no row matches.
-export function taskCost(assignment, costs, until) {
+// The `costs` rows (subagentTaskCosts) of the assignment's task, of its project directory or `mentioned` (the dispatch
+// named the plan), whose `firstAt` is from the assignment's `at` to `until` (open at the end when undefined).
+function taskRows(assignment, costs, until) {
   const dir = projectDirOf(assignment?.cwd);
   const from = ms(assignment?.at);
   const to = until === undefined ? Infinity : ms(until);
-  if (dir === null || Number.isNaN(from)) return null;
-  const rows = asArray(costs).filter((c) => (c?.project === dir || c?.mentioned === true) && c.task === assignment.task && finite(ms(c.firstAt)) && ms(c.firstAt) >= from && ms(c.firstAt) <= to);
-  return rows.length === 0 ? null : rows.reduce((sum, c) => sum + (finite(c.usd) ? c.usd : 0), 0);
+  if (dir === null || Number.isNaN(from)) return [];
+  return asArray(costs).filter((c) => (c?.project === dir || c?.mentioned === true) && c.task === assignment.task && finite(ms(c.firstAt)) && ms(c.firstAt) >= from && ms(c.firstAt) <= to);
+}
+
+const usdSum = (rows) => (rows.length === 0 ? null : rows.reduce((sum, c) => sum + (finite(c.usd) ? c.usd : 0), 0));
+
+// The USD of the assignment's task: the sum over its rows of `costs` up to `until` (the task's `task-review` `at`). null
+// when no row matches.
+export function taskCost(assignment, costs, until) {
+  return usdSum(taskRows(assignment, costs, until));
 }
 
 // The units of a role experiment of a task role (an implementer, a reviewer: any role but the planner) in the shape
@@ -155,7 +163,8 @@ export function taskCost(assignment, costs, until) {
 // that names a plan and a task, whose arm is one of the experiment's and whose `at` is on or after its start; of several
 // lines for one plan and task the last wins. The guardrail is the clean task ("healthy" when cleanTask is true,
 // "unhealthy" when false, "undecided" while the task has no review) and the cost is taskCost over the subagent rows
-// under `root`, up to the task's last review.
+// under `root`, up to the task's last review. The unit's models are the ids those rows ran in the experiment's own role
+// (open at the end while there is no review), else the arm's model.
 export function taskUnits({ experiment, assignments, records, root }) {
   const role = Object.values(experiment.arms)[0]?.role;
   const start = typeof experiment.start === 'string' ? ms(experiment.start) : -Infinity;
@@ -169,19 +178,18 @@ export function taskUnits({ experiment, assignments, records, root }) {
   const units = [];
   for (const a of last.values()) {
     const clean = cleanTask({ plan: a.plan, task: a.task }, records);
-    let cost = null;
-    if (clean !== null) {
-      const reviews = asArray(records).filter((r) => r?.kind === 'task-review' && r.task === a.task && planBase(r.plan) === planBase(a.plan));
-      const until = reviews.map((r) => r.at).reduce((latest, at) => (ms(at) > ms(latest) ? at : latest));
-      cost = taskCost(a, subagentTaskCosts(root, { since: a.at, until, project: projectDirOf(a.cwd), mentions: planBase(a.plan), task: a.task }), until);
-    }
+    const reviews = asArray(records).filter((r) => r?.kind === 'task-review' && r.task === a.task && planBase(r.plan) === planBase(a.plan));
+    const until = reviews.map((r) => r.at).sort((x, y) => ms(x) - ms(y)).at(-1);
+    const rows = taskRows(a, subagentTaskCosts(root, { since: a.at, until, project: projectDirOf(a.cwd), mentions: planBase(a.plan), task: a.task }), until);
+    const ran = [...new Set(rows.filter((r) => r.role === role).flatMap((r) => r.models))];
+    const { model } = experiment.arms[a.arm];
     units.push({
       arm: a.arm,
       contaminated: false,
       verdict: clean === null ? 'undecided' : clean ? 'healthy' : 'unhealthy',
-      cost,
+      cost: clean === null ? null : usdSum(rows),
       project: typeof a.cwd === 'string' ? a.cwd : null,
-      models: typeof experiment.arms[a.arm].model === 'string' ? [experiment.arms[a.arm].model] : [],
+      models: ran.length > 0 ? ran : typeof model === 'string' ? [model] : [],
     });
   }
   return units;

@@ -301,7 +301,7 @@ test('subagentTaskCosts reads only subagents described "T<N> <role>", grouped by
   const w = world({
     subagents: [
       implementer('a', '2026-11-17T10:05:00Z', 100_000, 'claude-opus-5-5'),
-      implementer('b', '2026-11-17T10:30:00Z', 25_000, 'claude-opus-5-5'),
+      implementer('b', '2026-11-17T10:30:00Z', 25_000, 'claude-opus-5-6'),
       implementer('c', '2026-11-17T10:35:00Z', 50_000, 'claude-sonnet-5-5', { task: 'T2' }),
       implementer('d', '2026-11-17T10:36:00Z', 10_000, 'claude-sonnet-5-5', { task: 'T2', description: 'T2 spec-reviewer' }),
       { agentId: 'e', description: 'Run phase P1', agentType: 'roles:phase-orchestrator', lines: [assistantLine({ id: 'e', at: '2026-11-17T10:10:00Z', output: 999_999 })] },
@@ -320,7 +320,7 @@ test('subagentTaskCosts reads only subagents described "T<N> <role>", grouped by
       `${OTHER_DIR} T1 tdd-implementer`,
     ]);
     const t1 = costs.find((c) => c.project === PROJECT_DIR && c.task === 'T1');
-    assert.deepEqual(t1, { project: PROJECT_DIR, task: 'T1', role: 'tdd-implementer', runs: 2, usd: 2.5, firstAt: '2026-11-17T10:05:00Z' });
+    assert.deepEqual(t1, { project: PROJECT_DIR, task: 'T1', role: 'tdd-implementer', runs: 2, usd: 2.5, firstAt: '2026-11-17T10:05:00Z', models: ['claude-opus-5-5', 'claude-opus-5-6'] });
     assert.equal(costs.find((c) => c.task === 'T2' && c.role === 'tdd-implementer').usd, 0.5);
 
     // The window cuts by the run's first timestamp, both ends included; `project` is the project directory name.
@@ -551,5 +551,121 @@ test('plan rows without task reviews or a readable ledger keep null cleanTaskRat
     assert.equal(off.n, 1);
     assert.equal(off.cleanTaskRate, null);
     assert.equal(off.wallClockHours, null);
+  } finally { rmSync(w.base, { recursive: true, force: true }); }
+});
+
+// ---- mixed models ---------------------------------------------------------------------------------------------------
+
+// A world of one reviewed, clean task per `ran` entry: [task, arm, the model its implementer ran (null: no subagent)].
+function ranWorld(ran, { experiment = roleExperiment(), subagents = [] } = {}) {
+  return world({
+    experiments: [experiment],
+    assignments: ran.map(([task, arm]) => assignmentRow({ task, key: `${PLAN_A}/${task}`, arm, model: experiment.arms[arm].model })),
+    records: ran.map(([task]) => taskReview({ task })),
+    subagents: [
+      ...ran.filter(([, , model]) => model !== null)
+        .map(([task, arm, model]) => implementer(task, '2026-11-17T10:05:00Z', arm === 'off' ? 100_000 : 50_000, model, { task })),
+      ...subagents,
+    ],
+  });
+}
+
+// Thirty clean tasks per arm, the arm cheaper than the control: the arm is proposed unless `other` (task -> model) mixes
+// the ids of an arm.
+function fullArms(other = {}) {
+  return ranWorld(Array.from({ length: 60 }, (_, i) => {
+    const task = `T${i + 1}`;
+    const arm = i < 30 ? 'off' : 'on';
+    return [task, arm, other[task] ?? (arm === 'off' ? 'claude-opus-5-5' : 'claude-sonnet-5-5')];
+  }));
+}
+
+test('an arm with a 5.5 and a 5.6 task prints mixed models and proposes nothing', async () => {
+  let w = fullArms();
+  try { assert.equal((await rowsOf(w, 'r1'))[1].verdict, 'propose'); } finally { rmSync(w.base, { recursive: true, force: true }); }
+
+  w = fullArms({ T31: 'claude-sonnet-5-6' });
+  try {
+    const [off, row] = await rowsOf(w, 'r1');
+    assert.equal(row.mixed, true);
+    assert.equal(off.mixed, undefined);
+    assert.equal(row.verdict, 'insufficient data');
+    const { out } = await runReport([], w.env);
+    assert.match(out, /mixed models: claude-sonnet-5-5, claude-sonnet-5-6; restart the experiment with a new start date/);
+    assert.doesNotMatch(out, /propose/);
+  } finally { rmSync(w.base, { recursive: true, force: true }); }
+});
+
+test('a mixed control leaves the arm with insufficient data', async () => {
+  const w = fullArms({ T1: 'claude-opus-5-6' });
+  try {
+    const [off, row] = await rowsOf(w, 'r1');
+    assert.equal(off.mixed, true);
+    assert.equal(off.verdict, null);
+    assert.equal(row.mixed, undefined);
+    assert.equal(row.verdict, 'insufficient data');
+    const { out } = await runReport([], w.env);
+    assert.match(out, /mixed models: claude-opus-5-5, claude-opus-5-6; restart the experiment with a new start date/);
+    assert.doesNotMatch(out, /propose/);
+  } finally { rmSync(w.base, { recursive: true, force: true }); }
+});
+
+test('an Opus 5.6 reviewer does not mark a 5.5 implementer arm mixed', async () => {
+  const reviewer = (task) => implementer(`${task}-review`, '2026-11-17T10:10:00Z', 1_000, 'claude-opus-5-6', { description: `${task} spec-reviewer` });
+  const w = ranWorld([['T1', 'off', 'claude-opus-5-5'], ['T2', 'on', 'claude-sonnet-5-5']], { subagents: [reviewer('T1'), reviewer('T2')] });
+  try {
+    const rows = await rowsOf(w, 'r1');
+    assert.deepEqual(rows.map((r) => r.mixed), [undefined, undefined]);
+    assert.deepEqual(rows.map((r) => r.models), [['claude-opus-5-5'], ['claude-sonnet-5-5']]);
+  } finally { rmSync(w.base, { recursive: true, force: true }); }
+});
+
+test('a dated id and its undated form are one model', async () => {
+  const w = ranWorld([
+    ['T1', 'on', 'claude-sonnet-5-5'],
+    ['T2', 'on', 'claude-sonnet-5-5-20261001'],
+    ['T3', 'on', 'claude-sonnet-5-5[1m]'],
+  ]);
+  try {
+    const [, row] = await rowsOf(w, 'r1');
+    assert.equal(row.models.length, 3);
+    assert.equal(row.mixed, undefined);
+  } finally { rmSync(w.base, { recursive: true, force: true }); }
+});
+
+test('the models of a unit are the ids its own role ran, reviewed or not, else the arm model', async () => {
+  const w = world({
+    assignments: [
+      assignmentRow({ task: 'T1', key: `${PLAN_A}/T1` }),
+      assignmentRow({ task: 'T2', key: `${PLAN_A}/T2` }),
+      assignmentRow({ task: 'T3', key: `${PLAN_A}/T3`, arm: 'on', model: 'claude-sonnet-5-5' }),
+    ],
+    // T2 has no review yet: its running implementer still says what the arm runs.
+    records: [taskReview({ task: 'T1' }), taskReview({ task: 'T3' })],
+    subagents: [
+      implementer('a', '2026-11-17T10:05:00Z', 1_000, 'claude-opus-5-6'),
+      implementer('b', '2026-11-17T10:05:00Z', 1_000, 'claude-opus-5-6', { task: 'T2' }),
+    ],
+  });
+  try {
+    const rows = await rowsOf(w, 'r1');
+    assert.deepEqual(rows.map((r) => [r.models, r.mixed]), [[['claude-opus-5-6'], undefined], [['claude-sonnet-5-5'], undefined]]);
+  } finally { rmSync(w.base, { recursive: true, force: true }); }
+});
+
+test('an alias arm model is no id of its own, and its family still mixes', async () => {
+  const experiment = roleExperiment({
+    arms: { off: { role: 'tdd-implementer', model: 'opus', effort: 'medium' }, on: { role: 'tdd-implementer', model: 'sonnet', effort: 'medium' } },
+  });
+  const w = ranWorld([
+    ['T1', 'off', 'claude-opus-5-5'],
+    ['T2', 'off', null],
+    ['T3', 'on', 'claude-sonnet-5-5'],
+    ['T4', 'on', 'claude-sonnet-5-6'],
+  ], { experiment });
+  try {
+    const [off, on] = await rowsOf(w, 'r1');
+    assert.deepEqual([off.models, off.mixed], [['claude-opus-5-5', 'opus'], undefined]);
+    assert.equal(on.mixed, true);
   } finally { rmSync(w.base, { recursive: true, force: true }); }
 });

@@ -53,6 +53,11 @@ function run(argv, root) {
   return { code, out, err };
 }
 
+test('5.6 models are priced', () => {
+  assert.deepEqual(PRICES.models['claude-opus-5-6'], { input: 4, output: 20, cacheRead: 0.2, cacheWrite5m: 5, cacheWrite1h: 8 });
+  assert.deepEqual(PRICES.models['claude-sonnet-5-6'], { input: 2, output: 10, cacheRead: 0.1, cacheWrite5m: 2.5, cacheWrite1h: 4 });
+});
+
 test('cost --json sums per model, controller apart from subagents, deduped by message and request', () => withTranscripts((root) => {
   const r = run(['--json', '--project', 'repo'], root);
   assert.equal(r.code, 0, r.err);
