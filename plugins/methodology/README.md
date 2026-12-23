@@ -2,7 +2,7 @@
 
 The core plugin of Triqual. It ships the workflow skills, the global rules that
 `triqual sync` writes into `~/.claude/CLAUDE.md`, the `/methodology:setup` command, and the `triqual` commands `doctor`,
-`sync`, `migrate`, `role-eval`, `cost`, `suggest` and `hook`. A SessionStart hook loads the methodology into a Claude Code
+`sync`, `migrate`, `role-eval`, `cost`, `eval`, `roles`, `suggest` and `hook`. A SessionStart hook loads the methodology into a Claude Code
 session. `triqual hook` and `triqual sync --harness <id>` give the same methodology to Codex and Grok. The plugin
 depends on `progress-tracking`, `workflow-gate` and `roles`, so installing it installs them.
 
@@ -211,6 +211,35 @@ Exit codes: 0 written, already recorded, or a summary (a missing file included),
 that exists but cannot be read, 2 a usage error, a bad or retired record, a bad JSON file or no git repository. The
 message names the field, never the value.
 
+### `triqual roles`
+
+Usage:
+
+```text
+triqual roles [--harness <h>]
+triqual roles set <role> [--model <m>] [--effort <level>] [--harness <h>]
+triqual roles reset <role>|--all [--harness <h>]
+```
+
+The model and effort of each role on this machine, without republishing the `roles` plugin. With no action it prints one
+row per shipped role, marked `default` (shipped) or `yours` (set by you). `--harness` is `claude` (the default) or `codex`.
+A Claude model is `sonnet`, `opus`, `haiku`, `fable` or a `claude-` id; the effort is `low`, `medium`, `high`, `xhigh` or
+`max` (no `max` on Codex).
+
+- `set` and `reset` save to `roles.<harness>.<role>` in `~/.config/triqual/config.json` and apply at once. For Claude they
+  rewrite the `model:` and `effort:` lines of the role file in the installed `roles` plugin's cache copy, and nothing else:
+  a copy loaded with `--plugin-dir` or from a checkout is left alone, and the command says so. The change takes effect in
+  the next session or after `/reload-plugins`. For Codex they rewrite the generated Codex agent files.
+- `npx triqual setup --role-model <role>=<model>` and `--role-effort <role>=<level>`, and the same flags of
+  `bootstrap.mjs`, set Claude only; a Codex setting is made with `triqual roles set --harness codex`.
+- An entry written by hand with an unknown role, model or effort is named on stderr and applied nowhere.
+- `triqual sync` applies the saved Claude settings again, because a plugin update installs a fresh copy with the shipped
+  values. While a saved setting is not in the installed files, the SessionStart hook says
+  `triqual: role settings not applied (<roles>): run triqual sync`.
+- Exit codes: 0 done; 1 when a change could not be saved or applied, or when the list or `set` finds no shipped role names
+  (`roles` is not installed, or is installed without `role-defaults.json`; nothing is written); 2 on a usage error or an
+  unknown value, with nothing written.
+
 ### `triqual cost`
 
 Usage: `triqual cost [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--project <text>] [--json]`
@@ -364,7 +393,7 @@ Claude Code gets one hook, `SessionStart`, for the matcher `startup|resume|clear
 `cli/drift.mjs`.
 
 - On `startup`, `clear` and `compact` it injects the drift lines, then the `using-methodology` skill. Drift lines say
-  that the managed rules section differs from the installed rules, or that a superseded plugin is still enabled. Under
+  that the managed rules section differs from the installed rules, or that a superseded plugin is still enabled, or (since 1.22.0) that saved role settings are not applied to the installed `roles` plugin (`triqual: role settings not applied (<roles>): run triqual sync`). Under
   `keepSuperseded` it injects a short note in place of the skill.
 - On `resume` it injects only the drift lines and a one-line note, not the skill.
 - When `~/.local/bin/triqual.mjs` is missing, it injects a setup notice that offers `/methodology:setup`, and it drops
@@ -451,13 +480,19 @@ The commands (none of them prints transcript text; output is counts, ids and pat
 
 | Command | What it does |
 |---|---|
-| `triqual eval judge --category <id> --sessions <file> [--paid]` | Judges the sessions of a file with the category's judge prompt and appends a verdict per session and prompt hash to `judgments/<id>.jsonl`. |
-| `triqual eval review propose [--accept] [--paid]` | A model reads each sampled session and proposes a good or bad label and the failure categories present (`review/reference.jsonl`). `--accept` adds a label and a category line for each proposed session that has none. |
+| `triqual eval judge --category <id> --sessions <file> [--paid]` | Judges the sessions of a file with the category's judge prompt and appends a verdict per session and prompt hash to `judgments/<id>.jsonl`. The prompt's front matter has `model:` and `effort:`. A judge answers `pass`, `fail` or `unknown`; `unknown` (the session does not show enough, such as turns that are cut or not shown) is recorded as `undecided`, and `score` counts an undecided verdict as wrong. The last line counts `judged`, `errors`, `left`, `empty` (no user or assistant text: no model call) and `gone` (neither a transcript nor a kept render: no model call). |
+| `triqual eval review propose [--accept] [--paid]` | A model reads each sampled session and proposes a good or bad label and the failure categories present (`review/reference.jsonl`). `--accept` adds a label and a category line for each proposed session that has none. The last line counts `proposed`, `errors`, `left`, `empty` and `gone` (no model call, not an error, not left). |
+| `triqual eval review serve --rule [--port <n>]` | Serves the owner's rulings on the judge test sessions: one unruled test session at a time (not under a `judgeExclude` pattern, with text to judge), and each judge category of the taxonomy answered present, absent or cannot tell. Appends one `{ sessionId, category, present, source: "owner", at }` row per category to `rulings.jsonl`, once per session. It needs a sample and runs until Ctrl-C. |
+| `triqual eval validate --category <id> [--split dev\|test]` | Compares the category judge (current prompt hash) with the owner over the sample's random stratum in the split, and prints the confusion counts, TPR and TNR with 90% Wilson intervals, and whether the judge is usable (at least 15 positives and 15 negatives, both lower bounds at least 0.7). The default split is `test`: only the owner's rulings count, and the result is written to `validation.json`. `dev` compares with the labels and only prints. On `test`, with fewer than 15 present or 15 absent rulings, it prints `rule test sessions: triqual eval review serve --rule`. |
 | `triqual eval referee [--category <id>] [--paid]` | One model call for each case where a judge's verdict contradicts the label and there is no ruling yet; the ruling goes to `rulings.jsonl` and the category labels follow it. |
 | `triqual eval check [--category <id>]` | Records a verdict for each code check, per session and check version. |
-| `triqual eval score [--category <id> [--against <version>]]` | Prints each evaluator's confusion counts on the train, dev and test splits and its dev score against the version it replaced (`better`, `not-better` or `first version`); appends to `scores.jsonl`. `--against <version>` (needs `--category`) compares with exactly that version instead, as the improving skill does with the prompt in place before its rewrite; naming the current version is an error (exit 2). The test split is only reported. |
+| `triqual eval score [--category <id> [--against <version>]]` | Prints each evaluator's confusion counts on the train, dev and test splits and its dev line, `dev: previous <balanced> (<correct>/<n>), current <balanced> (<correct>/<n>): <verdict>`. The verdict is `better` when the 95% bootstrap interval of the balanced-rate difference (current minus previous) lies above 0, `worse` when it lies below 0, and `not-enough-data` otherwise or with fewer than 5 shared labeled sessions of either label. With no previous version the line is `dev: first`; `dev: unchanged` when the newest score row already names this version. Appends to `scores.jsonl`. `--against <version>` (needs `--category`) compares with exactly that version instead, as the improving skill does with the prompt in place before its rewrite; naming the current version is an error (exit 2). The test split is only reported. |
 | `triqual eval rates` | Prints each category's failure rate by month and by methodology version, with a 90% Wilson interval from 5 sessions. |
 | `triqual eval improve [--more <k>] [--paid]` | Runs the whole round and writes its report. Exit 0 done, 1 no sample or an unusable store, 3 a step after the first failed or was left unfinished. |
+
+`triqual eval report` (for a role experiment) prints `no observed model: <k> of <n> units` for the counted units that have no
+observed model id, and `mixed models: <ids>; restart the experiment with a new start date` when its subagents ran two or more
+ids of the arm's family. A mixed arm or control forces insufficient data.
 
 What the loop keeps under `<evals>`:
 
@@ -465,7 +500,10 @@ What the loop keeps under `<evals>`:
 |---|---|
 | `review/reference.jsonl` | The model's proposed label and categories for each sampled session. |
 | `review/renders/<sessionId>.txt` | The redacted render of each sampled session, kept so the session can be judged after its transcript is deleted. |
-| `rulings.jsonl` | The referee's rulings; a ruling is never changed. |
+| `rulings.jsonl` | The referee's rulings and the owner's rulings (`review serve --rule`, `source: owner`); a row is never changed. |
+| `role-models.jsonl` | The model and effort of each reviewed task's dispatch, read by `eval report` for role experiments. |
+| `matrix/results.jsonl`, `matrix/errors.jsonl`, `matrix/transcripts/` | The model x effort matrix: graded runs, the runs that did not grade, and one transcript per unit (see [the model and effort matrix](#the-model-and-effort-matrix)). |
+| `replay/cases/<id>/` | The replay cases of `eval matrix harvest`: `case.json` and the recovered briefs. |
 | `scores.jsonl` | Each evaluator's score per run, with the time and the plugin version. |
 | `rounds/<YYYY-MM-DDTHHMMSSZ>.json` | One report per round: counts, `failed` (the steps that failed), `paidOnly`, scores, rates and `revise` (the judge categories with at least 3 ruled disagreements on the train and dev sessions). |
 | `revisions.jsonl` | One line for each attempt to revise a judge prompt: the round, the category, both prompt versions, whether it was kept and the dev counts. |
@@ -479,7 +517,7 @@ steps, the SessionStart hook adds `evals: <n> judge(s) below the bar (<ids>): ru
 working directory is inside a checkout of this repository (a copy under `~/.claude/plugins` or `~/.codex` does not
 count). The skill `methodology:improving-evals` takes
 it from there: it rewrites each flagged judge prompt from the train split's notes, scores it, and keeps the rewrite
-only when its dev score is strictly better than the previous version's; otherwise the file is restored. It ships what
+only when its `dev:` line of `score` ends `better`; on `worse`, `not-enough-data`, `unchanged` or `first` the file is restored. It ships what
 it kept as one pull request.
 
 To run a round every week, one `crontab` line (cron has a short `PATH`, so it names the shim; the paths are examples):
@@ -498,6 +536,77 @@ Two limits to keep in mind:
 - The dev split is small, so a kept change can be noise. A rewrite is a candidate until later rounds' `triqual eval
   rates` show whether the failure rate moved.
 
+## The model and effort matrix
+
+`triqual eval matrix <action> --role <R>` measures one role across models and efforts on replay cases cut from this
+machine's own past dispatches of that role. Only `tdd-implementer` and `complex-implementer` have cases, and the role name
+takes no `roles:` prefix. Cases are kept under `<evals>/replay/cases/<id>/` (`case.json` and the recovered briefs), graded
+runs under `<evals>/matrix/results.jsonl`, the runs that did not grade under `<evals>/matrix/errors.jsonl`, and the
+transcripts under `<evals>/matrix/transcripts/`. A change to a role's model, effort or prompt is reviewed with `compare`
+(see [CONTRIBUTING.md](../../CONTRIBUTING.md#role-changes)).
+
+| Action | What it does |
+|---|---|
+| `harvest --role <R> [--repo <name>]` | Reads the past dispatches of the role from the Claude Code transcripts and writes one case per task that has tests and source. No test command, setup or model runs. A stored case is never rewritten; only a missing `goldModel` is filled. Only the repositories of `~/.config/triqual/replay-repos.json` (or `$XDG_CONFIG_HOME/triqual/`) that have a `path` are read: `{ "<name>": { "setup": "<shell command>", "path": "<absolute path>", "exclude": ["<relative path>"], "timeoutSeconds": 600 } }`. `--repo` reads only that entry. Excluded dispatches are counted by reason: `no-subagent-transcript`, `brief-lost`, `no-commit`, `unreachable`, `no-tests`, `no-source`, `no-test-command`, `no-setup`, `duplicate`. An `exclude` path is literal: `*`, `?`, `[`, `\` and `.` are refused at load, and a mistyped or case-mismatched one matches nothing. |
+| `screen --role <R>` | For each case without a passing check, the original solution must pass the hidden tests and the untouched base must fail them, both under `sandbox-exec` (required). A case that fails is stored with `check` set to the reason and `fair: false`, which replaces a `fair` written by hand. Each case that passes and has no boolean `fair` is then asked, by `claude-fable-5-2` on a subscription entry (a paid entry is never used), whether its brief states what its tests check; the answer sets `fair`, and `unfair` needs quotes from the case. It has no `--cases` flag. Output is counts and case ids. |
+| `run --role <R> --models <id,...> --efforts <level,...> [--role-file <path>] [--cases <id,...>] [--runs <from-to>] [--concurrency <c>] [--dry-run]` | Runs the role on each case for every model and effort, sandboxed, and grades it with the hidden tests. `--dry-run` prints the units, the cases per repository and the noise floor, and starts nothing. |
+| `report --role <R> [--json]` | Prints one row per role hash, model and effort, then the noise floor, the saturated cases, the finalists and the notes. |
+| `compare --role <R> --before <model>/<effort>@<roleHash> --after <model>/<effort>@<roleHash> [--runs <from-to>] [--json]` | The before/after verdict of two arms of one role: `better`, `worse` or `not enough data`. |
+
+`run`:
+
+- Models are full ids (`claude-<family>-<version>`, matched by `^claude-[a-z]+-\d{1,2}(-\d{1,2})?$`), never aliases.
+  Efforts are `low`, `medium`, `high`, `xhigh` or `max`. `--role-file` defaults to `plugins/roles/agents/<R>.md` of the
+  checkout that holds the current directory; outside a triqual checkout pass `--role-file`. `--cases` defaults to every case
+  with `fair: true`; explicit ids are used whatever their `fair`. `--runs` defaults to `1-1` and `--concurrency` to 3.
+- Each unit runs in a throwaway clone of the case's repository at its base commit, set up by the repository's `setup`
+  command. The agent runs under `sandbox-exec` with bypass permissions, and the hidden tests grade it under the same profile.
+  It needs the macOS sandbox, a subscription entry with `CLAUDE_CODE_OAUTH_TOKEN` in the credential chain, and methodology
+  installed at user scope. Only subscription entries are used; there is no paid option.
+- A graded run is a line of `results.jsonl` with an outcome: `pass`; `tests-failed` (the hidden tests fail, or their command
+  hits its time limit); `no-change` (the agent changed nothing that counts, that is nothing outside the setup, hidden-test
+  and support files; a failure in every rate); `timeout` (the agent reached its 40-minute limit after a model answered; a
+  failure in every rate); or `refusal`.
+- A unit that does not grade is a line of `errors.jsonl` with a class, and a later run tries it again: `setup` (the setup
+  or the clone failed), `serving` (an error from the API, or a time-out before any model answered), `model-mismatch` (another
+  model answered than the one asked for) or `output-limit` (the output was cut at the token limit). Recorded units are skipped.
+- Time limits: the agent gets 2400 seconds; the repository's `setup` command gets its `timeoutSeconds` (default 600); the
+  hidden tests get 600 seconds.
+- Each unit's stream output is kept at `<evals>/matrix/transcripts/<sha256>.jsonl`, where the name is the sha256 of the JSON
+  array `[role, roleHash, model, effort, case, run]` and the OAuth token is redacted. A new start of the same unit replaces
+  it. No command maps a case to its file.
+- It refuses a `roles:` prefix, a model alias or a missing sandbox, and exits 1 when every credential entry hit a usage
+  limit. Exit 0 when every unit was recorded or for `--help` and `--dry-run`; 2 on a usage error.
+
+`report`:
+
+- Each row gives the cases, the pass rate with its 95% interval (clustered by case), the share of cases passed in every run,
+  the median and 90th-percentile cost and seconds, the cache-read share, the timeouts, the refusals, the errors and the pass
+  rate by gold model. Errors count the `errors.jsonl` rows of the role and the graded rows whose model was not the one asked for. A unit
+  with no result is left out of the count and is never counted as failed.
+- `noise floor` is `1/sqrt(cases x runs)` for the combination with the fewest units; the line names that combination when
+  another one has more units.
+- `saturated` lists the cases that every combination which ran them passed, with `run by k of n combinations` when not all
+  ran them.
+- `finalists` are picked from run 1 of the newest role hash, which picks candidates and does not rank them. Per model, the
+  lowest effort whose run-1 pass count is within one case of the model's best, over the run-1 cases every effort of that
+  model ran; then, for the model with the most passes on the cases all models share, the effort above its finalist when that
+  model ran it.
+- A `note:` line reports incomplete coverage: a combination whose run-1 results miss a case another one has; finalists are
+  then compared only on the shared cases.
+- `--json` prints the report object instead, which also carries `noiseFloorOf` (the combination the noise floor came from,
+  when it is not the one shown) and `saturatedBy` (how many combinations ran each saturated case). Exit 0; 2 on usage.
+
+`compare`:
+
+- `--role`, `--before` and `--after` are required; `--before` and `--after` name an arm as `<model>/<effort>@<roleHash>`, the
+  role hash of the `report` rows. `--runs` (for example `2-3`) defaults to the runs both arms have. Exit 0; 2 on usage.
+- It pairs the cases both arms ran in those runs, bootstraps the pass-rate and cost differences (after minus before), and
+  warns when a wanted run is missing or a compared run has no cost (a timeout), since the cost comparison is then off.
+- The verdict needs at least 30 paired cases (otherwise `not enough data`). It is `worse` when the upper bound of the
+  pass-rate difference is below 0, and `better` when its lower bound is above 0, or when the lower bound is at least the
+  non-inferiority margin of -0.10 and the upper bound of the cost difference is below 0. Otherwise `not enough data`.
+
 ## Files and environment variables
 
 Files this plugin reads or writes. `~` is the home directory.
@@ -509,7 +618,7 @@ Files this plugin reads or writes. `~` is the home directory.
 | `~/.claude/CLAUDE.md` | The managed rules section, between `<!-- triqual:start -->` and `<!-- triqual:end -->`. |
 | `~/.claude/settings.json` | Superseded plugins disabled, and the allow rule `Bash(triqual tracking:*)`. |
 | `~/.claude/backups/triqual-<YYYYMMDD-HHMMSS>/` | Backup of each file `sync` or the installer edits or removes. |
-| `~/.config/triqual/config.json` | `keepSuperseded`, and `harnesses.<id>.enabled`. |
+| `~/.config/triqual/config.json` | `keepSuperseded`, `harnesses.<id>.enabled`, and the saved `roles.<harness>.<role>` settings (`triqual roles`). |
 | `~/.config/triqual/harnesses.json` | What `sync` changed in each harness, so `--remove-harness` can undo it. |
 | `~/.codex/AGENTS.md`, `~/.grok/rules/triqual.md` | The rules for Codex (a managed section) and Grok (a whole file). |
 | `~/.local/state/triqual/hook.log`, `hook.log.1`, `last-run-<harness>` | The launcher's log and stamps. |

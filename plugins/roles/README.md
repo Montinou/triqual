@@ -94,7 +94,7 @@ triqual roles reset tdd-implementer                  # or: triqual roles reset -
 `effort:` lines of the role file in the installed plugin, under the Claude plugin cache. It takes
 effect in the next session or after `/reload-plugins`. A model passed on a dispatch still wins over
 the file. A plugin update installs a fresh copy with the shipped values; the next `roles set` or
-`roles reset` applies every saved setting again.
+`roles reset` applies every saved setting again, and `triqual sync` re-applies the saved settings too.
 
 A roles plugin loaded with `--plugin-dir` or from a checkout is not reached: the command says the
 copy was left alone.
