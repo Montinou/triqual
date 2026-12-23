@@ -23,6 +23,7 @@ const MODEL = 'claude-haiku-5-5';
 const AT = '2026-11-20T10:00:00Z';
 const LATER = '2026-11-20T10:00:30Z';
 const OLD = '2026-11-01T10:00:00Z';
+const SQUASHED_AT = '2026-11-20T10:30:00Z';
 const GHOST = '0123456789abcdef0123456789abcdef01234567';
 
 function git(cwd, args, env = {}) {
@@ -36,10 +37,10 @@ const write = (cwd, path, body) => {
   writeFileSync(join(cwd, path), body);
 };
 
-function commit(cwd, subject, at = AT) {
+function commit(cwd, subject, at = AT, committedAt = at) {
   git(cwd, ['add', '-A']);
   git(cwd, ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', subject],
-    { GIT_AUTHOR_DATE: at, GIT_COMMITTER_DATE: at });
+    { GIT_AUTHOR_DATE: at, GIT_COMMITTER_DATE: committedAt });
   return git(cwd, ['rev-parse', 'HEAD']).trim();
 }
 
@@ -52,10 +53,10 @@ function init(dir) {
 
 const fn = (name) => `export function ${name}() { return 1; }\n`;
 // One commit with a source file and its test.
-function feature(dir, name, subject, { at = AT, pkg = '' } = {}) {
+function feature(dir, name, subject, { at = AT, committedAt = at, pkg = '' } = {}) {
   write(dir, `${pkg}src/${name}.mjs`, fn(name));
   write(dir, `${pkg}test/${name}.test.mjs`, `import { ${name} } from '../src/${name}.mjs';\n`);
-  return commit(dir, subject, at);
+  return commit(dir, subject, at, committedAt);
 }
 
 const listed = join(root, 'work', 'listed-repo');
@@ -88,6 +89,7 @@ before(() => {
   write(listed, 'docs/psi-task.md', 'Write src/psi.mjs.\n');
   commit(listed, 'docs: psi task');
   sha.psi = feature(listed, 'psi', 'feat: psi');
+  sha.squashed = feature(listed, 'squashed', 'feat: squashed task', { committedAt: SQUASHED_AT });
   init(unlisted);
   sha.hidden = feature(unlisted, 'hidden', 'feat: hidden');
 });
@@ -480,6 +482,13 @@ test('a quiet commit is found by subject, which counts only when one commit of i
   ]);
   assert.deepEqual([r.kept, r.excluded.unreachable], [1, 1]);
   assert.equal(read('q1').original, sha.twin);
+});
+
+test('a quiet commit of a task squashed after its dispatch is found by the author time the squash kept', () => {
+  const quiet = [ran('node --test test/squashed.test.mjs'), ran('git commit -q -m "feat: squashed task"')];
+  const { r, read } = run([dispatch('q5', 'squashed', sha.squashed, { steps: quiet })]);
+  assert.deepEqual([r.kept, r.excluded.unreachable], [1, 0]);
+  assert.equal(read('q5').original, sha.squashed);
 });
 
 test('a quiet commit made in an unlisted repository is never matched to a listed one by its subject', () => {
