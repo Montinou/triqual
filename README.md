@@ -60,7 +60,9 @@ npx triqual setup
 ```
 
 It adds the marketplace and installs `methodology` through the `claude` CLI, then runs the installer that plugin
-ships. See the [triqual package](packages/triqual/README.md) for its flags and exit codes.
+ships. See the [triqual package](packages/triqual/README.md) for its flags and exit codes. Among them,
+`--role-model <role>=<model>` and `--role-effort <role>=<level>` (repeatable) set a role's model and effort for Claude
+only; a Codex setting is made with `triqual roles set --harness codex`.
 
 ### What `bootstrap` changes on your machine
 
@@ -208,6 +210,12 @@ git clone https://github.com/Montinou/triqual.git triqual
 cd triqual
 node bin/bootstrap.mjs
 ```
+
+It takes `--yes`, `--keep-language`, `--no-harness`, and the repeatable `--role-model <role>=<model>` and
+`--role-effort <role>=<level>`. The role flags do what `triqual roles set` does, for Claude only (the `role-settings`
+line, after the harnesses); a Codex setting is made with `triqual roles set --harness codex`. A bad value exits 2 before
+any step. On a fresh machine an unknown role name is found only once `roles` is installed: `role-settings` fails and
+writes nothing.
 
 Bootstrap runs these steps in order and prints one line per step (`done`, `already`, `skipped` or `failed`); it
 exits 1 when any step failed. It is safe to rerun.

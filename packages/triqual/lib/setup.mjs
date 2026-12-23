@@ -1,14 +1,18 @@
 // `triqual setup`: checks its arguments and the prerequisites, adds or updates the triqual marketplace, installs the
-// methodology plugin when missing, then runs the bootstrap that plugin ships, which does the rest of the setup.
+// methodology plugin when missing, then runs the bootstrap that plugin ships, which does the rest of the setup. That
+// bootstrap checks the value of a role flag; here only that one is given.
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { installPathOf, LEGACY_MARKETPLACE, MARKETPLACE, newestCacheDir } from './plugins.mjs';
 
 const FLAGS = new Set(['--yes', '--keep-language', '--no-harness']);
+// Repeatable, each followed by <role>=<what>.
+const ROLE_FLAGS = new Map([['--role-model', 'model'], ['--role-effort', 'level']]);
 const NODE_FLOOR = [22, 13];
 
 export const SETUP_USAGE = `usage: triqual setup [--yes] [--keep-language] [--no-harness]
+                     [--role-model <role>=<model>]... [--role-effort <role>=<level>]...
 
 Sets up triqual on this machine: adds the triqual marketplace to Claude Code, installs the methodology plugin, then
 runs its installer (the triqual command, the global rules, Codex and Grok when found).
@@ -16,6 +20,10 @@ runs its installer (the triqual command, the global rules, Codex and Grok when f
   --yes            answer yes to every confirmation
   --keep-language  keep the "language" key in ~/.claude/settings.json
   --no-harness     skip the Codex and Grok setup
+
+  --role-model <role>=<model>   the model of one role: sonnet, opus, haiku, fable or a claude- id
+  --role-effort <role>=<level>  its effort: low, medium, high, xhigh or max
+                   Both repeat and set Claude only; for Codex use triqual roles set --harness codex.
 
 Needs Node 22.13 or newer, git and the claude CLI.
 `;
@@ -28,11 +36,12 @@ export async function runSetup(args, { env = process.env, stdout = process.stdou
     stdout.write(SETUP_USAGE);
     return 0;
   }
-  const unknown = args.find((a) => !FLAGS.has(a));
-  if (unknown !== undefined) {
-    stderr.write(`triqual setup: unknown argument ${unknown}\n${SETUP_USAGE}`);
+  const refused = argumentError(args);
+  if (refused !== null) {
+    stderr.write(`triqual setup: ${refused}\n${SETUP_USAGE}`);
     return 2;
   }
+  const wantsRoles = args.some((a) => ROLE_FLAGS.has(a));
 
   const missing = prerequisitesMissing(env);
   if (missing.length > 0) {
@@ -81,8 +90,10 @@ export async function runSetup(args, { env = process.env, stdout = process.stdou
       + 'run claude plugin install methodology@triqual --scope user and look at its output\n');
     return 1;
   }
-  // methodology ships setup/bootstrap.mjs since 0.7.0: an older install is updated once before giving up.
-  if (!existsSync(bootstrapOf(pluginDir))) {
+  // methodology ships setup/bootstrap.mjs since 0.7.0, and cli/roles.mjs since it takes role flags (an older installer
+  // ignores them): an install without what these arguments need is updated once before giving up.
+  const lacksRoles = (dir) => wantsRoles && !existsSync(join(dir, 'cli', 'roles.mjs'));
+  if (!existsSync(bootstrapOf(pluginDir)) || lacksRoles(pluginDir)) {
     const update = claude(['plugin', 'update', `methodology@${MARKETPLACE}`, '--scope', 'user']);
     if (update.code !== 0) return update.code;
     pluginDir = installPathOf(home) ?? newestCacheDir(home) ?? pluginDir;
@@ -90,6 +101,12 @@ export async function runSetup(args, { env = process.env, stdout = process.stdou
   if (!existsSync(bootstrapOf(pluginDir))) {
     stderr.write(`triqual setup: the installed methodology plugin has no installer (${bootstrapOf(pluginDir)}): `
       + 'it is older than 0.7.0; run claude plugin update methodology@triqual --scope user, then npx triqual setup again\n');
+    return 1;
+  }
+  if (lacksRoles(pluginDir)) {
+    stderr.write(`triqual setup: the installed methodology plugin (${pluginDir}) does not take --role-model or `
+      + '--role-effort; nothing was set up: run claude plugin update methodology@triqual --scope user, then npx triqual '
+      + 'setup again\n');
     return 1;
   }
   const r = spawnSync(process.execPath, [bootstrapOf(pluginDir), ...args], { env, stdio: 'inherit' });
@@ -101,6 +118,18 @@ export async function runSetup(args, { env = process.env, stdout = process.stdou
 }
 
 const bootstrapOf = (pluginDir) => join(pluginDir, 'setup', 'bootstrap.mjs');
+
+// Why the first argument setup does not take is refused, or null.
+function argumentError(args) {
+  for (let i = 0; i < args.length; i++) {
+    const flag = args[i];
+    if (FLAGS.has(flag)) continue;
+    if (!ROLE_FLAGS.has(flag)) return `unknown argument ${flag}`;
+    const value = args[++i];
+    if (value === undefined || value.startsWith('-')) return `${flag} needs <role>=<${ROLE_FLAGS.get(flag)}>`;
+  }
+  return null;
+}
 
 // The prerequisites that are missing, as one line each: Node below the floor, git or claude not on PATH.
 function prerequisitesMissing(env) {

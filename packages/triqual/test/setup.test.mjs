@@ -166,3 +166,59 @@ test('HOME with a space', () => withMachine(async ({ env, io, calls, boots, cach
   assert.deepEqual(calls(), [LIST, ADD, INSTALL]);
   assert.deepEqual(boots(), [{ dir, argv: ['--yes'] }]);
 }, { homeName: 'my home' }));
+
+// ---- Role flags (spec U10) ----
+
+const UPDATE_MARKET = 'plugin marketplace update triqual';
+const UPDATE_PLUGIN = 'plugin update methodology@triqual --scope user';
+const ROLE_ARGS = ['--role-model', 'hunter=opus', '--role-effort', 'hunter=low', '--role-model', 'planner=sonnet', '--yes'];
+
+// A plugin version with role settings: it ships cli/roles.mjs beside the bootstrap.
+function withRoleSettings(dir) {
+  fakePlugin(dir);
+  mkdirSync(join(dir, 'cli'), { recursive: true });
+  writeFileSync(join(dir, 'cli', 'roles.mjs'), '');
+  return dir;
+}
+
+test('role flags are accepted, repeated, and passed to the installer', () => withMachine(async ({ env, io, out, calls, boots, cache, installed }) => {
+  const dir = withRoleSettings(join(cache, '1.22.0'));
+  installed(dir);
+  env.STUB_MARKETS = JSON.stringify([{ name: 'triqual' }]);
+  assert.equal(await runSetup(ROLE_ARGS, io), 0);
+  assert.deepEqual(calls(), [LIST, UPDATE_MARKET]);
+  assert.deepEqual(boots(), [{ dir, argv: ROLE_ARGS }]);
+  assert.equal(await runSetup(['--help'], io), 0);
+  assert.match(out.join(''), /--role-model <role>=<model>/);
+  assert.match(out.join(''), /--role-effort <role>=<level>/);
+  assert.match(out.join(''), /triqual roles set --harness codex/);
+}));
+
+test('role flags update an older methodology before running its installer', () => withMachine(async ({ env, io, calls, boots, cache, installed }) => {
+  const old = fakePlugin(join(cache, '1.21.0'));
+  installed(old);
+  const fresh = withRoleSettings(join(cache, '1.22.0'));
+  Object.assign(env, { STUB_MARKETS: JSON.stringify([{ name: 'triqual' }]), STUB_UPDATE_DIR: fresh });
+  assert.equal(await runSetup(['--role-effort', 'hunter=low'], io), 0);
+  assert.deepEqual(calls(), [LIST, UPDATE_MARKET, UPDATE_PLUGIN]);
+  assert.deepEqual(boots(), [{ dir: fresh, argv: ['--role-effort', 'hunter=low'] }]);
+}));
+
+test('a methodology still without role settings after the update stops instead of ignoring the flags', () => withMachine(async ({ env, io, err, calls, boots, cache, installed }) => {
+  installed(fakePlugin(join(cache, '1.21.0')));
+  env.STUB_MARKETS = JSON.stringify([{ name: 'triqual' }]);
+  assert.equal(await runSetup(['--role-model', 'hunter=opus'], io), 1);
+  assert.deepEqual(calls(), [LIST, UPDATE_MARKET, UPDATE_PLUGIN]);
+  assert.match(err.join(''), /^triqual setup: .*--role-model/m);
+  assert.match(err.join(''), /claude plugin update methodology@triqual --scope user/);
+  assert.deepEqual(boots(), []);
+}));
+
+test('a role flag without a value exits 2', () => withMachine(async ({ io, err, calls }) => {
+  for (const args of [['--role-model'], ['--role-effort', '--yes'], ['--yes', '--role-model', 'hunter=opus', '--role-effort']]) {
+    err.length = 0;
+    assert.equal(await runSetup(args, io), 2, args.join(' '));
+    assert.match(err.join(''), /^triqual setup: --role-(model|effort) needs <role>=<(model|level)>$/m, args.join(' '));
+  }
+  assert.deepEqual(calls(), []);
+}));
