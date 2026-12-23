@@ -1,11 +1,11 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import {
-  agentsJson, methodologyPluginDir, claudeArgs, fillPrompt, writeShim, modelOk, subscriptionEntries,
+  agentsJson, methodologyPluginDir, claudeArgs, fillPrompt, sandboxNote, writeShim, modelOk, subscriptionEntries,
 } from '../cli/lib/eval-matrix-agent.mjs';
 import { agentEnv, sandboxAvailable, sandboxProfile, sandboxed, unitDirs } from '../cli/lib/eval-matrix-sandbox.mjs';
 
@@ -78,6 +78,46 @@ test('the shim answers every triqual subcommand and writes nothing', () => {
   assert.equal(r.stdout.trim(), 'replay: triqual disabled');
 });
 
+test('the sandbox note names the one place a run may write and says a refusal elsewhere is no policy denial', () => {
+  const note = sandboxNote('/runs/u-1/unit');
+  assert.match(note, /^## Sandbox\n/);
+  assert.ok(note.includes('only under /runs/u-1/unit:'), note);
+  assert.ok(note.includes('`$TMPDIR`') && note.includes('`/tmp`'), note);
+  assert.ok(note.includes('not a policy denial'), note);
+});
+
+test('the mktemp stand-in makes its file or directory under TMPDIR when it gets no template', () => {
+  const base = realpathSync(mkdtempSync(join(tmp, 'mktemp-')));
+  const mktemp = join(writeShim(join(base, 'bin')), 'mktemp');
+  const own = join(base, 'own');
+  mkdirSync(own);
+  const run = (...args) => {
+    const r = spawnSync(mktemp, args, { encoding: 'utf8', env: { PATH: process.env.PATH, TMPDIR: `${own}/` } });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout.trim();
+  };
+  const dir = run('-d');
+  assert.equal(dirname(dir), own);
+  assert.ok(statSync(dir).isDirectory());
+  const file = run();
+  assert.equal(dirname(file), own);
+  assert.ok(statSync(file).isFile());
+  for (const made of [run('-d', '-t', 'draft'), run('-tdraft')]) {
+    assert.deepEqual([dirname(made), basename(made).startsWith('draft.')], [own, true], made);
+  }
+});
+
+test('the mktemp stand-in passes a template on unchanged', () => {
+  const base = realpathSync(mkdtempSync(join(tmp, 'mktemp-')));
+  const mktemp = join(writeShim(join(base, 'bin')), 'mktemp');
+  const r = spawnSync(mktemp, ['-d', join(base, 'named.XXXXXX')], { encoding: 'utf8', env: { PATH: process.env.PATH, TMPDIR: join(base, 'unused') } });
+  assert.equal(r.status, 0, r.stderr);
+  const made = r.stdout.trim();
+  assert.equal(dirname(made), base);
+  assert.match(basename(made), /^named\.\w{6}$/);
+  assert.ok(statSync(made).isDirectory());
+});
+
 test('a 5.5 usage key fails a 5.6 arm and the reverse', () => {
   assert.equal(modelOk({ 'claude-sonnet-5-5': {} }, 'claude-sonnet-5-6'), false);
   assert.equal(modelOk({ 'claude-sonnet-5-6': {} }, 'claude-sonnet-5-5'), false);
@@ -139,4 +179,8 @@ test('the rewritten test-lock command runs under the sandbox profile and exits w
   assert.deepEqual([passed.status, passed.stdout], [0, 'ran\n'], passed.stderr);
   const failed = inside(`${lock} node -e "process.exit(7)"`);
   assert.equal(failed.status, 7, failed.stderr);
+  // The system mktemp takes the user's temporary directory before TMPDIR, and the profile denies writes there.
+  const made = inside('mktemp -d');
+  assert.equal(made.status, 0, made.stderr);
+  assert.equal(dirname(made.stdout.trim()), unit.tmp);
 });

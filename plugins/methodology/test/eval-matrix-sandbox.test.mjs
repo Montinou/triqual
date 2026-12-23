@@ -68,12 +68,19 @@ const envInput = (extra = {}) => {
 test('the environment is an allowlist', () => {
   const a = envInput();
   assert.deepEqual(Object.keys(agentEnv(a)).sort(), ['CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_TMPDIR',
-    'CLAUDE_CONFIG_DIR', 'GIT_CONFIG_NOSYSTEM', 'HOME', 'LANG', 'PATH', 'TMPDIR', 'TRIQUAL_REPLAY']);
+    'CLAUDE_CONFIG_DIR', 'GIT_CONFIG_NOSYSTEM', 'HOME', 'LANG', 'PATH', 'TMPDIR', 'TMPPREFIX', 'TRIQUAL_REPLAY']);
   const env = agentEnv(a);
   assert.deepEqual(
     [env.HOME, env.CLAUDE_CONFIG_DIR, env.TMPDIR, env.CLAUDE_CODE_TMPDIR, env.CLAUDE_CODE_OAUTH_TOKEN],
     [a.unit.home, a.unit.config, a.unit.tmp, a.unit.tmp, MADE_UP],
   );
+  assert.equal(env.TMPPREFIX, join(a.unit.tmp, 'zsh'));
+});
+
+// zsh writes a here-document to a file named by TMPPREFIX (`/tmp/zsh` when unset), not by TMPDIR.
+test('a zsh here-document works inside the profile', { skip: !sandboxAvailable() || !existsSync('/bin/zsh') }, () => {
+  const r = inside(fixture(), ['/bin/zsh', '-c', 'cat <<EOT\nwritten\nEOT']);
+  assert.deepEqual([r.status, r.stdout], [0, 'written\n'], r.stderr);
 });
 
 test('the locale variables pass only when set, and no token means no credential', () => {

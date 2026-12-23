@@ -569,6 +569,9 @@ transcripts under `<evals>/matrix/transcripts/`. A change to a role's model, eff
   command. The agent runs under `sandbox-exec` with bypass permissions, and the hidden tests grade it under the same profile.
   The prompt and every file of the case are filled with the clone's paths, and each `node <path>/test-lock --` in them
   names a `test-lock` of the unit that runs the command with no lock (the real one cannot run under the sandbox).
+  The profile lets a unit write only under its own directory, so the unit's `mktemp` and zsh here-documents write to its
+  temporary directory, and the prompt ends with a `## Sandbox` section that says where a run may write and that a
+  refusal anywhere else, `/tmp` included, is the sandbox and not a policy denial.
   It needs the macOS sandbox, a subscription entry with `CLAUDE_CODE_OAUTH_TOKEN` in the credential chain, and methodology
   installed at user scope. Only subscription entries are used; there is no paid option.
 - A graded run is a line of `results.jsonl` with an outcome: `pass`; `tests-failed` (the hidden tests fail, or their command

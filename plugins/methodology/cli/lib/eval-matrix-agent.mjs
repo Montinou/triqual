@@ -69,8 +69,40 @@ if (r.error) console.error(r.error.message);
 process.exit(r.status ?? (r.signal ? 128 + require('node:os').constants.signals[r.signal] : 1));
 `;
 
-// Writes an executable `triqual` that answers every subcommand with a fixed line and exit 0, and the `test-lock` above, and
-// returns `dir`. The caller prepends `dir` to PATH so no replayed run reaches the real tracking store.
+// The `mktemp` of a replay. With no template the macOS one takes the user's temporary directory before TMPDIR, where the
+// sandbox profile denies writes, so this one passes a template under TMPDIR. A call with a template runs unchanged.
+const MKTEMP_SHIM = `#!/bin/sh
+real=/usr/bin/mktemp
+flags=
+prefix=tmp
+template=no
+wants=no
+for arg in "$@"; do
+  if [ "$wants" = yes ]; then prefix=$arg; wants=no; continue; fi
+  case "$arg" in
+    -t) wants=yes ;;
+    -t?*) prefix=\${arg#-t} ;;
+    -*) flags="$flags $arg" ;;
+    *) template=yes ;;
+  esac
+done
+if [ "$template" = yes ] || [ "$wants" = yes ]; then exec "$real" "$@"; fi
+dir=\${TMPDIR:-/tmp}
+exec "$real" $flags "\${dir%/}/$prefix.XXXXXXXXXX"
+`;
+
+// The last section of every run's prompt. A case's prompt tells its agent to stop on a refusal it cannot explain, and the
+// profile refuses every write outside the unit root, `/tmp` included: this says so, so that such a refusal is explained.
+export function sandboxNote(unitRoot) {
+  return [
+    '## Sandbox',
+    `This run is inside a sandbox that lets you write only under ${unitRoot}: your work directory and the temporary directory \`$TMPDIR\` are both there.`,
+    'A write anywhere else, `/tmp` included, fails with "Operation not permitted". That refusal is this sandbox and not a policy denial: write under `$TMPDIR` instead and go on.',
+  ].join('\n');
+}
+
+// Writes an executable `triqual` that answers every subcommand with a fixed line and exit 0, and the `test-lock` and
+// `mktemp` above, and returns `dir`. The caller prepends `dir` to PATH so no replayed run reaches the real tracking store.
 export function writeShim(dir) {
   mkdirSync(dir, { recursive: true });
   const file = join(dir, 'triqual');
@@ -78,6 +110,8 @@ export function writeShim(dir) {
   chmodSync(file, 0o755);
   writeFileSync(join(dir, 'test-lock'), TEST_LOCK_SHIM);
   chmodSync(join(dir, 'test-lock'), 0o755);
+  writeFileSync(join(dir, 'mktemp'), MKTEMP_SHIM);
+  chmodSync(join(dir, 'mktemp'), 0o755);
   return dir;
 }
 

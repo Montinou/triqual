@@ -98,7 +98,8 @@ export function sandboxPath({ env, bin, home, execPath = process.execPath }) {
   return [bin, dirname(realpathSync(execPath)), ...caller].join(delimiter);
 }
 
-// The whole environment of a sandboxed process. Without `token` (grading) there is no credential in it.
+// The whole environment of a sandboxed process. Without `token` (grading) there is no credential in it. zsh writes a
+// here-document to a file named by TMPPREFIX (`/tmp/zsh` when unset), not by TMPDIR, and the profile denies `/tmp`.
 export function agentEnv({ env, unit, token, home, execPath }) {
   return {
     PATH: sandboxPath({ env, bin: unit.bin, home, execPath }),
@@ -108,6 +109,7 @@ export function agentEnv({ env, unit, token, home, execPath }) {
     HOME: unit.home,
     CLAUDE_CONFIG_DIR: unit.config,
     TMPDIR: unit.tmp,
+    TMPPREFIX: join(unit.tmp, 'zsh'),
     CLAUDE_CODE_TMPDIR: unit.tmp,
     GIT_CONFIG_NOSYSTEM: '1',
     TRIQUAL_REPLAY: '1',
