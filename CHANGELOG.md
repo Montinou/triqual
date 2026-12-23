@@ -14,13 +14,13 @@ What changed in each plugin, newest first. The plugin version in each entry is t
 - methodology: `triqual eval report` flags a role experiment's units with no observed model id, and an arm whose subagents ran two or more ids of its model family (mixed models, which force insufficient data).
 - methodology: `triqual roles` lists, sets and resets the model and effort of each role on this machine (`roles set <role> [--model] [--effort]`, `roles reset <role>|--all`, `--harness claude` or `codex`). A setting is saved as `roles.<harness>.<role>` in `~/.config/triqual/config.json` and applied at once. For Claude only the installed roles plugin's cache copy is rewritten; a copy loaded with `--plugin-dir` or from a checkout is left alone.
 - methodology: `npx triqual setup` and `bootstrap` take `--role-model <role>=<model>` and `--role-effort <role>=<level>`, which set Claude only. `bootstrap` has a `role-settings` step after `harnesses`. `triqual sync` re-applies the saved settings, because a plugin update installs fresh role files, and the SessionStart drift notice says `triqual: role settings not applied` while a saved setting is missing from them.
-- Update the plugin and run `triqual sync --yes`. Nothing else to migrate.
+- Update the plugins, then rerun `/methodology:setup` (or `npx triqual setup`) so the installed `triqual` command learns `roles` (a plugin update does not replace that command), then run `triqual sync --yes`.
 
 ## roles 0.13.0 / workflow-gate 0.5.0
 
 - roles: `role-defaults.json` ships the model and effort of each role, which `triqual roles` reads to tell `default` from `yours`. A saved setting is written to the role file of the installed copy; `triqual sync` and the next `roles set` or `roles reset` apply the saved settings again.
 - workflow-gate: a role model you set with `triqual roles set` (`roles.claude.<role>.model` in `config.json`) counts under the costlier of its shipped family and yours, so a raised role is counted under that model and a lowered one stays under the family above it. A missing or broken config keeps the shipped table.
-- Update the plugins and run `triqual sync` (or `/reload-plugins`).
+- Update the plugins, rerun `/methodology:setup` (or `npx triqual setup`) as in the methodology 1.22.0 note above, and run `triqual sync` (or `/reload-plugins`).
 
 ## triqual 0.2.0
 

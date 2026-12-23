@@ -501,7 +501,7 @@ What the loop keeps under `<evals>`:
 | `review/reference.jsonl` | The model's proposed label and categories for each sampled session. |
 | `review/renders/<sessionId>.txt` | The redacted render of each sampled session, kept so the session can be judged after its transcript is deleted. |
 | `rulings.jsonl` | The referee's rulings and the owner's rulings (`review serve --rule`, `source: owner`); a row is never changed. |
-| `role-models.jsonl` | The model and effort of each reviewed task's dispatch, read by `eval report` for role experiments. |
+| `role-models.jsonl` | The model ids, without effort, that `eval report` saw in the subagents of a reviewed task's assignment, in the experiment's role. `eval report` writes them and reads them back, so they outlive the transcripts. |
 | `matrix/results.jsonl`, `matrix/errors.jsonl`, `matrix/transcripts/` | The model x effort matrix: graded runs, the runs that did not grade, and one transcript per unit (see [the model and effort matrix](#the-model-and-effort-matrix)). |
 | `replay/cases/<id>/` | The replay cases of `eval matrix harvest`: `case.json` and the recovered briefs. |
 | `scores.jsonl` | Each evaluator's score per run, with the time and the plugin version. |
@@ -548,7 +548,7 @@ transcripts under `<evals>/matrix/transcripts/`. A change to a role's model, eff
 | Action | What it does |
 |---|---|
 | `harvest --role <R> [--repo <name>]` | Reads the past dispatches of the role from the Claude Code transcripts and writes one case per task that has tests and source. No test command, setup or model runs. A stored case is never rewritten; only a missing `goldModel` is filled. Only the repositories of `~/.config/triqual/replay-repos.json` (or `$XDG_CONFIG_HOME/triqual/`) that have a `path` are read: `{ "<name>": { "setup": "<shell command>", "path": "<absolute path>", "exclude": ["<relative path>"], "timeoutSeconds": 600 } }`. `--repo` reads only that entry. Excluded dispatches are counted by reason: `no-subagent-transcript`, `brief-lost`, `no-commit`, `unreachable`, `no-tests`, `no-source`, `no-test-command`, `no-setup`, `duplicate`. An `exclude` path is literal: `*`, `?`, `[`, `\` and `.` are refused at load, and a mistyped or case-mismatched one matches nothing. |
-| `screen --role <R>` | For each case without a passing check, the original solution must pass the hidden tests and the untouched base must fail them, both under `sandbox-exec` (required). A case that fails is stored with `check` set to the reason and `fair: false`, which replaces a `fair` written by hand. Each case that passes and has no boolean `fair` is then asked, by `claude-fable-5-2` on a subscription entry (a paid entry is never used), whether its brief states what its tests check; the answer sets `fair`, and `unfair` needs quotes from the case. It has no `--cases` flag. Output is counts and case ids. |
+| `screen --role <R>` | For each case without a passing check, the original solution must pass the hidden tests and the untouched base must fail them, both under `sandbox-exec` (required). A case whose base passes the hidden tests (`check: passes-at-base`) or whose original solution fails them (`check: fails-at-original`) is stored with `fair: false`, which replaces a `fair` written by hand. Any other failure of the check (`clone-failed`, `setup-failed`, `timeout`, `launch-failed`) writes nothing: the case stays as it was, so `run` still takes it if it has `fair: true`. Both kinds are on the `failed` line. Each case that passes and has no boolean `fair` is then asked, by `claude-fable-5-2` on a subscription entry (a paid entry is never used), whether its brief states what its tests check; the answer sets `fair`, and `unfair` needs quotes from the case. It has no `--cases` flag. Output is counts and case ids. |
 | `run --role <R> --models <id,...> --efforts <level,...> [--role-file <path>] [--cases <id,...>] [--runs <from-to>] [--concurrency <c>] [--dry-run]` | Runs the role on each case for every model and effort, sandboxed, and grades it with the hidden tests. `--dry-run` prints the units, the cases per repository and the noise floor, and starts nothing. |
 | `report --role <R> [--json]` | Prints one row per role hash, model and effort, then the noise floor, the saturated cases, the finalists and the notes. |
 | `compare --role <R> --before <model>/<effort>@<roleHash> --after <model>/<effort>@<roleHash> [--runs <from-to>] [--json]` | The before/after verdict of two arms of one role: `better`, `worse` or `not enough data`. |
@@ -557,7 +557,9 @@ transcripts under `<evals>/matrix/transcripts/`. A change to a role's model, eff
 
 - Models are full ids (`claude-<family>-<version>`, matched by `^claude-[a-z]+-\d{1,2}(-\d{1,2})?$`), never aliases.
   Efforts are `low`, `medium`, `high`, `xhigh` or `max`. `--role-file` defaults to `plugins/roles/agents/<R>.md` of the
-  checkout that holds the current directory; outside a triqual checkout pass `--role-file`. `--cases` defaults to every case
+  checkout that holds the running command, else of the checkout that holds the current directory; with neither, pass
+  `--role-file`. Pass it also to measure an edited role: run from another worktree, the running command's own copy wins
+  over the edited one. `--cases` defaults to every case
   with `fair: true`; explicit ids are used whatever their `fair`. `--runs` defaults to `1-1` and `--concurrency` to 3.
 - Each unit runs in a throwaway clone of the case's repository at its base commit, set up by the repository's `setup`
   command. The agent runs under `sandbox-exec` with bypass permissions, and the hidden tests grade it under the same profile.
@@ -573,15 +575,17 @@ transcripts under `<evals>/matrix/transcripts/`. A change to a role's model, eff
 - Time limits: the agent gets 2400 seconds; the repository's `setup` command gets its `timeoutSeconds` (default 600); the
   hidden tests get 600 seconds.
 - Each unit's stream output is kept at `<evals>/matrix/transcripts/<sha256>.jsonl`, where the name is the sha256 of the JSON
-  array `[role, roleHash, model, effort, case, run]` and the OAuth token is redacted. A new start of the same unit replaces
-  it. No command maps a case to its file.
+  array `[role, roleHash, model, effort, case, run]` and the OAuth token is redacted. The redaction comes after the agent
+  ends, so the transcript of a run interrupted mid-unit (for example with Ctrl-C) may be unredacted: the same 0600 file
+  can then hold the token in clear. It stays until the same unit starts its agent again, which removes it first; a unit
+  with another role hash, model, effort, case or run writes another file. No command maps a case to its file.
 - It refuses a `roles:` prefix, a model alias or a missing sandbox, and exits 1 when every credential entry hit a usage
   limit. Exit 0 when every unit was recorded or for `--help` and `--dry-run`; 2 on a usage error.
 
 `report`:
 
 - Each row gives the cases, the pass rate with its 95% interval (clustered by case), the share of cases passed in every run,
-  the median and 90th-percentile cost and seconds, the cache-read share, the timeouts, the refusals, the errors and the pass
+  the median cost, the median and 90th-percentile seconds, the cache-read share, the timeouts, the refusals, the errors and the pass
   rate by gold model. Errors count the `errors.jsonl` rows of the role and the graded rows whose model was not the one asked for. A unit
   with no result is left out of the count and is never counted as failed.
 - `noise floor` is `1/sqrt(cases x runs)` for the combination with the fewest units; the line names that combination when
