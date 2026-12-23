@@ -31,7 +31,7 @@ A script is accepted when it meets all three rules.
 
 1. **Every `agent()` names its model.**
    - `agentType: "roles:<name>"` for one of the ten [`roles`](../roles/README.md) agents, which
-     maps to that role's model (map below), or
+     maps to that role's model ([Role models](#role-models)), or
    - a string-literal `model:` that contains `fable`, `opus`, `sonnet` or `haiku`.
 
    Denied: any other model string (for example `gpt-5`), a `model:` that is not a string literal,
@@ -100,6 +100,17 @@ test (`test/roles-consistency.test.mjs` at the repository root) keeps it equal t
 | `brief-writer`, `tdd-implementer`, `safety-reviewer`, `review-fixer`, `phase-orchestrator` | sonnet |
 | `complex-implementer`, `spec-reviewer`, `final-adversarial-reviewer`, `planner` | opus |
 
+A model you set for a role counts too. Both checks read `roles.claude.<role>.model` from
+`~/.config/triqual/config.json` (`~/.config/claude-methodology/config.json` when the `triqual` directory is
+absent), and count the role under the costlier of its family above and yours: fable, then opus, sonnet, haiku.
+So a role raised to a costlier model is counted under that model, and a role lowered to a cheaper one stays
+counted under the family above. The value is `sonnet`, `opus`, `haiku`, `fable` or a full `claude-` id. A
+missing or broken file, or any other value, keeps the table above.
+
+```json
+{ "roles": { "claude": { "hunter": { "model": "sonnet" } } } }
+```
+
 ## The `Agent` burst cap
 
 The Workflow check bounds one script. Agents started through the `Agent` tool, one at a time or
@@ -117,7 +128,7 @@ started `cap` agents of that model within the last window:
 | State directory | `$XDG_STATE_HOME/triqual/workflow-gate/`, else `~/.local/state/triqual/workflow-gate/` | none |
 
 - **The model of a start.** The `model` input wins when it names a family (`fable`, `opus`, `sonnet` or
-  `haiku`). Otherwise a `subagent_type` of `roles:<name>` takes that role's model from the table above. Anything
+  `haiku`). Otherwise a `subagent_type` of `roles:<name>` takes that role's model from [Role models](#role-models). Anything
   else (a built-in type such as `general-purpose`, an unknown `roles:` name, no type at all) is counted apart, in
   an `unresolved` bucket, and capped at the Opus cap.
 - **The session.** State is one file per `session_id`, and only an id that matches `^[A-Za-z0-9_-]{1,128}$`
