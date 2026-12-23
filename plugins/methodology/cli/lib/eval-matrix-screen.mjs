@@ -7,8 +7,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { askModel } from './eval-ask.mjs';
 import { childEnv, withChain } from './eval-auth.mjs';
-import { subscriptionEntries } from './eval-matrix-agent.mjs';
-import { loadCases, writeCaseJson } from './eval-matrix-cases.mjs';
+import { hasEmptyToken, methodologyPluginDir, subscriptionEntries } from './eval-matrix-agent.mjs';
+import { loadCases, namesLostBrief, writeCaseJson } from './eval-matrix-cases.mjs';
 import { existsAt } from './eval-matrix-git.mjs';
 import { validateCase } from './eval-matrix-grade.mjs';
 import { gitEnv, isExcluded, runShell, sourceRepo } from './eval-matrix-repos.mjs';
@@ -115,8 +115,15 @@ export async function screenCases({ role, evals, repos, env, home, chain, spawn,
   if (!sandbox.available()) throw new Error('no sandbox: /usr/bin/sandbox-exec is needed');
   const entries = subscriptionEntries(chain);
   if (entries.length === 0) throw new Error('the credential chain has no subscription entry (a paid entry is never used)');
+  if (hasEmptyToken(entries, env.HOME || home)) throw new Error('a credential entry has an empty token');
   const out = { checked: [], failed: [], fair: [], unfair: [], unknown: [] };
-  const cases = loadCases(evals, { role });
+  // A case whose brief is not there cannot be run: it is neither checked nor asked, and stays as it was.
+  const pluginDir = methodologyPluginDir(env.HOME || home);
+  const cases = loadCases(evals, { role }).filter((kase) => {
+    if (!namesLostBrief(kase.prompt, pluginDir)) return true;
+    out.failed.push(kase.id);
+    return false;
+  });
 
   const runRoot = mkdtempSync(join(tmpdir(), 'eval-matrix-screen-'));
   try {

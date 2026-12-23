@@ -106,6 +106,9 @@ export function briefPaths(prompt) {
   return [...new Set([...prompt.matchAll(WORK_PATH)].map((m) => m[1].slice(1)).filter((p) => p.endsWith('.md')))];
 }
 
+// The absolute .md paths a prompt names; a {{WORK}} or {{CASE}} path is not one.
+export const mdPathsOf = (prompt) => [...prompt.matchAll(ABS_PATH)].map((m) => m[0]).filter((p) => p.endsWith('.md'));
+
 // Maps report paths to {{WORK}}/replay-report.md, recovers .md briefs from their whole read, and flags the rest as lost; the work
 // paths are rewritten last, so a brief under a work dir is judged by its real path. A .md path is lost when `excluded(p)` holds,
 // or when it is outside the work dirs and `foreign(p)` holds: it belongs to another checkout.
@@ -173,13 +176,14 @@ function catPath(command, cwd) {
   return resolve(unquote(cat[1].raw), dir);
 }
 
-// The files the agent printed whole with `cat`: { path, content } of each successful, untruncated `cat <path>` call.
+// The files the agent printed whole with `cat`: { path, content } of each successful, untruncated `cat <path>` call. A file in
+// the call's `ownFiles`, which the dispatch had written before, is not one it was given.
 export function catReadsOf(bashes) {
   const reads = [];
   for (const b of bashes) {
     if (!b.ok || typeof b.output !== 'string' || b.output === '' || TRUNCATED_OUTPUT.test(b.output)) continue;
     const path = catPath(b.command, b.cwd);
-    if (path !== null) reads.push({ path, content: b.output });
+    if (path !== null && !b.ownFiles?.includes(path)) reads.push({ path, content: b.output });
   }
   return reads;
 }
@@ -264,20 +268,36 @@ export function dirsOf(bashes) {
 }
 
 // The directories the successful `git commit` calls ran in, in first-use order: its `git -C` target, else the last `cd` before it in
-// the same command, else the cwd of the bash call. A relative directory is resolved against that cwd.
+// the same command, else the cwd of the bash call. A relative directory is resolved against that cwd. One entry is null when the
+// text of a command does not give a commit's directory in full, so that it counts as held by no repository.
 const CD_ARG = /(?:^|[;&|(]\s*|\n\s*)cd\s+("[^"\n]+"|'[^'\n]+'|[^\s;&|)"']+)/g;
+// pushd, popd and a `cd` with no argument: each moves to a directory the command does not name.
+const HIDDEN_CD = /(?:^|[;&|(]\s*|\n\s*)(?:(?:pushd|popd)\b|cd[ \t]*(?=$|[;&|)\n]))/;
+
+// The directory of one commit call, `before` being its command up to it: absolute, null when not given in full, or undefined
+// when nothing names one and the cwd is unknown.
+function commitDirOf(call, before, cwd) {
+  if (/\s--git-dir\b/.test(call)) return null;
+  const named = [...call.matchAll(/(?:^|\s)-C\s+("[^"]*"|'[^']*'|\S+)/g)].map((m) => unquote(m[1]));
+  if (named.length > 1 || (named.length === 0 && HIDDEN_CD.test(before))) return null;
+  const cds = [...before.matchAll(CD_ARG)].map((m) => unquote(m[1]));
+  const dir = named[0] ?? cds.at(-1);
+  if (dir === undefined) return cwd ?? undefined;
+  if (UNSAFE_PATH.test(dir) || dir.startsWith('-')) return null;
+  if (posix.isAbsolute(dir)) return posix.normalize(dir).replace(/(.)\/$/, '$1');
+  // A relative path resolves against the cwd only when nothing in the command moved before it.
+  const moved = named.length > 0 ? cds.length > 0 || HIDDEN_CD.test(before) : cds.length > 1;
+  return moved || cwd === null ? null : posix.resolve(cwd, dir);
+}
+
 export function commitDirsOf(bashes) {
   const dirs = new Set();
   for (const b of bashes) {
     if (!b.ok) continue;
+    const cwd = typeof b.cwd === 'string' && posix.isAbsolute(b.cwd) ? b.cwd : null;
     for (const call of b.command.matchAll(COMMIT_CALL)) {
-      const named = /(?:^|\s)-C\s+("[^"]*"|'[^']*'|\S+)/.exec(call[0])?.[1] ?? null;
-      const cd = [...b.command.slice(0, call.index).matchAll(CD_ARG)].at(-1)?.[1] ?? null;
-      const dir = named ?? cd;
-      if (dir === null) {
-        if (typeof b.cwd === 'string' && posix.isAbsolute(b.cwd)) dirs.add(b.cwd);
-      } else if (posix.isAbsolute(unquote(dir))) dirs.add(posix.normalize(unquote(dir)).replace(/(.)\/$/, '$1'));
-      else if (typeof b.cwd === 'string' && posix.isAbsolute(b.cwd)) dirs.add(posix.resolve(b.cwd, unquote(dir)));
+      const dir = commitDirOf(call[0], b.command.slice(0, call.index), cwd);
+      if (dir !== undefined) dirs.add(dir);
     }
   }
   return [...dirs];

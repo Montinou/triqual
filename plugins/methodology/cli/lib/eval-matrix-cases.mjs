@@ -1,7 +1,8 @@
 // The replay case store of the model x effort matrix: one directory per case under <evals>/replay/cases/<id>, with case.json.
 // A case that cannot be read is skipped, never a failure of the whole listing. node: built-ins only.
-import { readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { mdPathsOf } from './eval-matrix-text.mjs';
 
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 
@@ -50,4 +51,31 @@ export function writeCaseJson(dir, kase) {
   rmSync(tmp, { force: true });
   writeFileSync(tmp, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
   renameSync(tmp, file);
+}
+
+// Whether p is a readable file of the directory `dir`, both taken at their real paths.
+function readableIn(p, dir) {
+  try {
+    const real = realpathSync(p);
+    accessSync(real, constants.R_OK);
+    return statSync(real).isFile() && real.startsWith(`${realpathSync(dir)}/`);
+  } catch {
+    return false;
+  }
+}
+
+// Whether a case's prompt names an .md file by an absolute path that a unit cannot read: of the machine's files, the sandbox
+// opens to it only the installed plugin, `pluginDir` (null when there is none).
+export function namesLostBrief(prompt, pluginDir) {
+  return mdPathsOf(typeof prompt === 'string' ? prompt : '').some((p) => !readableIn(p, pluginDir));
+}
+
+// The lists of rows without those of a case marked fair: false, and the note that counts them (null when there is none). A row
+// whose case is not in the store is kept.
+export function withoutUnfair(cases, ...lists) {
+  const unfair = new Set(cases.filter((c) => c.fair === false).map((c) => c.id));
+  const left = lists.flat().filter((r) => unfair.has(r.case));
+  const note = left.length === 0
+    ? null : `${left.length} row(s) of ${new Set(left.map((r) => r.case)).size} case(s) marked fair: false are left out`;
+  return { kept: lists.map((list) => list.filter((r) => !unfair.has(r.case))), note };
 }

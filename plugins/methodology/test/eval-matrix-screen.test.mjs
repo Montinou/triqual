@@ -288,3 +288,21 @@ test('triqual eval matrix screen is listed and answers --help', async () => {
   assert.equal(await evalMain(['matrix', 'screen', '--help'], { stdout, stderr: stdout }), 0);
   assert.match(stdout.text, /--role <R>/);
 });
+
+test('a case whose brief is not there is listed as failed, neither checked nor asked', async () => {
+  const fx = fixture({ cases: [{ prompt: 'Read your task brief first: /nowhere/briefs/task.md' }] });
+  const stored = readFileSync(fx.file('case-1'), 'utf8');
+  const r = await screen(fx);
+  assert.equal(r.code, 0);
+  assert.equal(r.out, 'checked 0\nfailed 1: case-1\nfair 0\nunfair 0\nunknown 0\n');
+  assert.equal(readFileSync(fx.file('case-1'), 'utf8'), stored);
+  assert.deepEqual([r.wraps.length, r.calls.length], [0, 0]);
+});
+
+test('an empty subscription token is refused before anything runs', async () => {
+  const fx = fixture({ chain: [PRO, { name: 'empty', env: { CLAUDE_CODE_OAUTH_TOKEN: '' } }] });
+  const r = await screen(fx);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /empty token/);
+  assert.deepEqual([r.wraps.length, r.calls.length], [0, 0]);
+});

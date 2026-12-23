@@ -366,3 +366,13 @@ test('a missing role, an unknown argument or a dangling flag is exit 2', () => w
 test('SUMMARY names the command', () => {
   assert.match(SUMMARY, /matrix/);
 });
+
+test('the rows of a case marked fair: false are left out with a note, the rows of an absent case are kept', () => {
+  const rows = [row({ case: 'c1' }), row({ case: 'c2', outcome: 'tests-failed' }), row({ case: 'c3' })];
+  const r = matrixReport({
+    rows, errors: [errorRow({ case: 'c2' })], cases: [{ id: 'c1', fair: true }, { id: 'c2', fair: false }], role: 'tdd-implementer',
+  });
+  assert.deepEqual([r.rows[0].cases, r.rows[0].passRate, r.rows[0].errors], [2, 1, 0]);
+  assert.deepEqual(r.saturated, ['c1', 'c3']);
+  assert.ok(r.notes.includes('2 row(s) of 1 case(s) marked fair: false are left out'), r.notes.join('; '));
+});

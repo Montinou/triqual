@@ -547,8 +547,8 @@ transcripts under `<evals>/matrix/transcripts/`. A change to a role's model, eff
 
 | Action | What it does |
 |---|---|
-| `harvest --role <R> [--repo <name>]` | Reads the past dispatches of the role from the Claude Code transcripts and writes one case per task that has tests and source. No test command, setup or model runs. A stored case is never rewritten; only a missing `goldModel` is filled. Only the repositories of `~/.config/triqual/replay-repos.json` (or `$XDG_CONFIG_HOME/triqual/`) that have a `path` are read: `{ "<name>": { "setup": "<shell command>", "path": "<absolute path>", "exclude": ["<relative path>"], "timeoutSeconds": 600 } }`. `--repo` reads only that entry. Excluded dispatches are counted by reason: `no-subagent-transcript`, `brief-lost`, `no-commit`, `unreachable`, `no-tests`, `no-source`, `no-test-command`, `no-setup`, `duplicate`. An `exclude` path is literal: `*`, `?`, `[`, `\` and `.` are refused at load, and a mistyped or case-mismatched one matches nothing. |
-| `screen --role <R>` | For each case without a passing check, the original solution must pass the hidden tests and the untouched base must fail them, both under `sandbox-exec` (required). A case whose base passes the hidden tests (`check: passes-at-base`) or whose original solution fails them (`check: fails-at-original`) is stored with `fair: false`, which replaces a `fair` written by hand. Any other failure of the check (`clone-failed`, `setup-failed`, `timeout`, `launch-failed`) writes nothing: the case stays as it was, so `run` still takes it if it has `fair: true`. Both kinds are on the `failed` line. Each case that passes and has no boolean `fair` is then asked, by `claude-fable-5-2` on a subscription entry (a paid entry is never used), whether its brief states what its tests check; the answer sets `fair`, and `unfair` needs quotes from the case. It has no `--cases` flag. Output is counts and case ids. |
+| `harvest --role <R> [--repo <name>]` | Reads the past dispatches of the role from the Claude Code transcripts and writes one case per task that has tests and source. No test command, setup or model runs. A stored case is never rewritten; only a missing `goldModel` is filled, so write `exclude` before the first harvest of a repository: a later change needs that repository's cases deleted and harvested again. Only the repositories of `~/.config/triqual/replay-repos.json` (or `$XDG_CONFIG_HOME/triqual/`) that have a `path` are read: `{ "<name>": { "setup": "<shell command>", "path": "<absolute path>", "exclude": ["<relative path>"], "timeoutSeconds": 600 } }`. `--repo` reads only that entry. A dispatch belongs to an entry only through the entry's own checkout: its `path`, a directory under it or a worktree the repository still registers, never a directory that only shares the name. A commit whose directory the command does not give in full (a variable, `~`, `pushd`, a relative `cd` after another, `--git-dir`, `cd --`) is matched by its sha only. A file the dispatch wrote before reading it is not a brief. Excluded dispatches are counted by reason: `no-subagent-transcript`, `brief-lost`, `no-commit`, `unreachable`, `no-tests`, `no-source`, `no-test-command`, `no-setup`, `duplicate`. An `exclude` path is literal: `*`, `?`, `[`, `\` and `.` are refused at load, and a mistyped or case-mismatched one matches nothing. |
+| `screen --role <R>` | For each case without a passing check, the original solution must pass the hidden tests and the untouched base must fail them, both under `sandbox-exec` (required). A case whose base passes the hidden tests (`check: passes-at-base`) or whose original solution fails them (`check: fails-at-original`) is stored with `fair: false`, which replaces a `fair` written by hand. Any other failure of the check (`clone-failed`, `setup-failed`, `timeout`, `launch-failed`) writes nothing: the case stays as it was, so `run` does not take it by default. Both kinds are on the `failed` line, as is a case whose prompt names a brief that is not there (see `run`), which is neither checked nor asked. Each case that passes and has no boolean `fair` is then asked, by `claude-fable-5-2` on a subscription entry (a paid entry is never used), whether its brief states what its tests check; the answer sets `fair`, and `unfair` needs quotes from the case. It has no `--cases` flag, and it refuses an empty subscription token. Output is counts and case ids. |
 | `run --role <R> --models <id,...> --efforts <level,...> [--role-file <path>] [--cases <id,...>] [--runs <from-to>] [--concurrency <c>] [--dry-run]` | Runs the role on each case for every model and effort, sandboxed, and grades it with the hidden tests. `--dry-run` prints the units, the cases per repository and the noise floor, and starts nothing. |
 | `report --role <R> [--json]` | Prints one row per role hash, model and effort, then the noise floor, the saturated cases, the finalists and the notes. |
 | `compare --role <R> --before <model>/<effort>@<roleHash> --after <model>/<effort>@<roleHash> [--runs <from-to>] [--json]` | The before/after verdict of two arms of one role: `better`, `worse` or `not enough data`. |
@@ -560,9 +560,15 @@ transcripts under `<evals>/matrix/transcripts/`. A change to a role's model, eff
   checkout that holds the running command, else of the checkout that holds the current directory; with neither, pass
   `--role-file`. Pass it also to measure an edited role: run from another worktree, the running command's own copy wins
   over the edited one. `--cases` defaults to every case
-  with `fair: true`; explicit ids are used whatever their `fair`. `--runs` defaults to `1-1` and `--concurrency` to 3.
+  with `fair: true` and `check: pass`, and the command says how many fair cases it left out for lack of a passing check;
+  explicit ids are used whatever their `fair` and `check`. `--runs` defaults to `1-1` and `--concurrency` to 3.
+- A case whose prompt names an absolute `.md` path that is not a readable file of the installed methodology plugin (the
+  only one a unit can read; `{{WORK}}` and `{{CASE}}` paths are not concerned) is not run, also when `--cases` names it,
+  and its id is printed.
 - Each unit runs in a throwaway clone of the case's repository at its base commit, set up by the repository's `setup`
   command. The agent runs under `sandbox-exec` with bypass permissions, and the hidden tests grade it under the same profile.
+  The prompt and every file of the case are filled with the clone's paths, and each `node <path>/test-lock --` in them
+  names a `test-lock` of the unit that runs the command with no lock (the real one cannot run under the sandbox).
   It needs the macOS sandbox, a subscription entry with `CLAUDE_CODE_OAUTH_TOKEN` in the credential chain, and methodology
   installed at user scope. Only subscription entries are used; there is no paid option.
 - A graded run is a line of `results.jsonl` with an outcome: `pass`; `tests-failed` (the hidden tests fail, or their command
@@ -575,10 +581,16 @@ transcripts under `<evals>/matrix/transcripts/`. A change to a role's model, eff
 - Time limits: the agent gets 2400 seconds; the repository's `setup` command gets its `timeoutSeconds` (default 600); the
   hidden tests get 600 seconds.
 - Each unit's stream output is kept at `<evals>/matrix/transcripts/<sha256>.jsonl`, where the name is the sha256 of the JSON
-  array `[role, roleHash, model, effort, case, run]` and the OAuth token is redacted. The redaction comes after the agent
-  ends, so the transcript of a run interrupted mid-unit (for example with Ctrl-C) may be unredacted: the same 0600 file
-  can then hold the token in clear. It stays until the same unit starts its agent again, which removes it first; a unit
-  with another role hash, model, effort, case or run writes another file. No command maps a case to its file.
+  array `[role, roleHash, model, effort, case, run]`. The OAuth token is replaced line by line before the stream is
+  written, so the file never holds it in clear, also when the run is interrupted or killed; a token the agent prints
+  encoded or split is not matched. An interrupted unit's transcript may be cut short, and it stays until the same unit
+  starts its agent again, which removes it first; a unit with another role hash, model, effort, case or run writes another
+  file. An interrupted or killed run also leaves its unit directories under `$TMPDIR/triqual-matrix/` (the clone and
+  whatever the agent wrote there, with nothing replaced), and a kill of the runner alone leaves the agent running until it
+  ends or reaches its time limit. No command maps a case to its file.
+- A case edited in place keeps its recorded results, since a unit's key does not cover the case's content. To harden a
+  case, copy it under a new id (the directory name and `id`), remove the copy's `check` and `fair` so that `screen` judges
+  it again, and set `fair: false` on the old one.
 - It refuses a `roles:` prefix, a model alias or a missing sandbox, and exits 1 when every credential entry hit a usage
   limit. Exit 0 when every unit was recorded or for `--help` and `--dry-run`; 2 on a usage error.
 
@@ -588,6 +600,8 @@ transcripts under `<evals>/matrix/transcripts/`. A change to a role's model, eff
   the median cost, the median and 90th-percentile seconds, the cache-read share, the timeouts, the refusals, the errors and the pass
   rate by gold model. Errors count the `errors.jsonl` rows of the role and the graded rows whose model was not the one asked for. A unit
   with no result is left out of the count and is never counted as failed.
+- The rows of a case stored with `fair: false` are left out, here and in `compare`, and a note (a warning in `compare`)
+  counts them; the rows of a case that is no longer in the store are kept.
 - `noise floor` is `1/sqrt(cases x runs)` for the combination with the fewest units; the line names that combination when
   another one has more units.
 - `saturated` lists the cases that every combination which ran them passed, with `run by k of n combinations` when not all

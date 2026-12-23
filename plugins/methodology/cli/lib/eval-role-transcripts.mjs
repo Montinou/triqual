@@ -128,15 +128,27 @@ export function subagentActivity(file) {
   for (const rec of recs) if (typeof rec.cwd === 'string' && rec.cwd !== '') cwds.add(rec.cwd);
   const reads = [];
   const bashes = [];
+  // The files the transcript has written so far: a later read of one gives back its own work, never a brief.
+  const written = new Set();
   for (const u of uses) {
     const r = results.get(u.id);
     if (!r) continue;
-    if (u.name === 'Read' && typeof u.input.file_path === 'string' && !r.isError
+    const target = u.input.file_path ?? u.input.notebook_path;
+    if ((u.name === 'Write' || EDIT_TOOLS.has(u.name)) && typeof target === 'string' && !r.isError) {
+      written.add(posix.normalize(target));
+    } else if (u.name === 'Read' && typeof u.input.file_path === 'string' && !r.isError
+      && !written.has(posix.normalize(u.input.file_path))
       && [u.input.offset, u.input.limit].every((v) => v === undefined || v === null)) {
       const content = r.text.split('\n').map((line) => line.replace(LINE_NUMBER, '')).join('\n');
       reads.push({ path: u.input.file_path, content });
     } else if (u.name === 'Bash' && typeof u.input.command === 'string') {
-      bashes.push({ command: u.input.command, ok: !r.isError, output: r.text, cwd: typeof u.cwd === 'string' ? u.cwd : undefined });
+      const ownFiles = [...written];
+      bashes.push({
+        command: u.input.command, ok: !r.isError, output: r.text, cwd: typeof u.cwd === 'string' ? u.cwd : undefined,
+        ...(ownFiles.length > 0 && { ownFiles }),
+      });
+      // A failed command may have written its file too.
+      for (const file of bashWritesOf(u.input.command, u.cwd)) written.add(file);
     }
   }
   const times = recs.map((rec) => (typeof rec.timestamp === 'string' ? Date.parse(rec.timestamp) : NaN)).filter((t) => !Number.isNaN(t));

@@ -4,10 +4,12 @@
 // The messages it returns hold counts, ids and names, never case or transcript text. node: built-ins only.
 //
 // Setup, cloning and grading are synchronous, so they block this process while other agents run. Each agent therefore runs
-// under a small launcher process that keeps its own time limit and writes the stream straight to the transcript file.
+// under a small launcher process that keeps its own time limit and writes the stream to the transcript file as it arrives,
+// with the token replaced, so that no transcript holds it, also when the run is interrupted.
 import { spawnSync } from 'node:child_process';
 import {
-  accessSync, constants, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync,
+  accessSync, constants, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync,
+  writeFileSync,
 } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
@@ -16,8 +18,10 @@ import {
   AuthError, ChainExhausted, LIMIT_NOTE, authPath, childEnv, isLimit, loadChain, withChain,
 } from './eval-auth.mjs';
 import { spawnCapture } from './eval-judge.mjs';
-import { agentsJson, claudeArgs, fillPrompt, methodologyPluginDir, modelOk, subscriptionEntries, writeShim } from './eval-matrix-agent.mjs';
-import { caseRole, loadCases } from './eval-matrix-cases.mjs';
+import {
+  agentsJson, claudeArgs, fillPrompt, hasEmptyToken, methodologyPluginDir, modelOk, subscriptionEntries, writeShim,
+} from './eval-matrix-agent.mjs';
+import { caseRole, loadCases, namesLostBrief } from './eval-matrix-cases.mjs';
 import { cloneAt } from './eval-matrix-clone.mjs';
 import { mainCheckout } from './eval-matrix-git.mjs';
 import { gradeRun, gradingEnv } from './eval-matrix-grade.mjs';
@@ -47,8 +51,9 @@ const LOCK_TRIES = 30;
 const PROVIDER_SETTING = /^(ANTHROPIC_|CLAUDE_CODE_USE_|CLAUDE_CODE_OAUTH_TOKEN$)/;
 const HERE = dirname(fileURLToPath(import.meta.url));
 
-// Run by node with one JSON argument: starts `argv` as the leader of its own process group with stdin from the file `input`
-// and stdout into the file `output` (0600), and prints { code, timedOut } or { spawnError }. At `ms`, and again when the
+// Run by node with one JSON argument: starts `argv` as the leader of its own process group with stdin from the file `input`,
+// writes its stdout into the file `output` (0600) one whole line at a time, with the CLAUDE_CODE_OAUTH_TOKEN of its
+// environment replaced, and prints { code, timedOut } or { spawnError }. At `ms`, and again when the
 // leader exits, it stops and then kills what it can prove descends from the agent: Claude Code starts each shell command in
 // a group of its own, so killing the agent's group is not enough. It reads the process table every 200 ms; a process is
 // proven by its parent, or by a group a proven process was in, and stays known by pid and start time after it is
@@ -60,7 +65,17 @@ const spec = JSON.parse(process.argv[1]);
 const input = fs.openSync(spec.input, 'r');
 const output = fs.openSync(spec.output, 'w', 0o600);
 fs.fchmodSync(output, 0o600);
-const child = spawn(spec.argv[0], spec.argv.slice(1), { detached: true, stdio: [input, output, 'ignore'] });
+const oauth = process.env.CLAUDE_CODE_OAUTH_TOKEN;
+const write = (text) => fs.writeFileSync(output, oauth ? text.split(oauth).join('[credential removed]') : text);
+const child = spawn(spec.argv[0], spec.argv.slice(1), { detached: true, stdio: [input, 'pipe', 'ignore'] });
+// A token holds no newline, so a whole line holds all of it or none; the unfinished line is kept here.
+let partial = [];
+child.stdout?.setEncoding('utf8').on('data', (chunk) => {
+  const end = chunk.lastIndexOf('\\n') + 1;
+  if (end === 0) { partial.push(chunk); return; }
+  write(partial.join('') + chunk.slice(0, end));
+  partial = [chunk.slice(end)];
+});
 let known = new Map();
 let groups = new Set([child.pid]);
 const table = () => {
@@ -114,7 +129,22 @@ if (child.pid) {
 }
 const done = (out) => { clearInterval(sampler); clearTimeout(timer); process.stdout.write(JSON.stringify(out)); };
 child.on('error', (err) => done({ spawnError: err.code || 'error' }));
-child.on('exit', (code) => { sweep(); done({ code, timedOut }); });
+child.on('exit', (code) => {
+  clearInterval(sampler);
+  clearTimeout(timer);
+  sweep();
+  // What is left in the pipe is read first; a process the sweep missed must not hold it open.
+  let grace;
+  const finish = () => {
+    clearTimeout(grace);
+    child.removeListener('close', finish);
+    child.stdout?.destroy();
+    write(partial.join(''));
+    done({ code, timedOut });
+  };
+  child.on('close', finish);
+  grace = setTimeout(finish, 2000);
+});
 `;
 
 // A failure that ends the whole run; its message is safe to print.
@@ -134,6 +164,17 @@ function defaultRoleFile(role, cwd) {
     if (existsSync(file)) return file;
   }
   return null;
+}
+
+// Rewrites every file under `dir` with `fill`, as the prompt is.
+function fillFiles(dir, fill) {
+  for (const entry of readdirSync(dir, { recursive: true, withFileTypes: true })) {
+    if (!entry.isFile()) continue;
+    const file = join(entry.parentPath, entry.name);
+    const text = readFileSync(file, 'utf8');
+    const filled = fill(text);
+    if (filled !== text) writeFileSync(file, filled);
+  }
 }
 
 // The real path of `claude` on the caller's PATH, or null.
@@ -229,13 +270,25 @@ export async function runMatrix({
 
   const stored = loadCases(evals, { role: caseRole(role) });
   let cases;
-  if (caseIds === undefined) cases = stored.filter((c) => c.fair === true);
-  else {
+  let unchecked = 0;
+  if (caseIds === undefined) {
+    const fair = stored.filter((c) => c.fair === true);
+    cases = fair.filter((c) => c.check === 'pass');
+    unchecked = fair.length - cases.length;
+  } else {
     const unknown = caseIds.filter((id) => !stored.some((c) => c.id === id));
     if (unknown.length > 0) return usage(`unknown case ${unknown.map(clip).join(', ')}`);
     cases = stored.filter((c) => caseIds.includes(c.id));
   }
-  if (cases.length === 0) return refuse(`no fair case for ${caseRole(role)} in the case store`);
+  const pluginDir = methodologyPluginDir(home);
+  const lost = cases.filter((c) => namesLostBrief(c.prompt, pluginDir)).map((c) => c.id);
+  cases = cases.filter((c) => !lost.includes(c.id));
+  // What was left out, said with whatever the run returns.
+  const left = [
+    unchecked > 0 && `${unchecked} fair case(s) left out: no passing check`,
+    lost.length > 0 && `not run, a brief the prompt names is not there: case ${lost.join(', ')}`,
+  ].filter(Boolean);
+  if (cases.length === 0) return refuse(left.join('; ') || `no fair case for ${caseRole(role)} in the case store`);
 
   const hash = roleHash(roleText);
   const all = unitsOf({ role, hash, cases, ...options });
@@ -245,7 +298,9 @@ export async function runMatrix({
   if (dryRun) {
     const repos = {};
     for (const kase of cases) tally(repos, kase.repoName);
-    return { code: 0, summary: { ...summary, cases: repos, noiseFloor: 1 / Math.sqrt(cases.length * options.runNumbers.length) } };
+    const noiseFloor = 1 / Math.sqrt(cases.length * options.runNumbers.length);
+    const message = left.join('; ') || undefined;
+    return { code: 0, summary: { ...summary, cases: repos, noiseFloor, message } };
   }
 
   let repos;
@@ -256,13 +311,12 @@ export async function runMatrix({
   let chain;
   try {
     chain = subscriptionEntries(loadChain(authPath(env, home)));
-    if (chain.some((entry) => !childEnv(entry, {}, { home }).CLAUDE_CODE_OAUTH_TOKEN)) return refuse('a credential entry has an empty token');
+    if (hasEmptyToken(chain, home)) return refuse('a credential entry has an empty token');
   } catch (err) {
     if (err instanceof AuthError) return refuse(err.message);
     throw err;
   }
   if (chain.length === 0) return refuse('no subscription entry in the credential chain (only CLAUDE_CODE_OAUTH_TOKEN entries that are not paid)');
-  const pluginDir = methodologyPluginDir(home);
   if (pluginDir === null || !existsSync(pluginDir)) return refuse('the methodology plugin is not installed at user scope');
   const pluginVersion = userInstalls(home).methodology.version;
   const claudeBin = findClaude(env);
@@ -337,9 +391,13 @@ export async function runMatrix({
       if (setupPaths === null) return null;
       const caseDir = join(unit.root, 'case');
       mkdirSync(caseDir, { recursive: true });
-      if (existsSync(join(kase.dir, 'files'))) cpSync(join(kase.dir, 'files'), join(caseDir, 'files'), { recursive: true });
+      const fill = (text) => fillPrompt(text, { work: unit.clone, caseDir, bin: unit.bin });
+      if (existsSync(join(kase.dir, 'files'))) {
+        cpSync(join(kase.dir, 'files'), join(caseDir, 'files'), { recursive: true });
+        fillFiles(join(caseDir, 'files'), fill);
+      }
       const input = join(unit.tmp, 'prompt.txt');
-      writeFileSync(input, fillPrompt(kase.prompt, { work: unit.clone, caseDir }), { mode: 0o600 });
+      writeFileSync(input, fill(kase.prompt), { mode: 0o600 });
       return { source, base, setupPaths, input };
     } catch {
       return null;
@@ -472,7 +530,8 @@ export async function runMatrix({
     if (failure instanceof ChainExhausted) summary.message = `${LIMIT_NOTE} (tried: ${failure.tried.join(', ')}); run again to finish`;
     else if (failure instanceof Stop || failure instanceof AuthError) summary.message = failure.message;
     else if (failure !== null) summary.message = `a unit failed (${failure?.code ?? failure?.name ?? 'error'})`;
-    if (barred.size > 0) summary.message = [summary.message, `not run, ${[...barred].join('; ')}`].filter(Boolean).join('; ');
+    const skipped = barred.size > 0 ? `not run, ${[...barred].join('; ')}` : null;
+    summary.message = [summary.message, skipped, ...left].filter(Boolean).join('; ') || undefined;
     return { code: failure === null ? 0 : 1, summary };
   } finally {
     drop(runRoot);

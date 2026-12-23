@@ -79,9 +79,17 @@ test('testCommandOf takes no command whose env prefix carries a credential', () 
     "MY_TOKEN=t sh -c 'npm test'",
     "sh -c 'MY_TOKEN=t npm test'",
     'MY_SECRET=s node /p/test-lock -- npm test',
+    'api_key=x npm test',
+    'DB_URL=PG://user@db.example.invalid/app npm test',
+    'DB_URL=pg://user:@db.example.invalid/app npm test',
   ]) assert.equal(of(command), null, command);
-  const plain = 'NODE_ENV=test DB_URL=pg://db.example.invalid/app npm test';
-  assert.equal(of(plain), plain);
+  // An @ after the path, the query or the fragment began is not user information.
+  for (const plain of [
+    'NODE_ENV=test DB_URL=pg://db.example.invalid/app npm test',
+    'DOCS_URL=https://example.invalid/a@b npm test',
+    'DOCS_URL=https://example.invalid?a=b@c npm test',
+    'DOCS_URL=https://example.invalid#a@b npm test',
+  ]) assert.equal(of(plain), plain);
 });
 
 test('testCommand paths under the work dirs become {{WORK}}', () => {
@@ -253,4 +261,18 @@ test('bashWritesOf, taskOf and planOf are the role-transcript ones', () => {
   assert.equal(bashWritesOf, role.bashWritesOf);
   assert.equal(taskOf, role.taskOf);
   assert.equal(planOf, role.planOf);
+});
+test('commitDirsOf gives null for a commit directory it cannot fully resolve', () => {
+  const of = (command) => commitDirsOf([{ command, ok: true, cwd: '/wt/listed' }]);
+  for (const command of [
+    'cd "$W" && git commit -q -m x',
+    'git -C ~/client-app commit -q -m x',
+    'pushd /x/client-app && git commit -q -m x',
+    'cd /x/client-app && cd sub && git commit -q -m x',
+    'git --git-dir=/x/client-app/.git commit -q -m x',
+    'cd -- /x/client-app && git commit -q -m x',
+  ]) assert.deepEqual(of(command), [null], command);
+  // A directory git is given in full decides, whatever came before; one relative cd resolves against the cwd.
+  assert.deepEqual(of('pushd /x/a && git -C /x/b commit -q -m x'), ['/x/b']);
+  assert.deepEqual(of('cd sub && git commit -q -m x'), ['/wt/listed/sub']);
 });

@@ -4,6 +4,7 @@
 // given. Groups by the row's model and effort, never by modelsSeen. node: built-ins only.
 import { quantile } from './eval-stats.mjs';
 import { bootstrapMean } from './eval-matrix-stats.mjs';
+import { withoutUnfair } from './eval-matrix-cases.mjs';
 
 // The effort levels, lowest first.
 export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
@@ -119,7 +120,9 @@ function rowOf(group, goldOf) {
 }
 
 export function matrixReport({ rows, errors, cases, role }) {
-  const mine = rows.filter((r) => bare(r.role) === role);
+  const { kept: [mine, failures], note: unfair } = withoutUnfair(
+    cases, rows.filter((r) => bare(r.role) === role), errors.filter((e) => bare(e.role) === role),
+  );
   // A result whose model check failed did not run the arm's model: it is an error of its combination, not a result.
   const valid = mine.filter((r) => r.modelOk !== false);
   const kase = new Map(cases.map((c) => [c.id, c]));
@@ -132,7 +135,7 @@ export function matrixReport({ rows, errors, cases, role }) {
     return groups.get(k);
   };
   for (const r of valid) groupOf(r).rows.push(r);
-  for (const r of [...errors.filter((e) => bare(e.role) === role), ...mine.filter((r) => r.modelOk === false)]) {
+  for (const r of [...failures, ...mine.filter((r) => r.modelOk === false)]) {
     groupOf(r).errors += 1;
   }
   const sorted = [...groups.values()]
@@ -157,6 +160,7 @@ export function matrixReport({ rows, errors, cases, role }) {
   const notes = ['The finalists are picked from run 1 of the newest role hash: run 1 picks candidates and does not rank them.'];
   const coverage = coverageNote(sorted, hash);
   if (coverage !== null) notes.push(coverage);
+  if (unfair !== null) notes.push(unfair);
   if (role === 'complex-implementer') {
     notes.push('complex-implementer is scored on the tdd-implementer cases, which are easier than its real dispatches, so its pass rates read high.');
   }

@@ -1,11 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { commonRuns, compare } from '../cli/lib/eval-matrix-compare.mjs';
 import { appendResult } from '../cli/lib/eval-matrix-results.mjs';
+import { casesDir, writeCaseJson } from '../cli/lib/eval-matrix-cases.mjs';
 import { main, SUMMARY } from '../cli/eval-matrix-compare.mjs';
 import { main as evalMain } from '../cli/eval.mjs';
 
@@ -262,3 +263,18 @@ test('CONTRIBUTING.md names the compare command', () => {
   assert.ok(contributing.includes('triqual eval matrix compare --role <role> --before <model>/<effort>@<roleHash> --after <model>/<effort>@<roleHash>'));
   assert.ok(contributing.includes('no replay cases for this role'));
 });
+
+test('the rows of a case marked fair: false do not decide the verdict, and a warning counts them', () => withStore(async ({ evals, env }) => {
+  for (const r of worseRows(30, 4)) appendResult(evals, r);
+  const argv = ['--role', 'tdd-implementer', '--before', specOf(LOW), '--after', specOf(HIGH), '--json'];
+  // With no case in the store every row is kept.
+  assert.equal(JSON.parse((await runCli(argv, env)).out).verdict, 'worse');
+  for (const id of ids(4)) {
+    const dir = join(casesDir(evals), id);
+    mkdirSync(dir, { recursive: true });
+    writeCaseJson(dir, { id, role: 'tdd-implementer', fair: false });
+  }
+  const report = JSON.parse((await runCli(argv, env)).out);
+  assert.deepEqual([report.cases, report.verdict, report.onlyBefore], [26, 'not enough data', []]);
+  assert.ok(report.warnings.includes('8 row(s) of 4 case(s) marked fair: false are left out'), report.warnings.join('; '));
+}));

@@ -203,9 +203,9 @@ test('a hidden test is not restored through a link that leaves the clone', () =>
   assert.equal(existsSync(join(outside, 'b.test.mjs')), false);
 });
 
-test('grading gets no credential and no GIT_* variable', () => {
+test('grading gets no credential and no GIT_* variable but GIT_CONFIG_NOSYSTEM', () => {
   assert.deepEqual(Object.keys(gradingEnv({ PATH: 'p', GH_TOKEN: 'x', ANTHROPIC_API_KEY: 'y', CLAUDE_CODE_OAUTH_TOKEN: 'z' })), ['PATH']);
-  assert.deepEqual(Object.keys(gradingEnv({ PATH: 'p', GIT_DIR: 'g', GIT_CONFIG_NOSYSTEM: '1', DB_PASSWORD: 'p', MY_SECRET: 's' })), ['PATH']);
+  assert.deepEqual(Object.keys(gradingEnv({ PATH: 'p', GIT_DIR: 'g', GIT_CONFIG_NOSYSTEM: '1', DB_PASSWORD: 'p', MY_SECRET: 's' })), ['PATH', 'GIT_CONFIG_NOSYSTEM']);
 });
 
 test('grading keeps no XDG_* variable, so git reads no configuration from the home', () => {

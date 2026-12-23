@@ -107,6 +107,7 @@ function stepRecords(step, i, cwd) {
   const use = (name, input) => rec('assistant', [{ type: 'tool_use', id, name, input }]);
   const result = (content, isError) => rec('user', [{ type: 'tool_result', tool_use_id: id, content, ...(isError ? { is_error: true } : {}) }]);
   if (step.read !== undefined) return [use('Read', { file_path: step.read }), result(step.text)];
+  if (step.write !== undefined) return [use('Write', { file_path: step.write, content: step.text }), result('ok')];
   return [use('Bash', { command: step.bash }), result(step.out ?? '', step.err === true)];
 }
 
@@ -376,6 +377,8 @@ test('a removed worktree is read from the entry path', () => {
   const gone = join(root, 'elsewhere', 'old-wt');
   const nested = join(listed, '.worktrees', 'gone');
   const inside = join(listed, '.claude', 'worktrees', 'old-wt');
+  git(listed, ['worktree', 'add', '-q', '--detach', gone]);
+  rmSync(gone, { recursive: true });
   const { r, read } = run([
     dispatch('r1', 'bee', sha.bee, { cwd: gone, prompt: `Implement bee() in ${join(gone, 'src', 'bee.mjs')}.` }),
     dispatch('r2', 'kappa', sha.kappa, {
@@ -392,6 +395,7 @@ test('a removed worktree is read from the entry path', () => {
   assert.equal(read('r2').repoName, 'listed-repo');
   assert.equal(read('r2').prompt, 'Implement kappa() in {{WORK}}/pkg/src/kappa.mjs.');
   assert.equal(read('r2').testCommand, 'cd {{WORK}}/pkg && node --test test/kappa.test.mjs');
+  git(listed, ['worktree', 'prune']);
 });
 
 test('a second dispatch of the same commit is a duplicate', () => {
@@ -620,4 +624,57 @@ test('the command refuses bad usage, a bad repos file and an unreadable transcri
   const help = await cli(['--help']);
   assert.equal(help.code, 0);
   assert.match(help.out, /matrix harvest --role/);
+});
+
+test('a quiet commit in a directory that is not fully resolved is never matched by its subject', () => {
+  const quiet = [ran('node --test test/quiet.test.mjs'), ran('cd "$W" && git commit -q -m "feat: quiet change"')];
+  const { r } = run([dispatch('v1', 'quiet', sha.quiet, { steps: quiet })]);
+  assert.deepEqual(r, { found: 1, kept: 0, filled: 0, excluded: { ...none(), 'no-setup': 1 } });
+});
+
+test('an .md file the task wrote before reading it is not a brief', () => {
+  const made = join(listed, 'docs', 'answer.md');
+  const { r, evals } = run([
+    dispatch('w1', 'bee', sha.bee, {
+      prompt: `Implement bee() in src/bee.mjs and write ${made}.`,
+      steps: [{ write: made, text: 'SOLUTION\n' }, { read: made, text: 'SOLUTION\n' }, ...steps('bee', sha.bee)],
+    }),
+    dispatch('w2', 'quiet', sha.quiet, {
+      prompt: `Implement quiet() in src/quiet.mjs and write ${made}.`,
+      steps: [ran(`cat > ${made} <<'EOF'\nSOLUTION\nEOF`), ran(`cat ${made}`, 'SOLUTION\n'), ...steps('quiet', sha.quiet)],
+    }),
+  ]);
+  assert.deepEqual(r, { found: 2, kept: 0, filled: 0, excluded: { ...none(), 'brief-lost': 2 } });
+  assert.deepEqual(readdirSync(casesDir(evals)), []);
+  // Read first and written after: it was a brief, and it is stored as it was read.
+  const brief = join(root, 'briefs', 'ticked.md');
+  const read = run([dispatch('w3', 'bee', sha.bee, {
+    prompt: `Read ${brief} about bee.mjs.`,
+    steps: [{ read: brief, text: '# Brief\n' }, { write: brief, text: 'done\n' }, { read: brief, text: 'done\n' }, ...steps('bee', sha.bee)],
+  })]);
+  assert.equal(read.file('w3', 'ticked.md'), '# Brief\n');
+});
+
+test('a checkout that only has the directory name of a listed entry is not held', () => {
+  const twin = join(root, 'other', 'listed-repo');
+  init(twin);
+  write(twin, 'notes.md', 'Other notes.\n');
+  const notes = join(twin, 'notes.md');
+  const { r, evals } = run([dispatch('n1', 'bee', sha.bee, {
+    cwd: twin, prompt: `Implement bee() from ${notes}.`, steps: [{ read: notes, text: 'Other notes.\n' }, ...steps('bee', sha.bee)],
+  })]);
+  assert.deepEqual(r, { found: 1, kept: 0, filled: 0, excluded: { ...none(), 'no-setup': 1 } });
+  assert.deepEqual(readdirSync(casesDir(evals)), []);
+});
+
+test('a worktree the repository registers is held, wherever it is and whatever its name', () => {
+  const wt = join(root, 'elsewhere', 'spare');
+  git(listed, ['worktree', 'add', '-q', '--detach', wt]);
+  try {
+    const { r, read } = run([dispatch('n2', 'bee', sha.bee, { cwd: wt, prompt: `Implement bee() in ${join(wt, 'src', 'bee.mjs')}.` })]);
+    assert.equal(r.kept, 1);
+    assert.equal(read('n2').prompt, 'Implement bee() in {{WORK}}/src/bee.mjs.');
+  } finally {
+    git(listed, ['worktree', 'remove', '--force', wt]);
+  }
 });

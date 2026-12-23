@@ -8,6 +8,7 @@ import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { evalsDir } from './lib/eval-paths.mjs';
+import { caseRole, loadCases, withoutUnfair } from './lib/eval-matrix-cases.mjs';
 import { commonRuns, compare } from './lib/eval-matrix-compare.mjs';
 import { readResults } from './lib/eval-matrix-results.mjs';
 import { EFFORTS } from './lib/eval-matrix-report.mjs';
@@ -95,8 +96,12 @@ export async function main(argv, { env = process.env, stdout = process.stdout, s
     if (runs === null) return usage('--runs must be a range of runs from 1 up, such as 2-3');
   }
 
-  const rows = readResults(evalsDir(env, env.HOME || homedir())).filter((r) => bare(r.role) === role);
+  const evals = evalsDir(env, env.HOME || homedir());
+  const { kept: [rows], note } = withoutUnfair(
+    loadCases(evals, { role: caseRole(role) }), readResults(evals).filter((r) => bare(r.role) === role),
+  );
   const result = compare({ rows, before, after, runs });
+  if (note !== null) result.warnings.push(note);
   if (json) {
     stdout.write(`${JSON.stringify(result, null, 2)}\n`);
   } else {

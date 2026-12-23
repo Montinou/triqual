@@ -4,9 +4,9 @@
 // is run. No test command, no setup, no model. node: built-ins and the eval libraries only.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join, posix } from 'node:path';
+import { basename, dirname, join, posix, resolve } from 'node:path';
 import { casesDir, loadCases, writeCaseJson } from './eval-matrix-cases.mjs';
 import { TEST_FILE, caseFiles, existsAt, firstParent, resolveRef, textAt } from './eval-matrix-git.mjs';
 import { gitEnv, isExcluded } from './eval-matrix-repos.mjs';
@@ -35,18 +35,15 @@ export function caseId(role, toolUseId) {
   return createHash('sha256').update(`${role}\n${toolUseId}`).digest('hex').slice(0, 16);
 }
 
-// Whether a directory is under the entry's path or has a segment equal to the entry's name.
-const holds = (entry) => (dir) => dir === entry.path || dir.startsWith(`${entry.path}/`) || dir.split('/').includes(entry.name);
-
 // The listed repositories a dispatch belongs to: those that hold one of its directories, marked `committed` when a commit ran
 // in such a directory. The one named deepest comes first, then the longest path, and two entries of one path are one
-// candidate. Only strings are compared.
+// candidate. No git call is made.
 function entriesOf(entries, dirs, commitDirs) {
   const ranked = entries
-    .filter((entry) => dirs.some(holds(entry)))
+    .filter((entry) => dirs.some(entry.holds))
     .map((entry) => ({
       ...entry,
-      committed: commitDirs.some(holds(entry)),
+      committed: commitDirs.some(entry.holds),
       depth: Math.max(...dirs.map((dir) => dir.split('/').lastIndexOf(entry.name))),
     }))
     .sort((a, b) => b.depth - a.depth || b.path.length - a.path.length);
@@ -122,6 +119,32 @@ function inCheckout(p) {
   return false;
 }
 
+// The roots of the linked worktrees the repository registers, read without git: `.git/worktrees/<name>/gitdir` holds the path of
+// each one's `.git` file. A deleted worktree stays registered until it is pruned or removed.
+function worktreesOf(repo) {
+  const registry = join(repo, '.git', 'worktrees');
+  let names;
+  try {
+    names = readdirSync(registry);
+  } catch {
+    return [];
+  }
+  return names.flatMap((name) => {
+    try {
+      return [dirname(resolve(registry, name, readFileSync(join(registry, name, 'gitdir'), 'utf8').trim()))];
+    } catch {
+      return [];
+    }
+  });
+}
+
+// Whether a directory is the entry's own checkout: its path, a directory under it, or one of its registered worktrees. A
+// directory that only shares the entry's name is another repository's.
+function holdsOf(path) {
+  const roots = [path, realOf(path), ...worktreesOf(path)].filter(Boolean);
+  return (dir) => [dir, realOf(dir)].some((d) => d !== null && roots.some((root) => d === root || d.startsWith(`${root}/`)));
+}
+
 // The case of one dispatch, or the reason it is excluded. No git call comes before the entry is known. `plugins` is the home's
 // .claude/plugins directory. The replay sandbox opens only the installed methodology plugin directory under it, so the plugin
 // check below is broader than the sandbox: a file of another plugin there is kept too (a gap for a code change to close).
@@ -129,7 +152,8 @@ function deriveCase(d, { role, id, entries, plugins }) {
   if (d.subagentFile === null) return { reason: 'no-subagent-transcript' };
   const act = subagentActivity(d.subagentFile);
   // The directories the work happened in: the cwds and every directory a command cd'd, git -C'd or committed in.
-  const commitDirs = commitDirsOf(act.bashes);
+  const committedIn = commitDirsOf(act.bashes);
+  const commitDirs = committedIn.filter((dir) => dir !== null);
   const known = [...new Set([d.cwd, ...act.cwds, ...dirsOf(act.bashes), ...commitDirs]
     .filter((dir) => typeof dir === 'string' && posix.isAbsolute(dir)).map(trimSlash))];
   const candidates = entriesOf(entries, known, commitDirs);
@@ -139,13 +163,15 @@ function deriveCase(d, { role, id, entries, plugins }) {
   const times = [Date.parse(d.dispatchedAt ?? ''), act.span?.from, act.span?.to].filter(Number.isFinite);
   const window = times.length === 0 ? null : { from: Math.min(...times) - WINDOW_SLACK_MS, to: Math.max(...times) + WINDOW_SLACK_MS };
   // A commit made in a directory no listed entry holds may belong to any repository: only its sha then ties it to a listed one.
-  const elsewhere = commitDirs.some((dir) => !entries.some((e) => holds(e)(trimSlash(dir))));
+  // A directory the command does not give in full is one no entry holds.
+  const elsewhere = committedIn.length > commitDirs.length
+    || commitDirs.some((dir) => !entries.some((e) => e.holds(trimSlash(dir))));
   const { entry, original } = findOriginal(candidates, elsewhere ? refs.filter((ref) => ref.sha !== undefined) : refs, window);
   if (elsewhere && refs.length > 0 && original === null) return { reason: 'no-setup' };
   const repo = entry.path;
   const base = original === null ? null : firstParent(repo, original);
   // Only what the entry holds: a path of another checkout never becomes a {{WORK}} path.
-  const roots = [...new Set(known.map((dir) => checkoutRoot(dir, known)))].filter(holds(entry));
+  const roots = [...new Set(known.map((dir) => checkoutRoot(dir, known)))].filter(entry.holds);
   // The repository itself is a work directory too: a replay cannot read it, so no path into it may stay in a prompt.
   const workDirs = [...new Set([...roots, repo])];
   // Resolved before the prompt is rewritten: a brief under a work dir exists in a clone only when it is tracked at base.
@@ -236,6 +262,7 @@ export function harvest({ role, repoName, root, evals, repos = {}, env = process
     .map(([name, entry]) => ({
       name,
       path: trimSlash(entry.path),
+      holds: holdsOf(trimSlash(entry.path)),
       exclude: (entry.exclude ?? []).map(trimSlash),
     }));
   const excluded = Object.fromEntries(REASONS.map((reason) => [reason, 0]));

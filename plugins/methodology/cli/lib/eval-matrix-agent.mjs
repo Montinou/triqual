@@ -5,6 +5,7 @@
 import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseRole } from './agents.mjs';
+import { childEnv } from './eval-auth.mjs';
 import { userInstalls } from './harness-sync.mjs';
 
 // The agents JSON for `claude --agents`: the role's body and description, taken from the role file's text (the caller
@@ -45,18 +46,38 @@ export function claudeArgs({ role, agents, model, effort, pluginDir }) {
 
 // Every `{{WORK}}` becomes the work directory and every `{{CASE}}` the directory that holds a copy of the case's files
 // (never the case directory itself, which holds the hidden tests and the original sha), in one pass so that a value
-// containing a placeholder is never substituted again.
-export function fillPrompt(text, { work, caseDir }) {
-  return text.replace(/\{\{(WORK|CASE)\}\}/g, (_, key) => (key === 'WORK' ? work : caseDir));
+// containing a placeholder is never substituted again. With `bin`, every `node <path>/test-lock --` then names the one there.
+export function fillPrompt(text, { work, caseDir, bin }) {
+  const filled = text.replace(/\{\{(WORK|CASE)\}\}/g, (_, key) => (key === 'WORK' ? work : caseDir));
+  return bin === undefined ? filled : filled.replace(TEST_LOCK, () => `node ${join(bin, 'test-lock')} --`);
 }
 
-// Writes an executable `triqual` that answers every subcommand with a fixed line and exit 0, and returns `dir`.
-// The caller prepends `dir` to PATH so no replayed run reaches the real tracking store.
+// The lock wrapper a brief names, its path quoted or not.
+const TEST_LOCK = /\bnode[ \t]+(?:"[^"\n]*\/test-lock"|'[^'\n]*\/test-lock'|[^\s"'`]*\/test-lock)[ \t]+--(?![\w-])/g;
+
+// The `test-lock` of a replay: runs the command after `--` and exits with its status, with no lock. The real script reads the
+// process table with /bin/ps, which is setuid and does not run under the sandbox profile.
+const TEST_LOCK_SHIM = `#!/usr/bin/env node
+const { spawnSync } = require('node:child_process');
+const [dash, command, ...args] = process.argv.slice(2);
+if (dash !== '--' || !command) {
+  console.error('usage: node test-lock -- COMMAND ARG...');
+  process.exit(1);
+}
+const r = spawnSync(command, args, { stdio: 'inherit' });
+if (r.error) console.error(r.error.message);
+process.exit(r.status ?? (r.signal ? 128 + require('node:os').constants.signals[r.signal] : 1));
+`;
+
+// Writes an executable `triqual` that answers every subcommand with a fixed line and exit 0, and the `test-lock` above, and
+// returns `dir`. The caller prepends `dir` to PATH so no replayed run reaches the real tracking store.
 export function writeShim(dir) {
   mkdirSync(dir, { recursive: true });
   const file = join(dir, 'triqual');
   writeFileSync(file, '#!/bin/sh\necho "replay: triqual disabled"\nexit 0\n');
   chmodSync(file, 0o755);
+  writeFileSync(join(dir, 'test-lock'), TEST_LOCK_SHIM);
+  chmodSync(join(dir, 'test-lock'), 0o755);
   return dir;
 }
 
@@ -81,3 +102,6 @@ export function subscriptionEntries(chain) {
     return keys.length === 1 && keys[0] === 'CLAUDE_CODE_OAUTH_TOKEN';
   });
 }
+
+// Whether an entry would start claude with no token, as childEnv builds its environment.
+export const hasEmptyToken = (chain, home) => chain.some((entry) => !childEnv(entry, {}, { home }).CLAUDE_CODE_OAUTH_TOKEN);

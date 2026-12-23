@@ -50,6 +50,7 @@ log({
   argv, prompt, model, effort, case: name, token: oauth, cwd: process.cwd(), env: process.env,
   caseNote: fs.existsSync(caseDir + '/files/note.txt'), caseJson: fs.existsSync(caseDir + '/case.json'),
   hasHidden: fs.existsSync('test/b.test.mjs'),
+  caseBrief: fs.existsSync(caseDir + '/files/brief.md') ? fs.readFileSync(caseDir + '/files/brief.md', 'utf8') : null,
   shim: fs.readFileSync(path.join(process.env.PATH.split(':')[0], 'triqual'), 'utf8'),
 });
 const emit = (line) => process.stdout.write(JSON.stringify(line) + '\\n');
@@ -152,7 +153,7 @@ const addCase = (id, over = {}) => {
   const dir = join(casesDir(f.evals), id);
   put(join(dir, 'files', 'note.txt'), 'a case file\n');
   put(join(dir, 'case.json'), JSON.stringify({
-    v: 1, id, role: 'tdd-implementer', repo, repoName: 'app', base, original, fair: true,
+    v: 1, id, role: 'tdd-implementer', repo, repoName: 'app', base, original, fair: true, check: 'pass',
     prompt: `Implement mul in {{WORK}}. CASE-NAME:${id} CASE-DIR:{{CASE}} SECRET-BRIEF-MARKER`,
     hiddenTests: ['test/b.test.mjs'], supportFiles: [], testCommand: 'node --test test/b.test.mjs', ...over,
   }));
@@ -609,4 +610,74 @@ test('a unit cannot read what another run left behind', { skip: !sandboxAvailabl
   assert.equal((await run({ ...one, runs: '3-3' }, { sandbox: undefined })).code, 0);
   rmSync(dirname(dirname(dirname(cwd))), { recursive: true, force: true });
   assert.deepEqual(readResults(f.evals).map((x) => x.outcome), ['pass', 'pass', 'pass']);
+});
+
+test('a case whose brief is not there is not run, and its id is printed', async () => {
+  const outside = put(join(f.dir, 'outside.md'), 'x\n');
+  const guide = put(join(f.pluginDir, 'skills', 'guide.md'), 'x\n');
+  const told = (id, text) => addCase(id, { prompt: `${text} CASE-NAME:${id} CASE-DIR:{{CASE}}` });
+  told('case-c', 'Read your task brief first: /nowhere/briefs/task.md');
+  told('case-d', `Read ${outside}.`);
+  told('case-e', `Read ${guide}, {{WORK}}/notes.md and {{CASE}}/files/brief.md.`);
+  const r = await run({ models: S, efforts: 'low' });
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(calls().map((c) => c.case).sort(), ['case-a', 'case-b', 'case-e']);
+  assert.match(r.stderr, /not run, a brief the prompt names is not there: case case-c, case-d/);
+  assert.doesNotMatch(r.out, /nowhere|outside\.md/);
+  const made = clonesMade();
+  const named = await run({ ...one, cases: 'case-c' });
+  assert.equal(named.code, 1, named.out);
+  assert.match(named.stderr, /a brief the prompt names is not there: case case-c/);
+  assert.equal(clonesMade(), made);
+});
+
+test('the prompt and every copied case file are filled, test-lock included', async () => {
+  const lock = 'node /nowhere/methodology/1.16.0/skills/executing-plans/scripts/test-lock -- npm test';
+  addCase('case-a', { prompt: `Run ${lock} CASE-NAME:case-a CASE-DIR:{{CASE}}` });
+  put(join(casesDir(f.evals), 'case-a', 'files', 'brief.md'), `Add it in {{WORK}}/src/x.mjs, then ${lock}\n`);
+  assert.equal((await run(one)).code, 0);
+  const [c] = calls();
+  const shim = `node ${join(dirname(c.env.HOME), 'bin', 'test-lock')} -- npm test`;
+  assert.ok(c.prompt.startsWith(`Run ${shim} CASE-NAME:case-a`), c.prompt);
+  assert.equal(c.caseBrief, `Add it in ${c.cwd}/src/x.mjs, then ${shim}\n`);
+});
+
+test('the default case set is every fair case with a passing check, and the others are counted', async () => {
+  addCase('case-c', { check: undefined });
+  addCase('case-d', { check: 'fails-at-original' });
+  const r = await run({ 'dry-run': true });
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.stdout, /^units 8,/);
+  assert.match(r.stderr, /2 fair case\(s\) left out: no passing check/);
+  const named = await run({ 'dry-run': true, cases: 'case-c,case-d' });
+  assert.match(named.stdout, /^units 8,/);
+  assert.equal(named.stderr, '');
+});
+
+test('the credential is never in clear in the transcript of a runner that is interrupted mid-unit', async () => {
+  plan({ byCase: { 'case-a': 'print-env-then-hang' } });
+  const runner = put(join(f.dir, 'runner.mjs'), [
+    `import { main } from ${JSON.stringify(new URL('../cli/eval-matrix-run.mjs', import.meta.url).href)};`,
+    'const sandbox = { available: () => true, wrap: (argv) => argv };',
+    'process.exitCode = await main(process.argv.slice(2), { sandbox });',
+    '',
+  ].join('\n'));
+  const argv = [runner, '--role', 'tdd-implementer', '--models', S, '--efforts', 'low', '--cases', 'case-a', '--role-file', f.roleFile];
+  const env = { ...f.env, TMPDIR: privateTmp, GIT_CONFIG_NOSYSTEM: '1' };
+  const written = () => transcripts().map((file) => readFileSync(file, 'utf8')).join('');
+  for (const signal of ['SIGINT', 'SIGTERM']) {
+    rmSync(join(f.evals, 'matrix'), { recursive: true, force: true });
+    const child = spawn(process.execPath, argv, { env, cwd: f.dir, detached: true, stdio: 'ignore' });
+    const exited = new Promise((done) => child.on('exit', done));
+    try {
+      for (let i = 0; i < 200 && !written().includes('OAUTH='); i += 1) await new Promise((r) => setTimeout(r, 100));
+      assert.match(written(), /OAUTH=/, 'the agent wrote');
+      assert.doesNotMatch(written(), /tok-pro/, `${signal}: while the agent runs`);
+    } finally {
+      process.kill(-child.pid, signal);
+      await exited;
+    }
+    assert.doesNotMatch(written(), /tok-pro/, signal);
+    assert.match(written(), /\[credential removed\]/, signal);
+  }
 });

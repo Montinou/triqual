@@ -21,7 +21,7 @@ export const secretName = (key) => CREDENTIAL_VARS.includes(key) || SECRET_NAME.
 export function gradingEnv(env = {}) {
   const out = {};
   for (const [key, value] of Object.entries(env)) {
-    if (secretName(key) || /^(GIT|XDG)_/.test(key)) continue;
+    if (secretName(key) || (/^(GIT|XDG)_/.test(key) && key !== 'GIT_CONFIG_NOSYSTEM')) continue;
     out[key] = value;
   }
   return out;

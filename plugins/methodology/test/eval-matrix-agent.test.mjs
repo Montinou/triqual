@@ -1,12 +1,13 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   agentsJson, methodologyPluginDir, claudeArgs, fillPrompt, writeShim, modelOk, subscriptionEntries,
 } from '../cli/lib/eval-matrix-agent.mjs';
+import { agentEnv, sandboxAvailable, sandboxProfile, sandboxed, unitDirs } from '../cli/lib/eval-matrix-sandbox.mjs';
 
 // Invented home and paths only: no test reads the real ~/.claude or ~/.config.
 let tmp;
@@ -107,3 +108,35 @@ test('methodologyPluginDir reads the user-scope install path and is null without
 });
 
 test('paid, ambient and API key entries are not subscriptions', () => assert.deepEqual(subscriptionEntries(chain).map((e) => e.name), ['pro', 'work']));
+
+test('fillPrompt points every node test-lock command at the one in the unit bin', () => {
+  const fill = (text) => fillPrompt(text, { work: '/w', caseDir: '/c', bin: '/u/bin' });
+  for (const path of ['/x/methodology/1.16.0/scripts/test-lock', '"/x/a b/scripts/test-lock"', "'/x/scripts/test-lock'",
+    '{{WORK}}/scripts/test-lock', 'plugins/methodology/scripts/test-lock']) {
+    assert.equal(fill(`run \`node ${path} -- npm test\`.`), 'run `node /u/bin/test-lock -- npm test`.', path);
+  }
+  for (const text of ['see /x/scripts/test-lock', 'node /x/scripts/test-lock-helper -- a', 'node /x/scripts/test-lock.mjs -- a']) {
+    assert.equal(fill(text), text);
+  }
+});
+
+test('the rewritten test-lock command runs under the sandbox profile and exits with its status', { skip: !sandboxAvailable() }, () => {
+  const base = realpathSync(mkdtempSync(join(tmp, 'lock-')));
+  const [home, runRoot] = [join(base, 'home'), join(base, 'run')];
+  for (const dir of [home, runRoot]) mkdirSync(dir);
+  const unit = unitDirs(join(runRoot, 'u'));
+  mkdirSync(unit.clone);
+  writeShim(unit.bin);
+  const profileFile = join(runRoot, 'u.sb');
+  writeFileSync(profileFile, sandboxProfile({ home, runRoot, unitRoot: unit.root, allowRead: [], denyRead: [] }));
+  const inside = (command) => {
+    const filled = fillPrompt(command, { work: unit.clone, caseDir: join(unit.root, 'case'), bin: unit.bin });
+    const [bin, ...args] = sandboxed(['/bin/sh', '-c', filled], { profileFile });
+    return spawnSync(bin, args, { cwd: unit.clone, encoding: 'utf8', env: agentEnv({ env: { PATH: process.env.PATH }, unit, home }) });
+  };
+  const lock = 'node /gone/methodology/1.16.0/skills/executing-plans/scripts/test-lock --';
+  const passed = inside(`${lock} /bin/echo ran`);
+  assert.deepEqual([passed.status, passed.stdout], [0, 'ran\n'], passed.stderr);
+  const failed = inside(`${lock} node -e "process.exit(7)"`);
+  assert.equal(failed.status, 7, failed.stderr);
+});
