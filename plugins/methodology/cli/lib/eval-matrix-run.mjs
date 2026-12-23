@@ -26,7 +26,7 @@ import {
   appendError, appendResult, doneKeys, parseStream, roleHash, transcriptPath, unitKey,
 } from './eval-matrix-results.mjs';
 import {
-  agentEnv, installDirs, sandboxAvailable, sandboxPath, sandboxProfile, sandboxed, unitDirs,
+  agentEnv, installDirs, sandboxAvailable, sandboxProfile, sandboxed, unitDirs,
 } from './eval-matrix-sandbox.mjs';
 import { ensureDir } from './eval-paths.mjs';
 import { userInstalls } from './harness-sync.mjs';
@@ -43,6 +43,8 @@ const GIT_TIMEOUT_MS = 60_000;
 const LAUNCHER_MARGIN_MS = 600_000;
 // Each try waits up to the store lock's 2 s, so the tries outlast a stale lock (30 s).
 const LOCK_TRIES = 30;
+// The names of a settings `env` entry that would move a run to another credential or endpoint.
+const PROVIDER_SETTING = /^(ANTHROPIC_|CLAUDE_CODE_USE_|CLAUDE_CODE_OAUTH_TOKEN$)/;
 const HERE = dirname(fileURLToPath(import.meta.url));
 
 // Run by node with one JSON argument: starts `argv` as the leader of its own process group with stdin from the file `input`
@@ -156,6 +158,31 @@ function setupPathsOf(clone) {
   return r.stdout.split('\0').filter(Boolean).map((line) => line.slice(3));
 }
 
+// The first setting of the clone's own Claude settings files that could replace the subscription, as "<file> <what>" with
+// no value, or null.
+function providerSetting(clone) {
+  for (const name of ['.claude/settings.json', '.claude/settings.local.json']) {
+    let settings;
+    try {
+      settings = JSON.parse(readFileSync(join(clone, name), 'utf8'));
+    } catch (err) {
+      if (err.code === 'ENOENT') continue;
+      return `${name} cannot be read as JSON`;
+    }
+    if (settings?.apiKeyHelper !== undefined) return `${name} sets apiKeyHelper`;
+    const found = Object.keys(settings?.env ?? {}).find((entry) => PROVIDER_SETTING.test(entry));
+    if (found !== undefined) return `${name} sets env.${clip(found)}`;
+  }
+  return null;
+}
+
+// Replaces every occurrence of `credential` in the file, if there is one: the agent can print what it was given.
+function redact(file, credential) {
+  if (!existsSync(file)) return;
+  const text = readFileSync(file, 'utf8');
+  if (text.includes(credential)) writeFileSync(file, text.replaceAll(credential, '[credential removed]'), { mode: 0o600 });
+}
+
 function parseOptions({ role, models, efforts, runs, concurrency }) {
   if (typeof role !== 'string' || !ROLE_NAME.test(role)) return { error: '--role needs a role name' };
   const list = (value) => [...new Set((value ?? []).filter(Boolean))];
@@ -256,7 +283,10 @@ export async function runMatrix({
   }
 
   ensureDir(evals);
-  const runRoot = realpathSync(mkdtempSync(join(tmpdir(), 'triqual-matrix-')));
+  // Every run's root lies under one fixed parent, which the profile closes: also the roots that other runs hold or left.
+  ensureDir(join(tmpdir(), 'triqual-matrix'));
+  const runsRoot = realpathSync(join(tmpdir(), 'triqual-matrix'));
+  const runRoot = mkdtempSync(join(runsRoot, 'r'));
   const allowRead = installDirs({ claudeBin, execPath: process.execPath, pluginDir });
   const denyRead = [...new Set(closed.filter(Boolean).map(real).filter(Boolean))];
 
@@ -266,7 +296,7 @@ export async function runMatrix({
     const unit = unitDirs(join(dir, 'unit'));
     writeShim(unit.bin);
     const profileFile = join(dir, 'unit.sb');
-    writeFileSync(profileFile, sandboxProfile({ home: accountHome, runRoot, unitRoot: unit.root, allowRead, denyRead }), { mode: 0o600 });
+    writeFileSync(profileFile, sandboxProfile({ home: accountHome, runRoot: runsRoot, unitRoot: unit.root, allowRead, denyRead }), { mode: 0o600 });
     return { dir, unit, profileFile };
   };
   // What a unit's processes run with; no credential unless `token` is given.
@@ -293,6 +323,8 @@ export async function runMatrix({
   };
 
   const chained = withChain(chain, (job, entry) => job.attempt(entry));
+  // Which case was not run for which setting, once each.
+  const barred = new Set();
 
   // The clone, set up, with the case's files and the prompt beside it: { source, base, setupPaths, input }, or null on any failure.
   const prepare = (kase, unit) => {
@@ -320,6 +352,12 @@ export async function runMatrix({
     const { unit, profileFile } = box;
     const ready = prepare(kase, unit);
     if (ready === null) return { ...none, class: 'setup' };
+    // Checked after setup, which can write these files.
+    const setting = providerSetting(unit.clone);
+    if (setting !== null) {
+      barred.add(`case ${id.case}: ${setting}`);
+      return { ...none, class: 'setup' };
+    }
 
     const output = transcriptPath(evals, id);
     ensureDir(dirname(output));
@@ -331,6 +369,8 @@ export async function runMatrix({
     const launched = await spawn(process.execPath, ['-e', LAUNCHER, spec], {
       env: envFor(unit, oauth), cwd: unit.clone, timeoutMs: timeoutSeconds * 1000 + LAUNCHER_MARGIN_MS,
     });
+    // Before anything reads the transcript or fails on what the launcher said.
+    redact(output, oauth);
     let ended;
     try { ended = JSON.parse(launched.stdout); } catch { throw new Stop('the agent launcher failed'); }
     if (ended.spawnError) throw new Stop(`the agent could not be started (${ended.spawnError})`);
@@ -340,8 +380,9 @@ export async function runMatrix({
     const { result, modelsSeen } = parseStream(text);
     const wrongModel = (used) => !modelOk(used, id.model);
     if (result === null) {
-      if (!ended.timedOut) return { ...none, modelsSeen, class: 'serving' };
-      if (modelsSeen.length > 0 && wrongModel(Object.fromEntries(modelsSeen.map((m) => [m, {}])))) return { ...none, modelsSeen, class: 'model-mismatch' };
+      // A time-out with no model seen is a stalled API or network, not the model's doing.
+      if (!ended.timedOut || modelsSeen.length === 0) return { ...none, modelsSeen, class: 'serving' };
+      if (wrongModel(Object.fromEntries(modelsSeen.map((m) => [m, {}])))) return { ...none, modelsSeen, class: 'model-mismatch' };
       return { ...none, modelsSeen, seconds: timeoutSeconds, outcome: 'timeout' };
     }
     if (isLimit(result)) return { limit: true };
@@ -358,16 +399,17 @@ export async function runMatrix({
     if (stop === 'max_tokens') return { ...figures, class: 'output-limit' };
     if (stop === 'refusal') return { ...figures, outcome: 'refusal' };
 
-    const gradeEnv = { ...gradingEnv(env), PATH: sandboxPath({ env, bin: unit.bin, home: accountHome }) };
     let graded;
     try {
       graded = gradeRun({
         repo: ready.source, clone: unit.clone, cloneBase: ready.base, kase: { ...kase, setupPaths: ready.setupPaths },
-        env: gradeEnv, unit, profileFile, wrap: sandbox.wrap,
+        env: envFor(unit), unit, profileFile, wrap: sandbox.wrap,
       }).outcome;
     } catch {
       graded = 'setup-failed';
     }
+    // `timeout` is the agent's own limit; a test command that passes the grader's limit is a failed one.
+    if (graded === 'timeout') graded = 'tests-failed';
     return graded === 'setup-failed' ? { ...figures, class: 'setup' } : { ...figures, outcome: graded };
   }
 
@@ -427,11 +469,11 @@ export async function runMatrix({
       }
     };
     await Promise.all(Array.from({ length: Math.min(concurrency, pending.length) }, worker));
-    if (failure === null) return { code: 0, summary };
     if (failure instanceof ChainExhausted) summary.message = `${LIMIT_NOTE} (tried: ${failure.tried.join(', ')}); run again to finish`;
     else if (failure instanceof Stop || failure instanceof AuthError) summary.message = failure.message;
-    else summary.message = `a unit failed (${failure?.code ?? failure?.name ?? 'error'})`;
-    return { code: 1, summary };
+    else if (failure !== null) summary.message = `a unit failed (${failure?.code ?? failure?.name ?? 'error'})`;
+    if (barred.size > 0) summary.message = [summary.message, `not run, ${[...barred].join('; ')}`].filter(Boolean).join('; ');
+    return { code: failure === null ? 0 : 1, summary };
   } finally {
     drop(runRoot);
   }

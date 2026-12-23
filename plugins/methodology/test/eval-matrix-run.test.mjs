@@ -1,6 +1,7 @@
 import { test, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 import {
   chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync,
 } from 'node:fs';
@@ -54,7 +55,7 @@ log({
 const emit = (line) => process.stdout.write(JSON.stringify(line) + '\\n');
 const used = mode === 'other-model' ? 'claude-opus-5-5' : model;
 emit({ type: 'system', subtype: 'init' });
-emit({ type: 'assistant', message: { model: used, content: [{ type: 'text', text: 'SECRET-BRIEF-MARKER' }] } });
+if (mode !== 'stall') emit({ type: 'assistant', message: { model: used, content: [{ type: 'text', text: 'SECRET-BRIEF-MARKER' }] } });
 const result = (extra = {}) => emit({
   type: 'result', is_error: false, stop_reason: 'end_turn', result: 'SECRET-BRIEF-MARKER', modelUsage: { [used]: {} },
   usage: { input_tokens: 10, output_tokens: 5 }, total_cost_usd: 0.5, num_turns: 3, duration_ms: 1500, ...extra,
@@ -73,6 +74,11 @@ if (mode === 'child-then-hang') {
   background();
   original();
   setTimeout(() => result(), 1500);
+} else if (mode === 'stall') {
+  setInterval(() => {}, 100);
+} else if (mode === 'print-env' || mode === 'print-env-then-hang') {
+  emit({ type: 'user', message: { content: [{ type: 'tool_result', content: 'OAUTH=' + oauth + ' again ' + oauth }] } });
+  if (mode === 'print-env') { original(); result(); } else setInterval(() => {}, 100);
 } else if (mode === 'hang') {
   const beat = () => log({ beat: Date.now(), case: name });
   beat();
@@ -246,7 +252,8 @@ test('2 models x 2 efforts x 2 cases write 8 rows and 8 transcripts, and a rerun
   assert.equal(readErrors(f.evals).length, 0);
   // fresh units, removed afterwards, and clones beside no other clone
   assert.equal(new Set(calls().map((c) => c.cwd)).size, 8);
-  assert.deepEqual(readdirSync(privateTmp), []);
+  assert.deepEqual(readdirSync(privateTmp), ['triqual-matrix']);
+  assert.deepEqual(readdirSync(join(privateTmp, 'triqual-matrix')), []);
   const c = calls()[0];
   assert.deepEqual([c.caseNote, c.caseJson, c.hasHidden], [true, false, false]);
   assert.match(c.shim, /triqual disabled/);
@@ -383,18 +390,23 @@ test('node or npm failing under the profile is exit 1 with no clone', async () =
 test('grading runs through the sandbox without the credential', async () => {
   const seen = join(f.dir, 'grade-env.json');
   addCase('case-a', { testCommand: `node -e 'require("fs").writeFileSync("${seen}", JSON.stringify(process.env))' && node --test test/b.test.mjs` });
+  const caller = { DATABASE_URL: 'fake-database', GITHUB_PAT: 'fake-pat', NODE_OPTIONS: '--no-warnings', NODE_ENV: 'fake-mode' };
+  Object.assign(f.env, caller);
   assert.equal((await run(one)).code, 0);
   assert.equal(readResults(f.evals)[0].outcome, 'pass');
   const env = JSON.parse(readFileSync(seen, 'utf8'));
-  for (const key of ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY', 'GH_TOKEN', 'GIT_DIR']) assert.equal(key in env, false, key);
+  for (const key of ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY', 'GH_TOKEN', 'GIT_DIR', ...Object.keys(caller)]) {
+    assert.equal(key in env, false, key);
+  }
   assert.equal(env.PATH.split(delimiter)[0], join(dirname(env.HOME), 'bin'));
   const shell = f.wraps.find((w) => w.argv[0] === '/bin/sh');
   const agent = f.wraps.find((w) => w.argv[1] === '-p');
   assert.ok(shell && f.wraps.some((w) => w.argv[0] === 'git'));
   assert.equal(shell.profileFile, agent.profileFile);
-  // the profile file is outside the unit root; the account's home, the evals store and the source repository are closed
+  // the profile file is outside the unit root; the account's home, the parent of every run's root, the evals store and the
+  // source repository are closed
   assert.equal(dirname(env.HOME), join(dirname(agent.profileFile), 'unit'));
-  for (const path of [userInfo().homedir, f.evals, repo, f.home]) {
+  for (const path of [userInfo().homedir, join(privateTmp, 'triqual-matrix'), f.evals, repo, f.home]) {
     assert.ok(agent.profile.includes(JSON.stringify(realpathSync(existsSync(path) ? path : dirname(path)))), basename(path));
   }
 });
@@ -493,4 +505,108 @@ test('the real sandbox runs a unit end to end', { skip: !sandboxAvailable() }, a
   assert.deepEqual(readResults(f.evals).map((x) => [x.outcome, x.modelsSeen]), [['pass', [S]]]);
   assert.equal(transcripts().length, 1);
   assert.match(readFileSync(transcripts()[0], 'utf8'), /"type":"result"/);
+});
+
+test('a stall before the first assistant line is a serving error, and a rerun tries it again', async () => {
+  plan({ byCase: { 'case-a': 'stall' } });
+  const r = await run(one, { timeoutSeconds: 2 });
+  assert.equal(r.code, 0, r.out);
+  assert.equal(readResults(f.evals).length, 0);
+  assert.deepEqual(readErrors(f.evals).map((e) => [e.class, e.modelsSeen]), [['serving', []]]);
+  plan({});
+  assert.equal((await run(one)).code, 0);
+  assert.deepEqual(readResults(f.evals).map((x) => x.outcome), ['pass']);
+});
+
+test('the credential is removed from the stored transcript on every path', async () => {
+  const check = (label) => {
+    const [file] = transcripts();
+    const text = readFileSync(file, 'utf8');
+    assert.doesNotMatch(text, /tok-pro/, label);
+    assert.match(text, /\[credential removed\]/, label);
+    assert.equal(statSync(file).mode & 0o777, 0o600, label);
+    rmSync(join(f.evals, 'matrix'), { recursive: true, force: true });
+  };
+  for (const [mode, timeoutSeconds] of [['print-env'], ['print-env-then-hang', 2]]) {
+    plan({ byCase: { 'case-a': mode } });
+    const r = await run(one, { timeoutSeconds });
+    assert.equal(r.code, 0, r.out);
+    assert.doesNotMatch(r.out, /tok-pro/);
+    check(mode);
+  }
+  // a launcher that fails after the agent wrote
+  const broken = async (bin, args) => {
+    writeFileSync(JSON.parse(args.at(-1)).output, 'printed tok-pro\n', { mode: 0o600 });
+    return { code: 1, stdout: '' };
+  };
+  const r = await run(one, { spawn: broken });
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.stderr, /launcher failed/);
+  assert.doesNotMatch(r.out, /tok-pro/);
+  check('launcher failure');
+});
+
+// Runs `body` with the grader's 600 s limit cut to 1 s for the one test command that holds `marker`.
+const withShortGraderLimit = async (marker, body) => {
+  const cp = createRequire(import.meta.url)('node:child_process');
+  const actual = cp.spawnSync;
+  cp.spawnSync = (file, args, options) => (
+    args?.[3] === '600000' && args[2].includes(marker) ? actual(file, [...args.slice(0, 3), '1000'], options) : actual(file, args, options));
+  syncBuiltinESMExports();
+  try { return await body(); } finally {
+    cp.spawnSync = actual;
+    syncBuiltinESMExports();
+  }
+};
+
+test('a test command that passes the grader limit is tests-failed, not the agent timeout', async () => {
+  addCase('case-a', { testCommand: 'sleep 5 # SLOW-SUITE' });
+  const r = await withShortGraderLimit('SLOW-SUITE', () => run(one));
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(readResults(f.evals).map((x) => [x.outcome, x.seconds, x.usd]), [['tests-failed', 1.5, 0.5]]);
+});
+
+test('a clone whose Claude settings can move the run elsewhere is a setup error and never starts', async () => {
+  const fixture = join(f.dir, 'settings.json');
+  const value = 'VALUE-MARKER';
+  const attempt = async (name, content) => {
+    put(fixture, content);
+    repos({ setup: `mkdir -p .claude && cp '${fixture}' .claude/${name}` });
+    rmSync(join(f.evals, 'matrix'), { recursive: true, force: true });
+    rmSync(join(fakeDir, 'log.jsonl'), { force: true });
+    const r = await run(one);
+    assert.equal(r.code, 0, r.out);
+    assert.doesNotMatch(r.out, /VALUE-MARKER/);
+    return r;
+  };
+  const refused = [
+    ['settings.json', JSON.stringify({ apiKeyHelper: value }), 'sets apiKeyHelper'],
+    ['settings.local.json', JSON.stringify({ env: { ANTHROPIC_BASE_URL: value } }), 'sets env.ANTHROPIC_BASE_URL'],
+    ['settings.json', JSON.stringify({ env: { CLAUDE_CODE_USE_BEDROCK: value } }), 'sets env.CLAUDE_CODE_USE_BEDROCK'],
+    ['settings.local.json', JSON.stringify({ env: { [OAUTH_VAR]: value } }), `sets env.${OAUTH_VAR}`],
+    ['settings.json', `{ ${value}`, 'cannot be read as JSON'],
+  ];
+  for (const [name, content, said] of refused) {
+    const r = await attempt(name, content);
+    assert.equal(calls().length, 0, said);
+    assert.equal(readResults(f.evals).length, 0, said);
+    assert.deepEqual(readErrors(f.evals).map((e) => e.class), ['setup'], said);
+    assert.ok(r.stderr.includes(`case case-a: .claude/${name} ${said}`), r.stderr);
+  }
+  const harmless = await attempt('settings.json', JSON.stringify({ env: { LOG_LEVEL: 'debug' }, permissions: {} }));
+  assert.equal(harmless.stderr, '');
+  assert.deepEqual(readResults(f.evals).map((x) => x.outcome), ['pass']);
+});
+
+test('a unit cannot read what another run left behind', { skip: !sandboxAvailable() }, async () => {
+  // where an interrupted run leaves its unit: under the root of that run
+  assert.equal((await run(one, { sandbox: undefined })).code, 0);
+  assert.equal((await run({ ...one, runs: '2-2' })).code, 0);
+  const { cwd } = calls().at(-1);
+  const left = put(join(cwd, 'answer.txt'), 'left behind\n');
+  // own file readable, the other run's file not
+  addCase('case-a', { testCommand: `cat src/a.mjs > /dev/null && ! cat '${left}' > /dev/null 2>&1 && node --test test/b.test.mjs` });
+  assert.equal((await run({ ...one, runs: '3-3' }, { sandbox: undefined })).code, 0);
+  rmSync(dirname(dirname(dirname(cwd))), { recursive: true, force: true });
+  assert.deepEqual(readResults(f.evals).map((x) => x.outcome), ['pass', 'pass', 'pass']);
 });
