@@ -335,7 +335,7 @@ test('BUILTIN_MODELS lists only verified fixed models (none so far)', () => {
 function runHook(input, stateHome, env = {}) {
   const r = spawnSync('node', [GATE, 'agent'], {
     input: JSON.stringify(input),
-    env: { ...process.env, XDG_STATE_HOME: stateHome, ...env },
+    env: { ...process.env, HOME: stateHome, USERPROFILE: stateHome, XDG_STATE_HOME: stateHome, ...env },
     encoding: 'utf8',
   });
   assert.equal(r.status, 0, `gate exited ${r.status}: ${r.stderr}`);
@@ -405,6 +405,23 @@ test('the hook counts roles:phase-orchestrator as a sonnet start through the rea
   }
 });
 
+test('the hook counts a hunter set to sonnet in the sonnet bucket', () => {
+  const home = tempDir();
+  try {
+    mkdirSync(join(home, '.config', 'triqual'), { recursive: true });
+    writeFileSync(join(home, '.config', 'triqual', 'config.json'), JSON.stringify({ roles: { claude: { hunter: { model: 'sonnet' } } } }));
+    const hunter = { ...fixture('agent-pretooluse.json'), tool_input: { subagent_type: 'roles:hunter' } };
+    for (let i = 0; i < 15; i++) assert.equal(runHook(hunter, home), null);
+    const out = runHook(hunter, home);
+    assert.equal(out?.permissionDecision, 'deny');
+    assert.match(out.permissionDecisionReason, /sonnet/);
+    const state = JSON.parse(readFileSync(join(home, 'triqual', 'workflow-gate', `${hunter.session_id}.json`), 'utf8'));
+    assert.ok(state.starts.every((s) => s.model === 'sonnet'), JSON.stringify(state.starts));
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('the hook honours WORKFLOW_MAX_OPUS and WORKFLOW_GATE_AGENT_WINDOW_S', () => {
   const home = tempDir();
   try {
@@ -426,7 +443,7 @@ test('the hook honours WORKFLOW_MAX_OPUS and WORKFLOW_GATE_AGENT_WINDOW_S', () =
 test('the hook allows silently on malformed stdin and on a non-agent tool', () => {
   const home = tempDir();
   try {
-    const r = spawnSync('node', [GATE, 'agent'], { input: '{not json', env: { ...process.env, XDG_STATE_HOME: home }, encoding: 'utf8' });
+    const r = spawnSync('node', [GATE, 'agent'], { input: '{not json', env: { ...process.env, HOME: home, USERPROFILE: home, XDG_STATE_HOME: home }, encoding: 'utf8' });
     assert.equal(r.status, 0);
     assert.equal(r.stdout, '');
     assert.equal(runHook({ session_id: 's', tool_name: 'Bash', tool_input: { command: 'ls' } }, home), null);
@@ -441,7 +458,7 @@ test('concurrent hooks lose no update: 11 simultaneous Opus starts give exactly 
   try {
     const input = JSON.stringify(fixture('agent-pretooluse-opus.json'));
     const runs = Array.from({ length: 11 }, () => new Promise((resolve, reject) => {
-      const child = spawn('node', [GATE, 'agent'], { env: { ...process.env, XDG_STATE_HOME: home }, stdio: ['pipe', 'pipe', 'pipe'] });
+      const child = spawn('node', [GATE, 'agent'], { env: { ...process.env, HOME: home, USERPROFILE: home, XDG_STATE_HOME: home }, stdio: ['pipe', 'pipe', 'pipe'] });
       let stdout = '';
       let stderr = '';
       child.stdout.on('data', (d) => { stdout += d; });

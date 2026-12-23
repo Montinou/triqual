@@ -118,10 +118,10 @@ test('the migration steps run between shim and doctor, and skip what is not inst
   const home = tempHome();
   try {
     const result = await boot(home);
-    // The harnesses step (Plan multi-harness T11) runs between supersedes and language.
+    // The harnesses step (Plan multi-harness T11) and the role-settings step run between supersedes and language.
     assert.deepEqual(result.steps.map((s) => s.id), [
-      'prereqs', 'migrate', 'marketplace', 'install', 'shim', ...MIGRATION.filter((id) => id !== 'language'), 'harnesses', 'language',
-      'tracking-permission', 'doctor',
+      'prereqs', 'migrate', 'marketplace', 'install', 'shim', ...MIGRATION.filter((id) => id !== 'language'), 'harnesses',
+      'role-settings', 'language', 'tracking-permission', 'doctor',
     ]);
     const steps = byId(result);
     assert.deepEqual(steps['rules-gate'], { id: 'rules-gate', status: 'skipped', detail: 'methodology not installed' });

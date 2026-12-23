@@ -25,7 +25,7 @@
 // are allowed: they are Anthropic-authored and not under this discipline.
 //
 // `gate.mjs agent` is the second check: a burst cap on same-model starts through the Agent tool, per session
-// (agent-gate.mjs). It shares CAPS and ROLE_MODELS and adds WORKFLOW_GATE_AGENT_WINDOW_S (default 120).
+// (agent-gate.mjs). It shares CAPS and the role models and adds WORKFLOW_GATE_AGENT_WINDOW_S (default 120).
 
 import { readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
@@ -57,12 +57,33 @@ const ROLE_MODELS = {
   "planner": "opus",
 };
 
+// The families, costliest first.
+const COST_ORDER = ["fable", "opus", "sonnet", "haiku"];
+
+// `shipped` with each role raised to the user's configured Claude model when that names a costlier family
+// (roles.claude.<role>.model in <home>/.config/triqual/config.json, or claude-methodology/ when triqual/ is absent),
+// so a setting is never under-counted. The file is hand-editable: any error keeps the shipped table.
+function userRoleModels(shipped, home) {
+  try {
+    const base = join(home, ".config");
+    const dir = existsSync(join(base, "triqual")) ? "triqual" : "claude-methodology";
+    const set = JSON.parse(readFileSync(join(base, dir, "config.json"), "utf8"))?.roles?.claude;
+    return Object.fromEntries(Object.entries(shipped).map(([role, family]) => {
+      const model = set?.[role]?.model;
+      const user = typeof model === "string" && COST_ORDER.find((f) => model === f || (model.startsWith("claude-") && model.includes(f)));
+      return [role, user && COST_ORDER.indexOf(user) < COST_ORDER.indexOf(family) ? user : family];
+    }));
+  } catch {
+    return shipped;
+  }
+}
+
 // A decision is data: { decision: 'allow' | 'deny', reason }. main() prints it once the check, and any lock it held,
 // are done.
 const deny = (reason) => ({ decision: 'deny', reason });
 const allow = (reason) => ({ decision: 'allow', reason });
 
-function decideWorkflow(input) {
+function decideWorkflow(input, roleModels) {
   const ti = input.tool_input ?? {};
 
   function resolveScript() {
@@ -125,7 +146,7 @@ function decideWorkflow(input) {
     const type = args.match(/\bagentType\s*:\s*(["'`])([^"'`]*)\1/);
     if (type) {
       const role = type[2].match(/^roles:([\w-]+)$/);
-      if (role && ROLE_MODELS[role[1]]) return { family: ROLE_MODELS[role[1]] };
+      if (role && roleModels[role[1]]) return { family: roleModels[role[1]] };
       return { problem: `agentType: "${type[2]}" has no known model; add an explicit model: (e.g. model: "haiku") or use a roles:* agent` };
     }
     if (/\bagentType\s*:/.test(args)) return { problem: "agentType: is not a string literal; write it as a literal roles:* name or add model:" };
@@ -290,7 +311,7 @@ function decideWorkflow(input) {
     return deny(
       `Workflow denied: ${problems.length} problem(s). Caps per workflow: fable ${CAPS.fable}, opus ${CAPS.opus}, sonnet ${CAPS.sonnet}, haiku unlimited.\n` +
         problems.map((p, i) => `${i + 1}. ${p}`).join("\n") +
-        `\nFix them and call Workflow again. Role models: ${Object.entries(ROLE_MODELS).map(([r, f]) => `roles:${r}=${f}`).join(", ")}.`,
+        `\nFix them and call Workflow again. Role models: ${Object.entries(roleModels).map(([r, f]) => `roles:${r}=${f}`).join(", ")}.`,
     );
   }
 
@@ -323,18 +344,19 @@ async function main() {
   } catch {
     return;
   }
+  const roleModels = userRoleModels(ROLE_MODELS, homedir());
   if (process.argv[2] === "agent") {
     const d = await decideAgent(input, {
       stateDir: join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "triqual", "workflow-gate"),
       caps: CAPS,
       windowS: windowFrom("WORKFLOW_GATE_AGENT_WINDOW_S", DEFAULT_WINDOW_S),
-      roleModels: ROLE_MODELS,
+      roleModels,
     });
     // An allow is silent: printing "allow" would also skip the user's permission prompt for the Agent tool.
     if (d.decision === "deny") emit(d);
     else if (d.reason) process.stderr.write(`[workflow-gate] ${d.reason}\n`);
   } else {
-    emit(decideWorkflow(input));
+    emit(decideWorkflow(input, roleModels));
   }
 }
 

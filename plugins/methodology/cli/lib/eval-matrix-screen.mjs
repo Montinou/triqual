@@ -1,0 +1,173 @@
+// The screen of the replay cases: the oracle and null check of every case that has not passed it, then, for each checked case
+// without `fair`, one question to a model outside the matrix: does the brief state everything the tests check? It is never
+// given a run result or a path the repository excludes. node: built-ins only.
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { askModel } from './eval-ask.mjs';
+import { childEnv, withChain } from './eval-auth.mjs';
+import { subscriptionEntries } from './eval-matrix-agent.mjs';
+import { loadCases, writeCaseJson } from './eval-matrix-cases.mjs';
+import { existsAt } from './eval-matrix-git.mjs';
+import { validateCase } from './eval-matrix-grade.mjs';
+import { gitEnv, isExcluded, runShell, sourceRepo } from './eval-matrix-repos.mjs';
+import { briefPaths } from './eval-matrix-text.mjs';
+import { agentEnv, installDirs, sandboxAvailable, sandboxPath, sandboxProfile, sandboxed, unitDirs } from './eval-matrix-sandbox.mjs';
+
+export const SCREEN_MODEL = 'claude-fable-5-2';
+
+const GIT_TIMEOUT_MS = 60_000;
+const GIT_MAX_BUFFER = 256 * 1024 * 1024;
+const SANDBOX = { available: sandboxAvailable, wrap: sandboxed };
+// The check results that are a verdict on the case. Every other one but `pass` decides nothing and the case is left as it was.
+const CHECK_WHY = {
+  'passes-at-base': 'the hidden tests pass on the untouched base',
+  'fails-at-original': 'the original change does not pass the hidden tests',
+};
+const SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['verdict', 'quotes', 'why'],
+  properties: {
+    verdict: { type: 'string', enum: ['fair', 'unfair', 'unknown'] },
+    quotes: { type: 'array', items: { type: 'string' } },
+    why: { type: 'string' },
+  },
+};
+const INSTRUCTIONS = [
+  'You screen a coding task for an evaluation. A programmer gets only the brief and the repository at its base version, and the',
+  'work is graded by the hidden tests. Say whether the brief states everything those tests check (names, values, messages,',
+  'formats, behaviors) that the programmer could not tell from the base version. The original diff is one solution.',
+  'Answer verdict "fair", "unfair" or "unknown", and say why in a sentence or two. For "unfair", `quotes` holds exact text copied',
+  'from the material below, character for character, that shows what the tests check and the brief does not state.',
+].join('\n');
+
+function store(kase, changes) {
+  Object.assign(kase, changes);
+  writeCaseJson(kase.dir, kase);
+}
+
+// The entry and source repository of a case; null when its repository is not listed (it is never read then) or does not hold
+// the case's commits.
+function sourceOf(kase, repos) {
+  const entry = Object.hasOwn(repos, kase.repoName) ? repos[kase.repoName] : null;
+  const repo = entry && sourceRepo(kase, entry);
+  return repo ? { repo, entry } : null;
+}
+
+// The oracle and null check of one case in a new unit under `runRoot`; the profile file is beside the unit root, not in it.
+function checkCase(kase, { repo, entry }, { runRoot, name, evals, env, home, sandbox }) {
+  const unit = unitDirs(join(runRoot, name));
+  const profileFile = join(runRoot, `${name}.sb`);
+  const allowRead = installDirs({ execPath: process.execPath });
+  writeFileSync(profileFile, sandboxProfile({ home, runRoot, unitRoot: unit.root, allowRead, denyRead: [evals, repo] }), { mode: 0o600 });
+  const unitEnv = { ...env, PATH: sandboxPath({ env, bin: unit.bin, home }) };
+  // A profile that cannot be applied (inside another sandbox) fails every test run, which would read as a verdict on the case.
+  if (!runShell(unit.root, 'true', { timeoutSeconds: 60, env: unitEnv, wrap: sandbox.wrap, profileFile }).ok) return 'launch-failed';
+  // The test command runs as a graded run does, with the allowlist environment and no credential; setup keeps `unitEnv`.
+  const allowed = Object.entries(agentEnv({ env, unit, home })).map(([key, value]) => `${key}=${value}`);
+  const wrap = (argv, options) => sandbox.wrap(['/usr/bin/env', '-i', ...allowed, ...argv], options);
+  return validateCase({ repo, kase, entry, env: unitEnv, unit, profileFile, wrap });
+}
+
+// git's stdout in `repo`. A failure throws, so a case is never sent in part.
+function git(repo, args) {
+  const r = spawnSync('git', ['-C', repo, ...args], { env: gitEnv(), encoding: 'utf8', timeout: GIT_TIMEOUT_MS, maxBuffer: GIT_MAX_BUFFER });
+  if (r.status !== 0 || r.error) throw new Error('git failed');
+  return r.stdout;
+}
+
+// What the model reads, as { title, text }: the brief, with the tracked files it names as they are at base, the hidden tests,
+// the original diff and the base version of the files it touches. git applies the exclude list as literal paths, as the clone
+// did, so nothing at or under one of them is read.
+function caseParts(kase, { repo, entry }) {
+  const diff = ['diff', '--no-renames', '--no-ext-diff', '--no-textconv', '--no-color'];
+  const range = [kase.base, kase.original, '--', '.', ...(entry.exclude ?? []).map((p) => `:(exclude,literal)${p}`)];
+  const rows = git(repo, [...diff, '--name-status', '-z', ...range]).split('\0');
+  const touched = new Map();
+  for (let i = 0; i + 1 < rows.length; i += 2) touched.set(rows[i + 1], rows[i]);
+  const files = join(kase.dir, 'files');
+  const briefs = existsSync(files) ? readdirSync(files).sort() : [];
+  const at = (sha, path) => git(repo, ['show', `${sha}:${path}`]);
+  return [
+    { title: 'Brief', text: String(kase.prompt ?? '') },
+    ...briefs.map((name) => ({ title: `Brief file ${name}`, text: readFileSync(join(files, name), 'utf8') })),
+    ...briefPaths(String(kase.prompt ?? '')).filter((p) => !isExcluded(p, entry.exclude) && existsAt(repo, kase.base, p))
+      .map((p) => ({ title: `Brief file ${p}`, text: at(kase.base, p) })),
+    ...(kase.hiddenTests ?? []).filter((p) => touched.has(p)).map((p) => ({ title: `Hidden test ${p}`, text: at(kase.original, p) })),
+    { title: 'Original diff', text: git(repo, [...diff, ...range]) },
+    ...[...touched].filter(([, status]) => status !== 'A').map(([p]) => ({ title: `Base version of ${p}`, text: at(kase.base, p) })),
+  ];
+}
+
+// true (fair), false (unfair) or null (`fair` stays unset). `unfair` needs a quote, and every quote must be in the case.
+function fairness({ verdict, quotes }, parts) {
+  if (verdict === 'fair') return true;
+  const found = (q) => typeof q === 'string' && q.trim() !== '' && parts.some((p) => p.text.includes(q));
+  return verdict === 'unfair' && Array.isArray(quotes) && quotes.length > 0 && quotes.every(found) ? false : null;
+}
+
+// Screens the role's cases and returns the ids per outcome: `checked` went through the oracle and null check, `failed` did not
+// pass it or could not be asked, and `fair`, `unfair` and `unknown` are the model's answers of this call. Only subscription
+// entries of `chain` are used; throws without one, without a sandbox, or (ChainExhausted) when all of them hit a limit.
+export async function screenCases({ role, evals, repos, env, home, chain, spawn, sandbox = SANDBOX }) {
+  if (!sandbox.available()) throw new Error('no sandbox: /usr/bin/sandbox-exec is needed');
+  const entries = subscriptionEntries(chain);
+  if (entries.length === 0) throw new Error('the credential chain has no subscription entry (a paid entry is never used)');
+  const out = { checked: [], failed: [], fair: [], unfair: [], unknown: [] };
+  const cases = loadCases(evals, { role });
+
+  const runRoot = mkdtempSync(join(tmpdir(), 'eval-matrix-screen-'));
+  try {
+    cases.filter((c) => c.check !== 'pass').forEach((kase, i) => {
+      out.checked.push(kase.id);
+      const source = sourceOf(kase, repos);
+      const result = source ? checkCase(kase, source, { runRoot, name: `unit-${i}`, evals, env, home, sandbox }) : 'clone-failed';
+      if (result !== 'pass') out.failed.push(kase.id);
+      if (Object.hasOwn(CHECK_WHY, result)) store(kase, { check: result, fair: false, fairWhy: CHECK_WHY[result] });
+      else if (result === 'pass') {
+        // `fair` written by an earlier failed check says nothing now: without it the case is asked below.
+        if (Object.hasOwn(CHECK_WHY, kase.check)) {
+          delete kase.fair;
+          delete kase.fairWhy;
+        }
+        store(kase, { check: result });
+      }
+    });
+  } finally {
+    rmSync(runRoot, { recursive: true, force: true });
+  }
+
+  const asker = withChain(entries, async (input, entry) => {
+    const cwd = mkdtempSync(join(tmpdir(), 'eval-matrix-screen-ask-'));
+    try {
+      return await askModel({
+        model: SCREEN_MODEL, input, schema: SCHEMA, spawn, cwd, env: childEnv(entry, env, { home: env.HOME || home }),
+        bin: env.TRIQUAL_CLAUDE_BIN || 'claude',
+      });
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+  for (const kase of cases.filter((c) => c.check === 'pass' && typeof c.fair !== 'boolean')) {
+    let parts = null;
+    try {
+      const source = sourceOf(kase, repos);
+      parts = source && caseParts(kase, source);
+    } catch { /* counted as failed */ }
+    const input = parts && `${INSTRUCTIONS}\n\n${parts.map((p) => `## ${p.title}\n\n${p.text}`).join('\n\n')}\n`;
+    const answer = input && (await asker.run(input)).result.answer;
+    if (!answer) {
+      out.failed.push(kase.id);
+      continue;
+    }
+    const fair = fairness(answer, parts);
+    if (fair === null) out.unknown.push(kase.id);
+    else {
+      store(kase, { fair, fairWhy: String(answer.why ?? '') });
+      out[fair ? 'fair' : 'unfair'].push(kase.id);
+    }
+  }
+  return out;
+}

@@ -166,9 +166,10 @@ export function applyLinks({ home, dir, installs, supersedes, keepSuperseded }, 
 
 const isOurs = isGenerated;
 
-// The Codex agent file triqual sync writes for `role` from the roles install `roles` (doctor compares against it).
-export const codexAgentText = (role, roles) => codexAgentToml(role, {
-  rolesVersion: roles.version, xhigh: CODEX_XHIGH, readOnly: CODEX_READONLY_REVIEWERS,
+// The Codex agent file triqual sync writes for `role` from the roles install `roles` and the user's setting for the
+// role (doctor compares against it).
+export const codexAgentText = (role, roles, override) => codexAgentToml(role, {
+  rolesVersion: roles.version, xhigh: CODEX_XHIGH, readOnly: CODEX_READONLY_REVIEWERS, override,
 });
 
 function readText(path) {
@@ -201,8 +202,8 @@ function removeRetired(dir, shipped, backupDir, entry) {
 // enabled in Claude: one `<name>.toml` per role, a file without our mark (new or legacy) backed up (into backupDir) and
 // replaced. A `.toml` of ours (isGenerated) whose role is no longer shipped (safety-shadow after roles 0.3.0) is backed
 // up and removed; any other file is never touched. Otherwise the agent files we recorded (and still carry our mark)
-// are removed. Returns { status, detail }.
-export function applyAgents({ dir, installs, backupDir }, entry) {
+// are removed. `overrides` are the user's Codex settings by role name. Returns { status, detail }.
+export function applyAgents({ dir, installs, backupDir, overrides = {} }, entry) {
   const roles = installs.roles;
   if (!installs.methodology?.enabled || !roles?.enabled) {
     let removed = 0;
@@ -239,7 +240,7 @@ export function applyAgents({ dir, installs, backupDir }, entry) {
     const role = parseRole(readFileSync(join(agents, file), 'utf8'));
     if (!SAFE_NAME.test(role.name)) throw new Error(`role name not usable as a file name: ${role.name}`);
     shipped.add(`${role.name}.toml`);
-    const text = codexAgentText(role, roles);
+    const text = codexAgentText(role, roles, overrides[role.name]);
     const path = join(dir, `${role.name}.toml`);
     const current = readText(path);
     if (current === text) {

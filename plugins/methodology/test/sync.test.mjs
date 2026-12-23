@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync, cpSync, readdirSync, statSync,
+  mkdtempSync, mkdirSync, writeFileSync, readFileSync, realpathSync, rmSync, existsSync, cpSync, readdirSync, statSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -404,5 +404,108 @@ test('triqual sync --harness bogus exits 2 and writes nothing', () => {
       assert.match(r.stderr, /^usage: triqual sync$/m, args.join(' '));
       assert.deepEqual(tree(home), snapshot, args.join(' '));
     }
+  });
+});
+
+// Role settings (spec U10): `triqual sync` with no --harness writes them into the installed roles plugin.
+const ROLES_PLUGIN = join(PLUGIN_ROOT, '..', 'roles');
+const ROLES_ID = `roles@${BRAND.marketplace}`;
+const shippedRole = (role) => readFileSync(join(ROLES_PLUGIN, 'agents', `${role}.md`), 'utf8');
+
+// Adds a fresh copy of plugins/roles to the home's plugin cache, installed at `entry`'s scope; returns a reader of its
+// role files.
+function installRoles(home, entry = { scope: 'user' }) {
+  const installPath = join(home, '.claude', 'plugins', 'cache', BRAND.marketplace, 'roles', '0.12.0');
+  cpSync(join(ROLES_PLUGIN, 'agents'), join(installPath, 'agents'), { recursive: true });
+  cpSync(join(ROLES_PLUGIN, 'role-defaults.json'), join(installPath, 'role-defaults.json'));
+  writeFileSync(join(home, '.claude', 'plugins', 'installed_plugins.json'),
+    JSON.stringify({ version: 2, plugins: { [ROLES_ID]: [{ ...entry, installPath, version: '0.12.0' }] } }));
+  return (role) => readFileSync(join(installPath, 'agents', `${role}.md`), 'utf8');
+}
+
+// The CLI as a child, so its real dependencies and process.cwd() are used; a temp HOME only.
+const roleSync = (home, { args = [], cwd = home } = {}) => {
+  const env = { ...process.env, HOME: home };
+  delete env.XDG_CONFIG_HOME;
+  // No codex or grok on PATH: a harness with no directory in the home reads as not installed.
+  env.PATH = join(home, 'no-bin');
+  return spawnSync(process.execPath, [join(PLUGIN_ROOT, 'cli', 'sync.mjs'), ...args], { env, cwd, encoding: 'utf8' });
+};
+const roleStep = (r) => r.stdout.split('\n').find((l) => l.startsWith('role-settings: '));
+
+test('triqual sync applies the role settings after the Claude steps', () => {
+  withHome((home) => {
+    const role = installRoles(home);
+    writeConfig(home, { roles: { claude: { 'tdd-implementer': { effort: 'xhigh' } } } });
+    const r = roleSync(home);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    const ids = r.stdout.trimEnd().split('\n').map((l) => l.split(':')[0]);
+    assert.deepEqual(ids, ['rules-gate', 'rules', 'supersedes', 'role-settings']);
+    assert.match(roleStep(r), /^role-settings: done — wrote tdd-implementer in /);
+    assert.equal(role('tdd-implementer'), shippedRole('tdd-implementer').replace('\neffort: high\n', '\neffort: xhigh\n'));
+    assert.match(roleStep(roleSync(home)), /^role-settings: already — /);
+  });
+});
+
+test('with no setting a role file that differs from the shipped one is restored and reported', () => {
+  withHome((home) => {
+    const role = installRoles(home);
+    writeConfig(home, { roles: { claude: { hunter: { effort: 'low' } } } });
+    roleSync(home);
+    writeConfig(home, {});
+    assert.match(roleStep(roleSync(home)), /^role-settings: done — wrote hunter in /);
+    assert.equal(role('hunter'), shippedRole('hunter'));
+    assert.equal(roleStep(roleSync(home)), undefined);
+  });
+});
+
+test('an invalid role entry makes the role-settings step failed, and the valid ones are still applied', () => {
+  withHome((home) => {
+    const role = installRoles(home);
+    writeConfig(home, { roles: { claude: { hunter: { effort: 'turbo' }, planner: { effort: 'low' } } } });
+    const r = roleSync(home);
+    assert.equal(r.status, 1, r.stdout);
+    assert.match(roleStep(r), /^role-settings: failed — roles\.claude\.hunter .*"turbo".*; wrote planner in /);
+    assert.equal(role('hunter'), shippedRole('hunter'));
+    assert.match(role('planner'), /^effort: low$/m);
+  });
+  // An invalid entry is reported with no roles plugin installed too.
+  withHome((home) => {
+    writeConfig(home, { roles: { codex: { hunter: { effort: 'max' } } } });
+    const r = roleSync(home);
+    assert.equal(r.status, 1, r.stdout);
+    assert.match(roleStep(r), /^role-settings: failed — roles\.codex\.hunter /);
+  });
+});
+
+test('a valid setting with no roles plugin installed is a skipped step', () => {
+  withHome((home) => {
+    writeConfig(home, { roles: { claude: { hunter: { effort: 'low' } } } });
+    const r = roleSync(home);
+    assert.equal(r.status, 0, r.stdout);
+    assert.equal(roleStep(r), 'role-settings: skipped — roles is not installed');
+  });
+});
+
+test('the role settings follow the roles install of the directory sync runs in', () => {
+  withHome((home) => {
+    const project = join(home, 'project');
+    mkdirSync(project);
+    const role = installRoles(home, { scope: 'project', projectPath: realpathSync(project) });
+    writeConfig(home, { roles: { claude: { hunter: { effort: 'low' } } } });
+    assert.match(roleStep(roleSync(home)), /roles is not installed/);
+    assert.match(roleStep(roleSync(home, { cwd: project })), /^role-settings: done — /);
+    assert.match(role('hunter'), /^effort: low$/m);
+  });
+});
+
+test('triqual sync --harness leaves the Claude role files alone', () => {
+  withHome((home) => {
+    const role = installRoles(home);
+    writeConfig(home, { roles: { claude: { hunter: { effort: 'low' } } } });
+    const r = roleSync(home, { args: ['--harness', 'grok'] });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.equal(roleStep(r), undefined);
+    assert.equal(role('hunter'), shippedRole('hunter'));
   });
 });

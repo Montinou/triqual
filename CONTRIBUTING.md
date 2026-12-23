@@ -31,6 +31,12 @@ run a single file: `node --test plugins/progress-tracking/test/tasks-line.test.m
 - A version bump in the plugin's `plugin.json` and in `.claude-plugin/marketplace.json` when you change what a plugin
   ships (`test/marketplace.test.mjs` checks that the two agree and pins the versions of the release).
 
+## Role changes
+
+A pull request that changes a role's model or effort, or what its prompt tells it to do, carries the output of
+`triqual eval matrix compare --role <role> --before <model>/<effort>@<roleHash> --after <model>/<effort>@<roleHash>`,
+or the line `no replay cases for this role`.
+
 ## How changes are merged
 
 Development happens in this repository, `Montinou/triqual`, and pull requests from outside are welcome. `main` is

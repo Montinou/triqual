@@ -13,6 +13,8 @@ const HELP = new Set(['help', '--help', '-h']);
 export const USAGE = `usage: triqual <command> [args]
 
   setup [--yes] [--keep-language] [--no-harness]   set up triqual on this machine (needs claude, git and Node 22.13+)
+        [--role-model <role>=<model>]...             the model of a role, for Claude (repeatable)
+        [--role-effort <role>=<level>]...            its effort, for Claude (repeatable)
   --version, -v                                      print this package's version
 
 Every other command runs in the triqual that setup installs (~/.local/bin/triqual).

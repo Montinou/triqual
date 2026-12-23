@@ -1,8 +1,9 @@
 // SessionStart entry point (spec §9.2, Addendum E.3, E.9). The drift check gives a notice when the managed section of
 // ~/.claude/CLAUDE.md differs from the installed rules/global.md, or when a plugin the manifest supersedes is still
-// enabled at user scope (not under keepSuperseded). On startup, clear and compact the hook injects those lines followed
-// by the wrapped using-methodology skill, or under keepSuperseded by a short note instead; on resume, the lines only, plus
-// a one-line note naming using-methodology once superpowers is disabled.
+// enabled at user scope (not under keepSuperseded). On Claude's path it also names the roles whose installed file differs
+// from the settings of config.json (a plugin update installs a fresh copy). On startup, clear and compact the hook injects
+// those lines followed by the wrapped using-methodology skill, or under keepSuperseded by a short note instead; on resume,
+// the lines only, plus a one-line note naming using-methodology once superpowers is disabled.
 // On Claude's path (no --harness), when the triqual CLI file ~/.local/bin/triqual.mjs is missing, the output starts with
 // SETUP_NOTICE and drops every line that names `triqual sync`, a command that is not installed yet.
 // With `--harness <id>` (Codex, Grok; spec Addendum F.3) the rules line checks that harness's rules target instead of
@@ -18,6 +19,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { BRAND } from './lib/brand.mjs';
 import { readManagedSection, sha256 } from './lib/fsx.mjs';
+import { pendingClaudeRoles } from './lib/role-settings.mjs';
 import { readMethodologyConfig, supersededEnabled } from './lib/settings.mjs';
 import { HARNESS_IDS, expectedRules, harnessPaths } from './lib/harnesses.mjs';
 import { evalsDir, transcriptsRoot } from './lib/eval-paths.mjs';
@@ -99,8 +101,9 @@ function cliInstalled(home) {
 }
 
 // The drift lines for an already read config and superseded state (supersededState; null reads as none enabled).
-// syncAvailable false drops the lines that name `triqual sync`: all of them on Claude's path.
-function driftLines({ home, pluginRoot, dataDir, config, state, harness = null, syncAvailable = true }) {
+// syncAvailable false drops the lines that name `triqual sync`: all of them on Claude's path. cwd picks the roles install
+// the role settings line is about.
+function driftLines({ home, pluginRoot, dataDir, config, state, harness = null, syncAvailable = true, cwd }) {
   try {
     const lines = [];
     if (syncAvailable && !rulesCurrent(home, pluginRoot, dataDir, harness)) lines.push(harness === null ? RULES_NOTICE : harnessRulesNotice(harness));
@@ -108,6 +111,8 @@ function driftLines({ home, pluginRoot, dataDir, config, state, harness = null, 
     for (const id of superseded) {
       lines.push(`triqual: superseded plugin still enabled: ${id} — run \`triqual sync\``);
     }
+    const roles = syncAvailable && harness === null ? pendingClaudeRoles({ home, cwd }) : [];
+    if (roles.length > 0) lines.push(`triqual: role settings not applied (${roles.join(', ')}): run triqual sync`);
     return lines.length > 0 ? lines.join('\n') : null;
   } catch (err) {
     logError(dataDir, err);
@@ -162,7 +167,7 @@ export function sessionContext({ home, pluginRoot, dataDir = null, source, harne
   const config = methodologyConfig(home, dataDir); // read once for the drift lines and the introduction
   const state = config.keepSuperseded ? null : supersededState(home, pluginRoot, dataDir);
   const setupIncomplete = harness === null && !cliInstalled(home);
-  const driftText = driftLines({ home, pluginRoot, dataDir, config, state, harness, syncAvailable: !setupIncomplete });
+  const driftText = driftLines({ home, pluginRoot, dataDir, config, state, harness, syncAvailable: !setupIncomplete, cwd });
   const lines = [driftText, evalsLine(env, home, dataDir, cwd)].filter((line) => line !== null).join('\n') || null;
   let skill = null;
   if (source !== 'resume') skill = config.keepSuperseded ? KEEP_NOTE : wrappedSkill(pluginRoot, dataDir);

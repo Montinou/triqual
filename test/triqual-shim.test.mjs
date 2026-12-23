@@ -89,6 +89,7 @@ test('COMMANDS maps every triqual command to its plugin and cli file', () => {
     cost: ['methodology', 'cli/cost.mjs'],
     plan: ['progress-tracking', 'cli/plan.mjs'],
     eval: ['methodology', 'cli/eval.mjs'],
+    roles: ['methodology', 'cli/roles.mjs'],
   });
 });
 
@@ -388,6 +389,7 @@ test('DESCRIPTIONS gives every command its one-line description', () => {
     cost: 'estimated token spend per model from the Claude Code transcripts, controller vs subagents',
     plan: 'write plan files from one shared layout and a data file, each checked as registration reads it',
     eval: 'evals and A/B experiments: session signals, labels, judges, experiments, report',
+    roles: 'per-role model and effort on this machine: list, set, reset',
   });
 });
 
