@@ -41,8 +41,13 @@ function formatText(report, role) {
   const widths = head.map((_, c) => Math.max(...grid.map((line) => line[c].length)));
   const lines = grid.map((line) => line.map((cell, c) => cell.padEnd(widths[c])).join('  ').trimEnd());
   if (body.length === 0) lines.push(`no results for role ${role}`);
-  lines.push('', `noise floor: ${fixed(report.noiseFloor, 3)} (1/sqrt(cases x runs))`);
-  lines.push(`saturated: ${report.saturated.length > 0 ? report.saturated.join(', ') : 'none'}`);
+  const floorOf = report.noiseFloorOf ? `, of ${report.noiseFloorOf}, the combination with the fewest units` : '';
+  lines.push('', `noise floor: ${fixed(report.noiseFloor, 3)} (1/sqrt(cases x runs))${floorOf}`);
+  const combinations = report.rows.filter((r) => r.cases > 0).length;
+  const saturated = report.saturated.map((id) => (report.saturatedBy?.[id] < combinations
+    ? `${id} (run by ${report.saturatedBy[id]} of ${combinations} combinations)`
+    : id));
+  lines.push(`saturated: ${saturated.length > 0 ? saturated.join(', ') : 'none'}`);
   const finalists = report.finalists.map((f) => `${f.model}/${f.effort}`);
   lines.push(`finalists: ${finalists.length > 0 ? finalists.join(', ') : 'none'}`);
   for (const note of report.notes) lines.push(`note: ${note}`);

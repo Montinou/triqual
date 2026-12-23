@@ -1,6 +1,6 @@
 // The before/after verdict of the model x effort matrix: two arms (a model, an effort and a role hash) of one role are paired by
-// case over the runs both ran, and their pass-rate and cost differences (after minus before) are bootstrapped over the cases.
-// Pure: the rows are given, and the caller keeps only the rows of the role. node: built-ins only.
+// case over the runs both have for that case, and their pass-rate and cost differences (after minus before) are bootstrapped over
+// the cases. Pure: the rows are given, and the caller keeps only the rows of the role. node: built-ins only.
 import { bootstrapMean } from './eval-matrix-stats.mjs';
 
 // The fewest paired cases a verdict needs, and the non-inferiority margin of the pass rate.
@@ -43,9 +43,9 @@ function verdictOf({ cases, ci, costCi }) {
   return 'not enough data';
 }
 
-// Compares the arm `after` with the arm `before` (each { model, effort, roleHash }) over the cases both ran in `runs` (default:
-// the runs both have). A case is passed by a side when one of its compared runs passed; its pass rate is the share of its
-// compared runs that passed. Returns the verdict, the mean pass-rate difference and its interval, the cost-difference interval
+// Compares the arm `after` with the arm `before` (each { model, effort, roleHash }) over `runs` (default: the runs both have).
+// Each case is compared on the wanted runs both sides have for it, and is not paired with none. A case is passed by a side when
+// one of its compared runs passed; its pass rate is the share of its compared runs that passed. Returns the verdict, the mean pass-rate difference and its interval, the cost-difference interval
 // (null when a compared run has no cost, such as a timeout), the paired case count, the ids only one side passed and the warnings.
 export function compare({ rows, before, after, runs }) {
   const warnings = [];
@@ -53,19 +53,26 @@ export function compare({ rows, before, after, runs }) {
   if (wanted.length === 0) warnings.push('the two arms have no run in common');
   if (wanted.includes(1)) warnings.push('run 1 is compared: run 1 chose the finalists, so it does not rank them');
 
-  const inRuns = (r) => wanted.includes(r.run);
-  const b = byCase(armRows(rows, before).filter(inRuns));
-  const a = byCase(armRows(rows, after).filter(inRuns));
-  const ids = [...b.keys()].filter((id) => a.has(id)).sort();
+  const b = byCase(armRows(rows, before));
+  const a = byCase(armRows(rows, after));
+  const paired = [];
+  let short = 0;
+  for (const id of [...new Set([...b.keys(), ...a.keys()])].sort()) {
+    const has = (side, run) => (side.get(id) ?? []).some((r) => r.run === run);
+    const both = wanted.filter((run) => has(b, run) && has(a, run));
+    if (both.length < wanted.length) short += 1;
+    if (both.length === 0) continue;
+    const matched = (side) => side.get(id).filter((r) => both.includes(r.run));
+    paired.push({ id, bs: matched(b), as: matched(a) });
+  }
+  if (short > 0) warnings.push(`${short} case(s) lacked some wanted run on a side: a case is compared only on the runs both sides have for it`);
 
   const diff = [];
   const costDiff = [];
   const onlyBefore = [];
   const onlyAfter = [];
   let costOff = false;
-  for (const id of ids) {
-    const bs = b.get(id);
-    const as = a.get(id);
+  for (const { id, bs, as } of paired) {
     diff.push(as.filter(passed).length / as.length - bs.filter(passed).length / bs.length);
     if (bs.some(passed) && !as.some(passed)) onlyBefore.push(id);
     if (as.some(passed) && !bs.some(passed)) onlyAfter.push(id);
@@ -75,13 +82,13 @@ export function compare({ rows, before, after, runs }) {
   if (costOff) warnings.push('a compared run has no cost (a timeout): the cost comparison is off, so the verdict cannot rest on cost');
 
   const ci = bootstrapMean(diff);
-  const costCi = !costOff && ids.length > 0 ? bootstrapMean(costDiff) : null;
+  const costCi = !costOff && paired.length > 0 ? bootstrapMean(costDiff) : null;
   return {
-    verdict: verdictOf({ cases: ids.length, ci, costCi }),
-    diff: ids.length > 0 ? mean(diff) : null,
+    verdict: verdictOf({ cases: paired.length, ci, costCi }),
+    diff: paired.length > 0 ? mean(diff) : null,
     ci,
     costCi,
-    cases: ids.length,
+    cases: paired.length,
     onlyBefore,
     onlyAfter,
     warnings,

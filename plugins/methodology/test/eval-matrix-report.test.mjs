@@ -144,8 +144,9 @@ test('byGoldModel is the pass rate of the cases each model wrote', () => {
 });
 
 test('the noise floor is one over the square root of cases times runs', () => {
+  // Three cases and two runs, but c3 has run 1 only: five units.
   const r = matrixReport({ rows: threeCaseRows(), errors: [], cases: CASES3, role: 'tdd-implementer' });
-  close(r.noiseFloor, 1 / Math.sqrt(6));
+  close(r.noiseFloor, 1 / Math.sqrt(5));
 });
 
 test('a case every combination passed is saturated', () => {
@@ -188,6 +189,115 @@ test('finalists: lowest effort within one case of the model best, plus the next 
   assert.deepEqual(r.finalists.map((f) => `${f.model}/${f.effort}`), [
     'claude-opus-5-6/low', 'claude-sonnet-5-6/medium', 'claude-opus-5-6/medium']);
 });
+
+const names = (n) => Array.from({ length: n }, (_, i) => `c${i + 1}`);
+
+// The rows of one combination over the cases: outcome(index, run) gives each run's result.
+function combo(model, effort, caseIds, { outcome = () => 'pass', runs = [1], roleHash = 'h2' } = {}) {
+  return caseIds.flatMap((id, i) => runs.map((run) => row({ roleHash, model, effort, case: id, run, outcome: outcome(i, run) })));
+}
+
+const passing = (count) => ({ outcome: (i) => (i < count ? 'pass' : 'tests-failed') });
+const finalistsOfRows = (rows, errors = []) => matrixReport({ rows, errors, cases: [], role: 'tdd-implementer' });
+const picks = (r) => r.finalists.map((f) => `${f.model}/${f.effort}`);
+const incomplete = (r) => r.notes.filter((n) => /incomplete/.test(n));
+
+test('a unit that is missing is not a failed one: finalists are decided on the run-1 cases every effort ran', () => {
+  const rows = [...combo(OPUS, 'low', names(16)), ...combo(OPUS, 'medium', names(18))];
+  const errors = [errorRow({ case: 'c17' }), errorRow({ case: 'c18' })];
+  const r = finalistsOfRows(rows, errors);
+  assert.deepEqual(picks(r), ['claude-opus-5-6/low', 'claude-opus-5-6/medium']);
+  assert.deepEqual(r.finalists.map((f) => f.passes), [16, 16]);
+  assert.equal(incomplete(r).length, 1);
+  assert.match(incomplete(r)[0], /claude-opus-5-6\/low@h2 \(16 of 18\)/);
+  assert.doesNotMatch(incomplete(r)[0], /medium/);
+});
+
+test('an effort run on more cases does not beat a lower effort on the number of its cases', () => {
+  const r = finalistsOfRows([...combo(OPUS, 'low', names(18)), ...combo(OPUS, 'high', names(40))]);
+  assert.equal(picks(r)[0], 'claude-opus-5-6/low');
+  assert.match(incomplete(r)[0], /claude-opus-5-6\/low@h2 \(18 of 40\)/);
+});
+
+test('the model with the most passes is decided on the run-1 cases all models share', () => {
+  const rows = [
+    ...combo(OPUS, 'low', names(4)), ...combo(OPUS, 'medium', names(4)),
+    ...combo(SONNET, 'low', names(10), { outcome: (i) => (i === 1 || i === 2 ? 'tests-failed' : 'pass') }),
+    ...combo(SONNET, 'medium', names(10), { outcome: (i) => (i === 1 ? 'tests-failed' : 'pass') }),
+  ];
+  assert.deepEqual(picks(finalistsOfRows(rows)), ['claude-opus-5-6/low', 'claude-sonnet-5-6/low', 'claude-opus-5-6/medium']);
+});
+
+test('a combination of the newest role hash with only errors is named as incomplete', () => {
+  const r = finalistsOfRows(combo(OPUS, 'low', names(2)), [errorRow({ model: SONNET, effort: 'max' })]);
+  assert.match(incomplete(r)[0], /claude-sonnet-5-6\/max@h2 \(0 of 2\)/);
+});
+
+test('with the same cases in run 1 everywhere there is no incomplete-coverage note', () => {
+  const r = finalistsOfRows([
+    ...combo(OPUS, 'low', names(3), { runs: [1, 2] }), ...combo(SONNET, 'low', names(3)),
+    ...combo(OPUS, 'low', names(5), { roleHash: 'h2', runs: [3] }),
+  ]);
+  assert.deepEqual(incomplete(r), []);
+});
+
+test('among models tied for the most passes, one with an effort above its finalist takes the extra step', () => {
+  const rows = [
+    ...combo('claude-opus-5-5', 'low', names(18), passing(10)), ...combo('claude-opus-5-5', 'max', names(18)),
+    ...combo(OPUS, 'low', names(18)), ...combo(OPUS, 'medium', names(18)),
+  ];
+  assert.deepEqual(picks(finalistsOfRows(rows)), ['claude-opus-5-5/max', 'claude-opus-5-6/low', 'claude-opus-5-6/medium']);
+});
+
+test('the noise floor is that of the combination with the fewest units, which is named when coverage is uneven', () => {
+  const rows = [...combo(OPUS, 'low', names(40), { runs: [1, 2, 3, 4] }), ...combo(SONNET, 'max', names(18))];
+  const r = finalistsOfRows(rows);
+  close(r.noiseFloor, 1 / Math.sqrt(18));
+  assert.equal(r.noiseFloorOf, 'claude-sonnet-5-6/max@h2');
+});
+
+test('a combination with only errors, or only rows of another model, has a row with null rates and its errors', () => {
+  const rows = [...combo(OPUS, 'low', names(2)), row({ model: SONNET, effort: 'high', modelOk: false })];
+  const r = finalistsOfRows(rows, [errorRow({ model: SONNET, effort: 'max' }), errorRow({ model: SONNET, effort: 'max', case: 'c2' })]);
+  assert.deepEqual(r.rows.map((x) => `${x.model}/${x.effort}`), [`${OPUS}/low`, `${SONNET}/high`, `${SONNET}/max`]);
+  assert.deepEqual(r.rows[2], {
+    roleHash: 'h2', model: SONNET, effort: 'max', cases: 0, passRate: null, ci: null, allRunsShare: null, medianUsd: null,
+    medianSeconds: null, p90Seconds: null, cacheReadShare: null, timeouts: 0, refusals: 0, errors: 2, byGoldModel: {},
+  });
+  assert.equal(r.rows[1].errors, 1);
+  assert.equal(r.rows[1].passRate, null);
+  close(r.noiseFloor, 1 / Math.sqrt(2));
+  assert.deepEqual(r.saturated, ['c1', 'c2']);
+});
+
+test('a case is saturated when every combination that ran it passed it, and the count of them is shown', () => {
+  const rows = [
+    ...combo(OPUS, 'low', names(3)), ...combo(SONNET, 'low', names(1)),
+    ...combo(SONNET, 'medium', names(3), { outcome: (i) => (i === 2 ? 'tests-failed' : 'pass') }),
+  ];
+  const r = finalistsOfRows(rows);
+  assert.deepEqual(r.saturated, ['c1', 'c2']);
+  assert.deepEqual(r.saturatedBy, { c1: 3, c2: 2 });
+});
+
+test('the CLI names the noise floor combination, the errors-only row and how many combinations ran a saturated case', () => withStore(async ({ evals, env }) => {
+  for (const r of [...combo(OPUS, 'low', names(2)), ...combo(SONNET, 'low', names(1))]) appendResult(evals, r);
+  appendError(evals, errorRow({ model: SONNET, effort: 'max' }));
+  const { code, out } = await runCli(['--role', 'tdd-implementer'], env);
+  assert.equal(code, 0);
+  assert.match(out, /\nnoise floor: 1\.000 \(1\/sqrt\(cases x runs\)\), of claude-sonnet-5-6\/low@h2, the combination with the fewest units\n/);
+  assert.match(out, /\nsaturated: c1, c2 \(run by 1 of 2 combinations\)\n/);
+  assert.match(out, /h2\s+claude-sonnet-5-6\s+max\s+0\s+-\s+-\s+-\s+-\s+-\s+-\s+-\s+0\s+0\s+1\s+-\n/);
+}));
+
+test('with even coverage the noise floor and saturated lines name no combination', () => withStore(async ({ evals, env }) => {
+  for (const r of [...combo(OPUS, 'low', names(2)), ...combo(SONNET, 'low', names(2))]) appendResult(evals, r);
+  const text = await runCli(['--role', 'tdd-implementer'], env);
+  assert.match(text.out, /\nnoise floor: 0\.707 \(1\/sqrt\(cases x runs\)\)\nsaturated: c1, c2\n/);
+  assert.doesNotMatch(text.out, /incomplete/);
+  const report = JSON.parse((await runCli(['--role', 'tdd-implementer', '--json'], env)).out);
+  assert.deepEqual(Object.keys(report), ['rows', 'noiseFloor', 'saturated', 'finalists', 'notes']);
+}));
 
 test('the notes say run 1 picks and does not rank, and for complex-implementer that the cases are easier', () => {
   const r = matrixReport({ rows: threeCaseRows(), errors: [], cases: CASES3, role: 'tdd-implementer' });

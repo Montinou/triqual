@@ -140,6 +140,58 @@ test('an explicit run range compares only those runs', () => {
   assert.equal(compare({ ...SPEC, rows, runs: [2] }).verdict, 'worse');
 });
 
+// Uneven coverage: before ran 2-4 (passing run 2 only); after has only run 2, passing. On every run both sides have, they agree.
+const unevenRows = (n = 30) => [
+  ...arm(LOW, ids(n), { outcome: (id, i, run) => (run === 2 ? 'pass' : 'tests-failed'), runs: [2, 3, 4] }),
+  ...arm(HIGH, ids(n), { runs: [2] }),
+];
+const shortWarning = (n) => new RegExp(`^${n} case\\(s\\) lacked some wanted run`);
+
+test('a case is compared only on the run numbers both sides have for it, with a warning that counts the short cases', () => {
+  const r = compare({ ...SPEC, rows: unevenRows(), runs: [2, 3, 4] });
+  assert.equal(r.verdict, 'not enough data');
+  assert.equal(r.diff, 0);
+  assert.deepEqual(r.ci, [0, 0]);
+  assert.equal(r.cases, 30);
+  assert.deepEqual(r.onlyBefore, []);
+  assert.equal(r.warnings.length, 1);
+  assert.match(r.warnings[0], shortWarning(30));
+});
+
+test('with default runs, runs that another case gives a side do not enter a case that lacks them', () => {
+  const rows = [...unevenRows(), ...arm(LOW, ['x1'], { runs: [2, 3, 4] }), ...arm(HIGH, ['x1'], { runs: [2, 3, 4] })];
+  const r = compare({ ...SPEC, rows });
+  assert.equal(r.verdict, 'not enough data');
+  assert.equal(r.diff, 0);
+  assert.equal(r.cases, 31);
+  assert.ok(r.warnings.some((w) => shortWarning(30).test(w)));
+});
+
+test('a case with no run in common is not paired, and every printed figure comes from the matched rows', () => {
+  const rows = [
+    row(LOW, { case: 'c1', run: 2, usd: 0.4 }), row(HIGH, { case: 'c1', run: 2, usd: 0.1 }),
+    row(LOW, { case: 'c1', run: 3, outcome: 'timeout', usd: null }),
+    row(HIGH, { case: 'c1', run: 4, outcome: 'tests-failed', usd: 9 }),
+    row(LOW, { case: 'c2', run: 2 }), row(HIGH, { case: 'c2', run: 3 }),
+    row(LOW, { case: 'c3', run: 2 }),
+  ];
+  const r = compare({ ...SPEC, rows, runs: [2, 3, 4] });
+  assert.equal(r.cases, 1);
+  assert.equal(r.diff, 0);
+  assert.deepEqual(r.onlyBefore, []);
+  assert.deepEqual(r.onlyAfter, []);
+  assert.ok(Math.abs(r.costCi[0] + 0.3) < 1e-9 && Math.abs(r.costCi[1] + 0.3) < 1e-9, `cost ${r.costCi}`);
+  assert.equal(r.warnings.length, 1);
+  assert.match(r.warnings[0], shortWarning(3));
+});
+
+test('an explicit run range that both sides only partly ran is compared with a warning', () => {
+  const r = compare({ ...SPEC, rows: betterRows(30).map((x) => ({ ...x, run: 2 })), runs: [2, 3] });
+  assert.equal(r.verdict, 'better');
+  assert.equal(r.warnings.length, 1);
+  assert.match(r.warnings[0], shortWarning(30));
+});
+
 test('a side passed a case when one of its runs passed; onlyBefore and onlyAfter hold the ids only one side passed', () => {
   const rows = [
     row(LOW, { case: 'c1', run: 1, outcome: 'tests-failed' }), row(LOW, { case: 'c1', run: 2, outcome: 'pass' }),
@@ -171,11 +223,14 @@ test('the CLI prints the difference, both intervals, the case count, the one-sid
 }));
 
 test('--json prints the compare object and --runs limits the runs', () => withStore(async ({ evals, env }) => {
+  // Run 1 says better and run 2 says the opposite, so the figures show whether --runs reached the comparison.
   for (const r of betterRows(30)) appendResult(evals, r);
+  for (const r of betterRows(30)) appendResult(evals, { ...r, run: 2, outcome: r.outcome === 'pass' ? 'tests-failed' : 'pass' });
   const res = await runCli(['--role', 'tdd-implementer', '--before', specOf(LOW), '--after', specOf(HIGH), '--runs', '1-1', '--json'], env);
   assert.equal(res.code, 0);
   const report = JSON.parse(res.out);
   assert.equal(report.verdict, 'better');
+  assert.equal(report.diff, 1);
   assert.equal(report.cases, 30);
 }));
 

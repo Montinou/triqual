@@ -1,6 +1,7 @@
 // The report of the model x effort matrix for one role: one row per role hash, model and effort with the pass rate over the
-// cases (clustered by case), the cost and time figures, the saturated cases and the finalists that run 1 picks. Pure: the
-// rows, errors and cases are given. Groups by the row's model and effort, never by modelsSeen. node: built-ins only.
+// cases (clustered by case), the cost and time figures, the saturated cases and the finalists that run 1 picks. Where coverage
+// is uneven, a unit with no result is left out of the count and never counted as failed. Pure: the rows, errors and cases are
+// given. Groups by the row's model and effort, never by modelsSeen. node: built-ins only.
 import { quantile } from './eval-stats.mjs';
 import { bootstrapMean } from './eval-matrix-stats.mjs';
 
@@ -15,6 +16,11 @@ const sortedFinite = (values) => values.filter((v) => typeof v === 'number' && N
 const median = (values) => quantile(sortedFinite(values), 0.5);
 const p90 = (values) => quantile(sortedFinite(values), 0.9);
 const keyOf = (r) => JSON.stringify([r.roleHash, r.model, r.effort]);
+const nameOf = (g) => `${g.model}/${g.effort}@${g.roleHash}`;
+const passed = (r) => r.outcome === 'pass';
+const caseSet = (rs) => new Set(rs.map((r) => r.case));
+// The case ids every set of a non-empty list holds.
+const shared = (sets) => sets.reduce((all, set) => new Set([...all].filter((id) => set.has(id))));
 
 // The role hash whose latest row is the newest (the first one wins a tie).
 function newestHash(rows) {
@@ -28,35 +34,50 @@ function newestHash(rows) {
   return best;
 }
 
-// Per model, the lowest effort whose run-1 pass count is within one case of the model's best; then, for the model with the
-// highest best, the effort above its finalist when that model ran it.
-function finalistsOf(rows) {
-  const hash = newestHash(rows);
-  if (hash === null) return [];
-  const passes = new Map();
+// Per model, the lowest effort whose run-1 pass count is within one case of the model's best, over the run-1 cases every effort
+// of that model ran; then, for the model with the most passes over the cases all models share, the effort above its finalist
+// when that model ran it. Among models tied for the most, one that has such an effort.
+function finalistsOf(rows, hash) {
+  const byModel = new Map();
   for (const r of rows) {
     if (r.roleHash !== hash || r.run !== 1 || !EFFORTS.includes(r.effort)) continue;
-    if (!passes.has(r.model)) passes.set(r.model, new Map());
-    const byEffort = passes.get(r.model);
-    byEffort.set(r.effort, (byEffort.get(r.effort) ?? 0) + (r.outcome === 'pass' ? 1 : 0));
+    if (!byModel.has(r.model)) byModel.set(r.model, new Map());
+    const byEffort = byModel.get(r.model);
+    if (!byEffort.has(r.effort)) byEffort.set(r.effort, []);
+    byEffort.get(r.effort).push(r);
   }
-  const models = [...passes.keys()].sort().map((model) => {
-    const efforts = [...passes.get(model)].sort((a, b) => EFFORTS.indexOf(a[0]) - EFFORTS.indexOf(b[0]));
-    const top = Math.max(...efforts.map(([, count]) => count));
-    const at = efforts.findIndex(([, count]) => count >= top - 1);
-    return { model, efforts, top, at };
+  if (byModel.size === 0) return [];
+  const passes = (rs, ids) => rs.filter((r) => passed(r) && ids.has(r.case)).length;
+  const models = [...byModel.keys()].sort().map((model) => {
+    const efforts = [...byModel.get(model)].sort((a, b) => EFFORTS.indexOf(a[0]) - EFFORTS.indexOf(b[0]));
+    const ids = shared(efforts.map(([, rs]) => caseSet(rs)));
+    const counts = efforts.map(([, rs]) => passes(rs, ids));
+    const at = counts.findIndex((count) => count >= Math.max(...counts) - 1);
+    return { model, efforts, ids, counts, at };
   });
-  const out = models.map((m) => ({ roleHash: hash, model: m.model, effort: m.efforts[m.at][0], passes: m.efforts[m.at][1] }));
-  const strongest = models.reduce((best, m) => (best === null || m.top > best.top ? m : best), null);
-  if (strongest !== null && strongest.at + 1 < strongest.efforts.length) {
-    const [effort, count] = strongest.efforts[strongest.at + 1];
-    out.push({ roleHash: hash, model: strongest.model, effort, passes: count });
-  }
+  const all = shared(models.map((m) => m.ids));
+  for (const m of models) m.top = Math.max(...m.efforts.map(([, rs]) => passes(rs, all)));
+  const pick = (m, at) => ({ roleHash: hash, model: m.model, effort: m.efforts[at][0], passes: m.counts[at] });
+  const out = models.map((m) => pick(m, m.at));
+  const top = Math.max(...models.map((m) => m.top));
+  const tied = models.filter((m) => m.top === top);
+  const strongest = tied.find((m) => m.at + 1 < m.efforts.length);
+  if (strongest !== undefined) out.push(pick(strongest, strongest.at + 1));
   return out;
 }
 
-// One row of the table for the result rows of one combination; `errors` is its count of error rows.
-function rowOf(group, errors, goldOf) {
+// The note that names each combination of the role hash whose run-1 results miss a case another one has, or null.
+function coverageNote(groups, hash) {
+  const mine = groups.filter((g) => g.roleHash === hash);
+  const ran = mine.map((g) => caseSet(g.rows.filter((r) => r.run === 1)));
+  const total = new Set(ran.flatMap((ids) => [...ids])).size;
+  const short = mine.flatMap((g, i) => (ran[i].size < total ? [`${nameOf(g)} (${ran[i].size} of ${total})`] : []));
+  if (short.length === 0) return null;
+  return `Run 1 coverage is incomplete (cases with a result): ${short.join(', ')}. Finalists are compared only on shared cases.`;
+}
+
+// One row of the table for one combination; with no result rows its rates and figures are null.
+function rowOf(group, goldOf) {
   const byCase = new Map();
   for (const r of group.rows) {
     if (!byCase.has(r.case)) byCase.set(r.case, []);
@@ -83,16 +104,16 @@ function rowOf(group, errors, goldOf) {
     model: group.model,
     effort: group.effort,
     cases: byCase.size,
-    passRate: mean(values),
+    passRate: values.length > 0 ? mean(values) : null,
     ci: bootstrapMean(values),
-    allRunsShare: values.filter((v) => v === 1).length / values.length,
+    allRunsShare: values.length > 0 ? values.filter((v) => v === 1).length / values.length : null,
     medianUsd: median(all.map((r) => r.usd)),
     medianSeconds: median(all.map((r) => r.seconds)),
     p90Seconds: p90(all.map((r) => r.seconds)),
     cacheReadShare: input > 0 ? read / input : null,
     timeouts: all.filter((r) => r.outcome === 'timeout').length,
     refusals: all.filter((r) => r.outcome === 'refusal').length,
-    errors,
+    errors: group.errors,
     byGoldModel: Object.fromEntries([...byGold].map(([gold, vs]) => [gold, mean(vs)])),
   };
 }
@@ -101,34 +122,51 @@ export function matrixReport({ rows, errors, cases, role }) {
   const mine = rows.filter((r) => bare(r.role) === role);
   // A result whose model check failed did not run the arm's model: it is an error of its combination, not a result.
   const valid = mine.filter((r) => r.modelOk !== false);
-  const errorCount = new Map();
-  for (const r of [...errors.filter((e) => bare(e.role) === role), ...mine.filter((r) => r.modelOk === false)]) {
-    errorCount.set(keyOf(r), (errorCount.get(keyOf(r)) ?? 0) + 1);
-  }
   const kase = new Map(cases.map((c) => [c.id, c]));
   const goldOf = (id) => kase.get(id)?.goldModel ?? 'unknown';
 
   const groups = new Map();
-  for (const r of valid) {
+  const groupOf = (r) => {
     const k = keyOf(r);
-    if (!groups.has(k)) groups.set(k, { roleHash: r.roleHash, model: r.model, effort: r.effort, rows: [] });
-    groups.get(k).rows.push(r);
+    if (!groups.has(k)) groups.set(k, { roleHash: r.roleHash, model: r.model, effort: r.effort, rows: [], errors: 0 });
+    return groups.get(k);
+  };
+  for (const r of valid) groupOf(r).rows.push(r);
+  for (const r of [...errors.filter((e) => bare(e.role) === role), ...mine.filter((r) => r.modelOk === false)]) {
+    groupOf(r).errors += 1;
   }
-  const table = [...groups.entries()]
-    .map(([k, g]) => rowOf(g, errorCount.get(k) ?? 0, goldOf))
+  const sorted = [...groups.values()]
     .sort((a, b) => (a.model < b.model ? -1 : a.model > b.model ? 1 : EFFORTS.indexOf(a.effort) - EFFORTS.indexOf(b.effort)));
 
-  const caseIds = new Set(valid.map((r) => r.case));
-  const runs = new Set(valid.map((r) => r.run));
-  const noiseFloor = caseIds.size > 0 && runs.size > 0 ? 1 / Math.sqrt(caseIds.size * runs.size) : null;
-  const saturated = [...caseIds].sort().filter((id) => [...groups.values()].every((g) => {
-    const rs = g.rows.filter((r) => r.case === id);
-    return rs.length > 0 && rs.every((r) => r.outcome === 'pass');
-  }));
+  // The noise floor is that of the combination with the fewest units; it is named when another one has more.
+  const measured = sorted.filter((g) => g.rows.length > 0);
+  const units = measured.map((g) => new Set(g.rows.map((r) => JSON.stringify([r.case, r.run]))).size);
+  const fewest = Math.min(...units);
+  const noiseFloor = measured.length > 0 ? 1 / Math.sqrt(fewest) : null;
+  const noiseFloorOf = units.some((n) => n > fewest) ? nameOf(measured[units.indexOf(fewest)]) : null;
 
+  // A case is saturated when every combination that ran it passed it in every run; their counts are given when one is partial.
+  const ranBy = [];
+  for (const id of [...caseSet(valid)].sort()) {
+    const ran = measured.map((g) => g.rows.filter((r) => r.case === id)).filter((rs) => rs.length > 0);
+    if (ran.every((rs) => rs.every(passed))) ranBy.push([id, ran.length]);
+  }
+  const partial = ranBy.some(([, n]) => n < measured.length);
+
+  const hash = newestHash(valid);
   const notes = ['The finalists are picked from run 1 of the newest role hash: run 1 picks candidates and does not rank them.'];
+  const coverage = coverageNote(sorted, hash);
+  if (coverage !== null) notes.push(coverage);
   if (role === 'complex-implementer') {
     notes.push('complex-implementer is scored on the tdd-implementer cases, which are easier than its real dispatches, so its pass rates read high.');
   }
-  return { rows: table, noiseFloor, saturated, finalists: finalistsOf(valid), notes };
+  return {
+    rows: sorted.map((g) => rowOf(g, goldOf)),
+    noiseFloor,
+    ...(noiseFloorOf !== null && { noiseFloorOf }),
+    saturated: ranBy.map(([id]) => id),
+    ...(partial && { saturatedBy: Object.fromEntries(ranBy) }),
+    finalists: finalistsOf(valid, hash),
+    notes,
+  };
 }
