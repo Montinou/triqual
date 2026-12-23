@@ -155,35 +155,116 @@ export function rewritePrompt(prompt, {
 const TRUNCATED_OUTPUT = /<persisted-output>|^Output too large|\.\.\. \[\d+ (?:characters|chars|lines) truncated\] \.\.\./m;
 const UNSAFE_PATH = /[*?[\]$`~{}!<>]/;
 
+// A path a command names, absolute: null for a glob, a variable or a redirection, and for a relative one with no known directory.
+function namedPath(path, base) {
+  if (UNSAFE_PATH.test(path)) return null;
+  if (posix.isAbsolute(path)) return posix.normalize(path);
+  return typeof base === 'string' && posix.isAbsolute(base) ? posix.resolve(base, path) : null;
+}
+
 // The path a command prints whole: `cat <path>`, optionally after `cd <dir> &&`. Both may be relative (to dir, to cwd). Null for
 // anything else: options, several files, a pipe, a redirection, a glob or a variable.
 function catPath(command, cwd) {
   const segments = splitOutsideQuotes(command, (i) => separatorLength(command, i));
   if (segments.length === 0 || segments.length > 2) return null;
-  const resolve = (path, base) => {
-    if (UNSAFE_PATH.test(path)) return null;
-    if (posix.isAbsolute(path)) return posix.normalize(path);
-    return typeof base === 'string' && posix.isAbsolute(base) ? posix.resolve(base, path) : null;
-  };
   let dir = cwd;
   if (segments.length === 2) {
     const cd = words(segments[0]);
     if (cd.length !== 2 || cd[0].raw !== 'cd') return null;
-    dir = resolve(unquote(cd[1].raw), cwd);
+    dir = namedPath(unquote(cd[1].raw), cwd);
   }
   const cat = words(segments.at(-1));
   if (cat.length !== 2 || cat[0].raw !== 'cat' || cat[1].raw.startsWith('-')) return null;
-  return resolve(unquote(cat[1].raw), dir);
+  return namedPath(unquote(cat[1].raw), dir);
 }
 
-// The files the agent printed whole with `cat`: { path, content } of each successful, untruncated `cat <path>` call. A file in
-// the call's `ownFiles`, which the dispatch had written before, is not one it was given.
+const SEQUENCE_JOINS = new Set([';', '&&', '\n']);
+const ECHO_OPTION = /^-[neE]*$/;
+const UNSAFE_ECHO = /[*?[\]$`~{}!<>\\'"]/;
+// What a shell may not print as written when the word is not quoted: a comment from a `#` on, zsh's `=command`, a group or a glob.
+const UNSAFE_BARE_ECHO = /^=|[#()^]/;
+
+// The files a command prints one after another with a line between them: `cat <path>`, then `echo <text>` and `cat <path>` once
+// or more, joined by `;`, `&&` or a newline, or all joined by `&&` after `cd <dir>` (any other join would let the files be read
+// from another directory when the cd fails). Returns { files: [{ path, operand }], lines } with the echoed lines in order, or
+// null for anything else. An echoed text is literal: no option, expansion, comment, escape or redirection.
+function catSequence(command, cwd) {
+  const joins = [];
+  const segments = splitOutsideQuotes(command, (i) => {
+    const length = separatorLength(command, i);
+    if (length > 0) joins.push(command.slice(i, i + length));
+    return length;
+  }).map(words);
+  if (!joins.every((join) => SEQUENCE_JOINS.has(join))) return null;
+  let dir = cwd;
+  if (segments[0]?.[0].raw === 'cd') {
+    const cd = segments.shift();
+    // Only `&&` all the way stops the rest when the cd fails: after a `;` or a newline it runs from another directory, and the
+    // command still succeeds.
+    if (cd.length !== 2 || joins.some((join) => join !== '&&')) return null;
+    dir = namedPath(unquote(cd[1].raw), cwd);
+  }
+  if (segments.length < 3 || segments.length % 2 === 0) return null;
+  const files = [];
+  const lines = [];
+  for (const [i, [head, ...rest]] of segments.entries()) {
+    const args = rest.map((word) => unquote(word.raw));
+    if (i % 2 === 0) {
+      if (head.raw !== 'cat' || args.length !== 1 || rest[0].raw.startsWith('-')) return null;
+      const path = namedPath(args[0], dir);
+      if (path === null) return null;
+      files.push({ path, operand: args[0] });
+    } else {
+      const line = args.join(' ');
+      if (head.raw !== 'echo' || line.trim() === '' || ECHO_OPTION.test(args[0]) || args.some((arg) => UNSAFE_ECHO.test(arg))
+        || rest.some((word) => !/^["']/.test(word.raw) && UNSAFE_BARE_ECHO.test(word.raw))) return null;
+      lines.push(line);
+    }
+  }
+  return { files, lines };
+}
+
+// The text of each file of a sequence, cut out of the command's output, or null when the output does not split in exactly one
+// way: each echoed text is a whole line of it as many times as it was echoed, in the order of the command, and no cat reported a
+// failure (joined by `;`, a failed cat does not fail the command, and its message would read as file text).
+function splitSequence(output, { files, lines }) {
+  const printed = output.split('\n');
+  const count = (list, value) => list.filter((item) => item === value).length;
+  if (lines.some((line) => count(printed, line) !== count(lines, line))) return null;
+  // A file that does not end in a newline has the echoed line glued to its last one, and a line of a file equal to the echoed
+  // text would then be counted in its place: a printed line that ends with an echoed text and is none of them leaves two readings.
+  if (printed.some((text) => !lines.includes(text) && lines.some((line) => text.endsWith(line)))) return null;
+  if (files.some(({ operand }) => printed.some((line) => line.startsWith(`cat: ${operand}: `)))) return null;
+  const texts = [];
+  let from = 0;
+  for (const line of lines) {
+    const at = printed.indexOf(line, from);
+    if (at < 0) return null;
+    texts.push(printed.slice(from, at).map((text) => `${text}\n`).join(''));
+    from = at + 1;
+  }
+  return [...texts, printed.slice(from).join('\n')];
+}
+
+// The files the agent printed whole with `cat`: { path, content } of each file of a successful, untruncated call that printed one
+// file, or several with an echoed line between them. A file in the call's `ownFiles`, which the dispatch had written before, is
+// not one it was given, and neither is a file of several for which nothing was printed (empty, or a cat that failed in silence).
 export function catReadsOf(bashes) {
   const reads = [];
   for (const b of bashes) {
     if (!b.ok || typeof b.output !== 'string' || b.output === '' || TRUNCATED_OUTPUT.test(b.output)) continue;
+    const given = (path) => !b.ownFiles?.includes(path);
     const path = catPath(b.command, b.cwd);
-    if (path !== null && !b.ownFiles?.includes(path)) reads.push({ path, content: b.output });
+    if (path !== null) {
+      if (given(path)) reads.push({ path, content: b.output });
+      continue;
+    }
+    const sequence = catSequence(b.command, b.cwd);
+    const texts = sequence === null ? null : splitSequence(b.output, sequence);
+    if (texts === null) continue;
+    for (const [i, file] of sequence.files.entries()) {
+      if (texts[i] !== '' && given(file.path)) reads.push({ path: file.path, content: texts[i] });
+    }
   }
   return reads;
 }

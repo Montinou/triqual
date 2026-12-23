@@ -158,7 +158,7 @@ test('catReadsOf leaves a brief lost when cat was partial, combined, truncated, 
   const cat = (command, output = 'x\n', extra = {}) => ({ command, ok: true, output, cwd: '/wt', ...extra });
   for (const command of [
     'head -50 /b/a.md', 'tail /b/a.md', "sed -n '1,40p' /b/a.md", 'cat /b/a.md | head -20', 'cat -n /b/a.md', 'cat /b/a.md /b/c.md',
-    'cat /b/a.md; cat /b/c.md', 'cat /b/a.md && echo ---- && cat /b/c.md', 'cat /b/*.md', 'cat $BRIEF', 'cat /b/a.md > /tmp/out.md', 'cat < /b/a.md',
+    'cat /b/a.md; cat /b/c.md', 'cat /b/*.md', 'cat $BRIEF', 'cat /b/a.md > /tmp/out.md', 'cat < /b/a.md',
     'cat /b/a.md 2>&1', 'cd /wt && ls && cat /b/a.md', 'cat', 'cd /wt && cd docs && cat a.md',
   ]) {
     assert.deepEqual(catReadsOf([cat(command)]), [], command);
@@ -175,6 +175,100 @@ test('catReadsOf leaves a brief lost when cat was partial, combined, truncated, 
   }
   // A brief that merely mentions truncation is whole.
   assert.deepEqual(catReadsOf([cat('cat /b/a.md', 'A truncated JSON file yields failed.\n')]), [{ path: '/b/a.md', content: 'A truncated JSON file yields failed.\n' }]);
+});
+test('catReadsOf recovers each file of a command that printed several with an echoed line between them', () => {
+  const cat = (command, output, extra = {}) => ({ command, ok: true, output, cwd: '/wt', ...extra });
+  const two = [{ path: '/b/a.md', content: '# A\none\n' }, { path: '/b/c.md', content: '# C\ntwo\n' }];
+  for (const command of [
+    'cat /b/a.md; echo ----; cat /b/c.md', 'cat /b/a.md && echo ---- && cat /b/c.md', 'cat /b/a.md\necho ----\ncat /b/c.md',
+    'cat /b/a.md; echo "----"; cat "/b/c.md"', "cat /b/a.md ;echo '----'; cat /b/c.md;",
+  ]) {
+    assert.deepEqual(catReadsOf([cat(command, '# A\none\n----\n# C\ntwo\n')]), two, command);
+  }
+  // Three files, two separators, one of several words; the last file's text is the rest of the output as it is.
+  assert.deepEqual(
+    catReadsOf([cat("cat /b/a.md; echo '=== common ==='; cat /b/c.md; echo --- task  7 ---; cat d.md", 'A\n=== common ===\nC\n--- task 7 ---\nD')]),
+    [{ path: '/b/a.md', content: 'A\n' }, { path: '/b/c.md', content: 'C\n' }, { path: '/wt/d.md', content: 'D' }],
+  );
+  // The same separator twice: each is a line of its own exactly once per echo.
+  assert.deepEqual(
+    catReadsOf([cat('cat a.md; echo ----; cat c.md; echo ----; cat d.md', 'A\n\nmore A\n----\nC\n----\nD\n')]).map((r) => r.content),
+    ['A\n\nmore A\n', 'C\n', 'D\n'],
+  );
+  assert.deepEqual(
+    catReadsOf([cat('cd /wt/docs && cat a.md && echo "-----COMMON-----" && cat ../c.md', 'A\n-----COMMON-----\nC\n', { cwd: '/elsewhere' })]),
+    [{ path: '/wt/docs/a.md', content: 'A\n' }, { path: '/wt/c.md', content: 'C\n' }],
+  );
+  // One echoed text that ends with another: each is still a line of its own.
+  assert.deepEqual(
+    catReadsOf([cat('cat a.md; echo --; cat c.md; echo ----; cat d.md', 'A\n--\nC\n----\nD\n')]).map((r) => r.content),
+    ['A\n', 'C\n', 'D\n'],
+  );
+  // Quoted, a word that would start a comment or name a command is printed as it is written.
+  for (const words of ['"# Common"', "'===== common ====='", '"(common)"', '--- "#7" ---']) {
+    const line = words.replace(/["']/g, '');
+    assert.deepEqual(catReadsOf([cat(`cat /b/a.md; echo ${words}; cat /b/c.md`, `A\n${line}\nC\n`)]).map((r) => r.content), ['A\n', 'C\n'], words);
+  }
+  // A file the dispatch had written is not one it was given; the other one is.
+  assert.deepEqual(catReadsOf([cat('cat /b/a.md; echo ----; cat /b/c.md', 'A\n----\nC\n', { ownFiles: ['/b/a.md'] })]), [{ path: '/b/c.md', content: 'C\n' }]);
+  // Nothing printed for a file (an empty one, or a cat that failed in silence) is no read of it.
+  assert.deepEqual(catReadsOf([cat('cat /b/a.md; echo ----; cat /b/c.md', '----\nC\n')]), [{ path: '/b/c.md', content: 'C\n' }]);
+});
+test('catReadsOf recovers no file of several when the output does not split in exactly one way', () => {
+  const cat = (command, output = 'A\n----\nC\n', extra = {}) => ({ command, ok: true, output, cwd: '/wt', ...extra });
+  const command = 'cat /b/a.md; echo ----; cat /b/c.md';
+  assert.equal(catReadsOf([cat(command)]).length, 2);
+  for (const output of [
+    'A\n----\nmore A\n----\nC\n', // a file holds a line equal to the separator
+    'A----\nC\n', // the first file does not end in a newline
+    'A\nC\n', // no separator line
+    'A\n ----\nC\n', 'A\n---- \nC\n',
+    'cat: /b/a.md: No such file or directory\n----\nC\n', // a cat that failed, its message where the file would be
+    '----\nC\ncat: /b/a.md: No such file or directory\n', // or after everything else
+    'A\n----\ncat: /b/c.md: Permission denied\nC\n',
+    // A file that does not end in a newline has the separator glued to its last line; a line equal to the separator, in that
+    // file or in the next one, then stands where the echoed one is counted. The last output reads two ways: the second file may
+    // be empty and the first one hold everything.
+    '# T\n----\nbody----\nC\n', 'A----\nC\n----\nmore C\n', 'A\n----\nC\nmore----\n',
+  ]) {
+    assert.deepEqual(catReadsOf([cat(command, output)]), [], JSON.stringify(output));
+  }
+  assert.deepEqual(catReadsOf([cat(command, 'A\n----\nC\n', { ok: false })]), []);
+  assert.deepEqual(catReadsOf([cat(command, 'A\n----\nC\n\n... [4331 characters truncated] ...\n\nend\n')]), []);
+  // Two different separators in the wrong order: the first echo did not run.
+  assert.deepEqual(catReadsOf([cat('cat a.md && echo AAA && cat c.md; echo BBB; cat d.md', 'BBB\nD\nAAA\nmore D\n')]), []);
+  for (const shape of [
+    'cat /b/a.md; echo ----; cat /b/c.md | head -5', 'cat /b/a.md; echo ----; cat -n /b/c.md', 'cat /b/a.md; echo ----; cat -v', 'cat /b/a.md; echo ----; cat /b/c.md /b/d.md',
+    'cat /b/a.md; echo ----; cat /b/c.md; git status', 'echo ----; cat /b/a.md; echo ----; cat /b/c.md', 'cat /b/a.md; echo ----', 'cat /b/a.md; echo ----; echo ----; cat /b/c.md',
+    'cat /b/a.md || echo ----; cat /b/c.md', 'cat /b/a.md & echo ----; cat /b/c.md', 'cat /b/a.md | echo ----; cat /b/c.md',
+    'cat /b/a.md; echo ----; cat $B', 'cat /b/a.md; echo ----; cat /b/*.md', 'cat /b/a.md; printf "%s\\n" ----; cat /b/c.md',
+    // Joined by `;`, a failed cd leaves the files read from another directory.
+    'cd /wt/docs; cat a.md; echo ----; cat c.md', 'cd /wt/docs && cd .. && cat a.md; echo ----; cat c.md', 'cd /a /b && cat a.md; echo ----; cat c.md',
+    // After `cd <dir> &&` a `;` or a newline lets the rest run when the cd failed, and the command still succeeds.
+    'cd /wt/docs && cat a.md; echo ----; cat c.md', 'cd /wt/docs && cat a.md && echo ----; cat c.md', 'cd /wt/docs && cat a.md\necho ----\ncat c.md',
+  ]) {
+    assert.deepEqual(catReadsOf([cat(shape)]), [], shape);
+  }
+  // What a failed cd leaves: its message where the first file would be, and the second file read from another directory.
+  assert.deepEqual(catReadsOf([cat('cd /gone && cat /b/a.md; echo ----; cat /b/c.md', 'zsh:cd:1: no such file or directory: /gone\n----\nC\n')]), []);
+  assert.deepEqual(catReadsOf([cat('cd /gone && cat a.md; echo ----; cat c.md', '(eval):cd:1: no such file or directory: /gone\n----\nC\n')]), []);
+  // An echo that may not print its words as they are written, each with an output that holds those words as a line.
+  for (const words of [
+    '$SEP', '"$(date)"', '`date`', "'--\\n--'", '-*-', '-n ----', '-e ----', '-ne ----', '---- > /tmp/x', '---- >&2', '~', '{a,b}', '"a"b', "it's", '!!',
+    // A comment from the `#` on, zsh's `=command` and its lone `-` that ends the options, a group and a glob.
+    '# Common', '---- # common', '=====', 'common =====', '- rules', '(common)', 'common (rules)', '^common',
+  ]) {
+    const shape = `cat /b/a.md; echo ${words}; cat /b/c.md`;
+    for (const line of [words, words.replace(/^(["'])(.*)\1$/, '$2')]) {
+      assert.deepEqual(catReadsOf([cat(shape, `A\n${line}\nC\n`)]), [], `${shape} with the line ${line}`);
+    }
+  }
+  // No words, or only spaces: an empty line is no separator.
+  for (const shape of ['cat /b/a.md; echo; cat /b/c.md', 'cat /b/a.md; echo ""; cat /b/c.md', "cat /b/a.md; echo ' '; cat /b/c.md"]) {
+    for (const line of ['', ' ']) assert.deepEqual(catReadsOf([cat(shape, `A\n${line}\nC\n`)]), [], shape);
+  }
+  // A relative path with no known directory is not a path.
+  assert.deepEqual(catReadsOf([cat('cat a.md; echo ----; cat /b/c.md', 'A\n----\nC\n', { cwd: undefined })]), []);
 });
 test('commitRefsOf: printed sha, else -m subject, else heredoc first line; quiet commit gives a subject', () => {
   assert.deepEqual(commitRefsOf([

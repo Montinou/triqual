@@ -53,7 +53,9 @@ export function resolveOriginal(repo, refs) {
 
 // Like resolveOriginal, with what it knows about the match: { sha, bySubject, ambiguous }, null when no ref resolves. A sha is
 // never ambiguous. A subject is ambiguous unless exactly one commit that has it was committed inside `window` ({ from, to }
-// in ms; null counts every commit). The sha of an ambiguous match is the newest one.
+// in ms; null counts every commit). When none was, the commits authored inside it whose subject is exactly the wanted one count
+// instead: a task squashed after its dispatch is committed again later and keeps its first author time and its subject, which a
+// commit that only mentions the subject does not have. The sha of an ambiguous match is the newest one.
 export function resolveRef(repo, refs, window = null) {
   const list = Array.isArray(refs) ? refs : [];
   for (let i = list.length - 1; i >= 0; i--) {
@@ -64,7 +66,9 @@ export function resolveRef(repo, refs, window = null) {
     } else if (ref.subject != null) {
       const found = subjectMatches(repo, ref.subject);
       if (found.length === 0) continue;
-      const inWindow = window === null ? found : found.filter((c) => c.at >= window.from && c.at <= window.to);
+      const within = (key) => found.filter((c) => c[key] >= window.from && c[key] <= window.to);
+      const committed = window === null ? found : within('at');
+      const inWindow = committed.length > 0 ? committed : within('authored').filter((c) => c.exact);
       const pick = inWindow.length === 1 ? inWindow[0] : null;
       return { sha: (pick ?? found[0]).sha, bySubject: true, ambiguous: pick === null };
     }
@@ -72,13 +76,14 @@ export function resolveRef(repo, refs, window = null) {
   return null;
 }
 
-// The commits on any ref whose message holds the subject, newest first, with their committer time in ms. Those whose subject is
-// exactly the wanted one win when there are any: a longer subject that merely contains it (a squash suffix, a sibling) is no match.
+// The commits on any ref whose message holds the subject, newest first, with their committer (`at`) and author (`authored`)
+// times in ms. Those whose subject is exactly the wanted one win when there are any: a longer subject that merely contains it
+// (a squash suffix, a sibling) is no match.
 function subjectMatches(repo, subject) {
-  const text = gitText(repo, ['log', '--all', '-F', `--grep=${subject}`, '--format=%H %ct %s']);
+  const text = gitText(repo, ['log', '--all', '-F', `--grep=${subject}`, '--format=%H %ct %at %s']);
   if (text == null) return [];
-  const found = text.split('\n').map((line) => line.trim().split(' ')).filter(([sha, at]) => sha && at)
-    .map(([sha, at, ...words]) => ({ sha, at: Number(at) * 1000, exact: words.join(' ') === subject.trim() }));
+  const found = text.split('\n').map((line) => line.trim().split(' ')).filter(([sha, at, authored]) => sha && at && authored)
+    .map(([sha, at, authored, ...words]) => ({ sha, at: Number(at) * 1000, authored: Number(authored) * 1000, exact: words.join(' ') === subject.trim() }));
   return found.some((c) => c.exact) ? found.filter((c) => c.exact) : found;
 }
 

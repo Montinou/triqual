@@ -186,6 +186,52 @@ test('resolveRef: a subject shared by several commits is ambiguous unless exactl
   }
 });
 
+test('resolveRef: a commit made again after the window counts by its author time when no commit was committed inside it', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'replay-squash-'));
+  const commitAt = (subject, authored, committed = authored) => {
+    git(dir, 'add', '-A');
+    const r = spawnSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', subject], {
+      encoding: 'utf8', timeout: 60_000, env: { ...process.env, GIT_AUTHOR_DATE: authored, GIT_COMMITTER_DATE: committed },
+    });
+    assert.equal(r.status, 0, r.stderr);
+    return git(dir, 'rev-parse', 'HEAD').trim();
+  };
+  try {
+    git(dir, 'init', '-q', '-b', 'main');
+    write(dir, 'a.txt', '1\n');
+    commitAt('feat: base', '2026-11-01T10:00:00Z');
+    const window = { from: Date.parse('2026-11-20T09:00:00Z'), to: Date.parse('2026-11-20T11:00:00Z') };
+    // A task squashed two hours after its dispatch: the commit that stays was committed then and keeps the first author time.
+    write(dir, 'a.txt', '2\n');
+    const squashed = commitAt('feat: squashed', '2026-11-20T10:00:00Z', '2026-11-20T12:00:00Z');
+    assert.deepEqual(resolveRef(dir, [{ subject: 'feat: squashed' }], window), { sha: squashed, bySubject: true, ambiguous: false });
+    const other = { from: Date.parse('2026-11-21T00:00:00Z'), to: Date.parse('2026-11-21T01:00:00Z') };
+    assert.deepEqual(resolveRef(dir, [{ subject: 'feat: squashed' }], other), { sha: squashed, bySubject: true, ambiguous: true });
+    // A commit committed inside the window is the match, whatever was only authored inside it.
+    write(dir, 'a.txt', '3\n');
+    const own = commitAt('feat: both', '2026-11-20T10:00:00Z');
+    write(dir, 'a.txt', '4\n');
+    commitAt('feat: both', '2026-11-20T10:05:00Z', '2026-11-20T12:00:00Z');
+    assert.deepEqual(resolveRef(dir, [{ subject: 'feat: both' }], window), { sha: own, bySubject: true, ambiguous: false });
+    // Two commits only authored inside it are ambiguous, as two committed inside it are.
+    write(dir, 'a.txt', '5\n');
+    commitAt('feat: twice', '2026-11-20T10:00:00Z', '2026-11-20T12:00:00Z');
+    write(dir, 'a.txt', '6\n');
+    const newest = commitAt('feat: twice', '2026-11-20T10:10:00Z', '2026-11-20T12:10:00Z');
+    assert.deepEqual(resolveRef(dir, [{ subject: 'feat: twice' }], window), { sha: newest, bySubject: true, ambiguous: true });
+    // Only a commit whose subject is the wanted one counts by its author time: one that mentions it in its body, or whose
+    // subject merely contains it, was not made by the dispatch.
+    write(dir, 'a.txt', '7\n');
+    const mention = commitAt('chore: later\n\nfollows feat: mentioned', '2026-11-20T10:00:00Z', '2026-11-20T12:00:00Z');
+    assert.deepEqual(resolveRef(dir, [{ subject: 'feat: mentioned' }], window), { sha: mention, bySubject: true, ambiguous: true });
+    write(dir, 'a.txt', '8\n');
+    const longer = commitAt('feat: contained and more', '2026-11-20T10:00:00Z', '2026-11-20T12:00:00Z');
+    assert.deepEqual(resolveRef(dir, [{ subject: 'feat: contained' }], window), { sha: longer, bySubject: true, ambiguous: true });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('caseFiles: hidden tests and unnamed support files', () => {
   assert.deepEqual(caseFiles(repo, base, original, 'implement mul in src/b.mjs'), {
     hiddenTests: ['test/b.test.mjs', 'test/helpers/h.mjs'], supportFiles: [] });

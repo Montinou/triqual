@@ -1,10 +1,12 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  LAUNCHER,
+  OUTPUT_TAIL_BYTES,
   replayReposPath,
   loadReplayRepos,
   runShell,
@@ -17,6 +19,8 @@ const tmp = mkdtempSync(join(tmpdir(), 'eval-matrix-repos-'));
 process.env.HOME = join(tmp, 'home');
 process.env.XDG_CONFIG_HOME = join(tmp, 'xdg');
 process.env.GIT_CONFIG_NOSYSTEM = '1';
+
+const readdirSyncNames = (directory) => readdirSync(directory).sort();
 
 // Invented repositories and commits only.
 function git(cwd, ...args) {
@@ -110,6 +114,120 @@ test('runShell passes the command as an argument and reports its exit code', () 
   const r = runShell(dir, `test "$X" = 'a b"; touch injected' && true`, { timeoutSeconds: 5, env: { ...process.env, X: 'a b"; touch injected' } });
   assert.equal(r.ok, true);
   assert.equal(existsSync(join(dir, 'injected')), false);
+});
+
+test('runShell keeps what the command printed, stdout and stderr, in a private outputFile', () => {
+  const outputFile = join(tmp, 'kept.txt');
+  const r = runShell(dir, 'echo to-stdout; echo to-stderr >&2; exit 3', { timeoutSeconds: 5, env: process.env, outputFile });
+  assert.deepEqual([r.ok, r.code, r.timedOut], [false, 3, false]);
+  const text = readFileSync(outputFile, 'utf8');
+  assert.match(text, /^to-stdout$/m);
+  assert.match(text, /^to-stderr$/m);
+  assert.equal(statSync(outputFile).mode & 0o777, 0o600);
+});
+
+test('runShell keeps the output of a command it killed on timeout', () => {
+  const outputFile = join(tmp, 'kept-timeout.txt');
+  const r = runShell(dir, 'echo before-the-hang; sleep 5', { timeoutSeconds: 1, env: process.env, outputFile });
+  assert.equal(r.timedOut, true);
+  assert.match(readFileSync(outputFile, 'utf8'), /^before-the-hang$/m);
+});
+
+test('runShell keeps only the end of a long output, from a whole line, and says how much it dropped', () => {
+  const outputFile = join(tmp, 'kept-tail.txt');
+  const line = '0123456789\n';
+  const lines = Math.ceil((OUTPUT_TAIL_BYTES + 4096) / line.length);
+  const flood = `awk 'BEGIN { for (i = 0; i < ${lines}; i++) print "0123456789" }'; echo LAST-LINE`;
+  const r = runShell(dir, flood, { timeoutSeconds: 20, env: process.env, outputFile });
+  assert.equal(r.ok, true);
+  const text = readFileSync(outputFile, 'utf8');
+  const [note] = text.split('\n', 1);
+  assert.match(note, /^\[\d+ bytes of earlier output dropped\]$/);
+  const body = text.slice(note.length + 1);
+  assert.equal(Number(/\d+/.exec(note)[0]) + body.length, lines * line.length + 'LAST-LINE\n'.length);
+  assert.ok(body.length <= OUTPUT_TAIL_BYTES && body.length > OUTPUT_TAIL_BYTES - line.length, `kept ${body.length} bytes`);
+  assert.ok(body.startsWith(line), `the kept output starts with ${JSON.stringify(body.slice(0, 15))}`);
+  assert.ok(body.endsWith(`${line}LAST-LINE\n`));
+});
+
+test('runShell keeps none of a single line longer than the limit', () => {
+  const outputFile = join(tmp, 'kept-one-line.txt');
+  const size = OUTPUT_TAIL_BYTES + 4096;
+  const r = runShell(dir, `head -c ${size} /dev/zero | tr '\\0' x`, { timeoutSeconds: 20, env: process.env, outputFile });
+  assert.equal(r.ok, true);
+  const text = readFileSync(outputFile, 'utf8');
+  assert.ok(text === `[${size} bytes of earlier output dropped]\n`, `${text.length} bytes kept, starting ${JSON.stringify(text.slice(0, 60))}`);
+});
+
+test('runShell replaces the mask text in the kept output before the file is written, and the command never has it', () => {
+  const outputFile = join(tmp, 'kept-masked.txt');
+  const mask = 'not-a-real-credential';
+  // The command reads the text from a file, so its own words do not hold it.
+  const printed = join(tmp, 'printed.txt');
+  writeFileSync(printed, `${mask}\n`);
+  const command = [
+    `echo "printed $(cat '${printed}') and again $(cat '${printed}')"`,
+    'echo "stdin=[$(cat)]"',
+    `echo "in-environment=$(env | grep -c -F -f '${printed}')"`,
+    `echo "in-parent-arguments=$(ps -ww -o args= -p $PPID | grep -c -F -f '${printed}')"`,
+  ].join('; ');
+  const r = runShell(dir, command, { timeoutSeconds: 10, env: process.env, outputFile, mask });
+  assert.equal(r.ok, true);
+  assert.equal(
+    readFileSync(outputFile, 'utf8'),
+    'printed [credential removed] and again [credential removed]\nstdin=[]\nin-environment=0\nin-parent-arguments=0\n',
+  );
+});
+
+test('a launcher whose caller ended before it said what to replace runs the command and keeps nothing', () => {
+  const outputFile = join(tmp, 'kept-untold.txt');
+  const ran = join(tmp, 'untold-ran');
+  const argv = JSON.stringify(['/bin/sh', '-c', `echo printed not-a-real-credential; touch '${ran}'`]);
+  // A caller killed between starting the launcher and writing to it leaves the launcher's stdin closed and empty.
+  const r = spawnSync(process.execPath, ['-e', LAUNCHER, argv, '10000', outputFile, String(OUTPUT_TAIL_BYTES), '500'], {
+    cwd: dir, input: '', encoding: 'utf8', timeout: 30_000,
+  });
+  assert.deepEqual(JSON.parse(r.stdout), { code: 0, timedOut: false });
+  assert.equal(existsSync(ran), true);
+  assert.equal(existsSync(outputFile), false);
+});
+
+test('runShell leaves no end of the mask text when the cut falls inside it', () => {
+  const outputFile = join(tmp, 'kept-split.txt');
+  const mask = 'not-a-real-credential';
+  const printed = join(tmp, 'printed-split.txt');
+  writeFileSync(printed, `${mask}\n`);
+  // The first line is the text; what follows it leaves room for the last 11 bytes of that line only.
+  const rest = OUTPUT_TAIL_BYTES - 'credential\n'.length;
+  const flood = `cat '${printed}'; head -c ${rest - 1} /dev/zero | tr '\\0' x; echo`;
+  const r = runShell(dir, flood, { timeoutSeconds: 20, env: process.env, outputFile, mask });
+  assert.equal(r.ok, true);
+  const text = readFileSync(outputFile, 'utf8');
+  const expected = `[${mask.length + 1} bytes of earlier output dropped]\n${'x'.repeat(rest - 1)}\n`;
+  assert.ok(text === expected, `${text.length} bytes kept, starting ${JSON.stringify(text.slice(0, 80))}`);
+});
+
+test('runShell with outputFile does not wait for a background process that keeps the output open', () => {
+  const outputFile = join(tmp, 'kept-background.txt');
+  const r = runShell(dir, 'sleep 4 & echo foreground-done', { timeoutSeconds: 20, env: process.env, outputFile });
+  assert.deepEqual([r.ok, r.code, r.timedOut], [true, 0, false]);
+  assert.ok(r.seconds < 3, `took ${r.seconds} s`);
+  assert.match(readFileSync(outputFile, 'utf8'), /^foreground-done$/m);
+});
+
+test('runShell reports the command result when outputFile cannot be written', () => {
+  const outputFile = join(tmp, 'no-such-directory', 'kept.txt');
+  const passed = runShell(dir, 'echo unkept', { timeoutSeconds: 5, env: process.env, outputFile });
+  assert.deepEqual([passed.ok, passed.code, passed.timedOut], [true, 0, false]);
+  const failed = runShell(dir, 'exit 3', { timeoutSeconds: 5, env: process.env, outputFile });
+  assert.deepEqual([failed.ok, failed.code, failed.timedOut], [false, 3, false]);
+  assert.equal(existsSync(outputFile), false);
+});
+
+test('runShell writes no file without outputFile', () => {
+  const before = new Set(readdirSyncNames(tmp));
+  assert.equal(runShell(dir, 'echo unkept', { timeoutSeconds: 5, env: process.env }).ok, true);
+  assert.deepEqual(readdirSyncNames(tmp).filter((name) => !before.has(name)), []);
 });
 
 test('a case with a removed worktree clones from path', () => {

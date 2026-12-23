@@ -135,6 +135,17 @@ test('the check runs on a case that already has fair', async () => {
   assert.equal(r.out, 'checked 1: case-1\nfailed 0\nfair 0\nunfair 0\nunknown 0\n');
 });
 
+test('the check keeps nothing of what its test runs printed: the store holds the case file alone', async () => {
+  const fx = fixture({ cases: [{ testCommand: 'echo ORACLE-OUTPUT; node --test test/b.test.mjs' }] });
+  const r = await screen(fx);
+  assert.equal(fx.read().check, 'pass');
+  assert.equal(r.calls.length, 1);
+  const files = readdirSync(fx.evals, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile())
+    .map((entry) => join(entry.parentPath, entry.name));
+  assert.deepEqual(files, [fx.file('case-1')]);
+  assert.doesNotMatch(r.out + r.err, /ORACLE-OUTPUT/);
+});
+
 test('a case whose base passes is not fair', async () => {
   const fx = fixture({ cases: [{ testCommand: 'true' }] });
   const r = await screen(fx);

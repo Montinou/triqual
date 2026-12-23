@@ -40,18 +40,22 @@ function gitIn(clone, args, box) {
 }
 
 // The case's test command in the clone, as wrap(['/bin/sh', '-c', command]). A nested `node --test` under NODE_TEST_CONTEXT skips
-// its test files and exits 0, so that variable is not passed on.
-function runTests(clone, kase, box, timeoutSeconds) {
+// its test files and exits 0, so that variable is not passed on. With `outputFile`, what the command printed is kept there, with
+// every occurrence of `mask` replaced.
+function runTests(clone, kase, box, timeoutSeconds, outputFile, mask) {
   const command = kase.testCommand.replaceAll('{{WORK}}', clone);
   const { NODE_TEST_CONTEXT: _, ...env } = box.env;
-  return runShell(clone, command, { timeoutSeconds, env, wrap: box.wrap, profileFile: box.profileFile });
+  return runShell(clone, command, { timeoutSeconds, env, wrap: box.wrap, profileFile: box.profileFile, outputFile, mask });
 }
 
 // Grades a replay clone against its case: the model's changes (outside setup, hidden tests and support files) must exist, the
 // hidden and support files come back from `kase.original`, then the test command decides. `cloneBase` is the clone's own commit
 // (cloneAt returns it), so the diff is against the clone's history, not the case's. Returns { outcome }, one of 'pass',
-// 'tests-failed', 'no-change', 'timeout' or 'setup-failed'.
-export function gradeRun({ repo, clone, cloneBase, kase, env, unit, profileFile, wrap, timeoutSeconds = DEFAULT_TIMEOUT_SECONDS }) {
+// 'tests-failed', 'no-change', 'timeout' or 'setup-failed'. With `outputFile`, the end of what the test command printed is kept
+// there (runShell's rule, `mask` included), so a failed grade can be read; a grade that never ran the tests writes no file.
+export function gradeRun({
+  repo, clone, cloneBase, kase, env, unit, profileFile, wrap, timeoutSeconds = DEFAULT_TIMEOUT_SECONDS, outputFile, mask,
+}) {
   const box = sandboxed({ env, unit, profileFile, wrap });
   if (gitIn(clone, ['add', '-A'], box) === null) return { outcome: 'setup-failed' };
   const names = gitIn(clone, ['diff', '--cached', '--name-only', '--no-renames', '-z', cloneBase], box);
@@ -64,7 +68,7 @@ export function gradeRun({ repo, clone, cloneBase, kase, env, unit, profileFile,
     .filter((path) => !ignored.has(path) && !setupPaths.some((p) => path.startsWith(`${p}/`)));
   if (changed.length === 0) return { outcome: 'no-change' };
   if (!restoreFiles(repo, kase.original, [...hiddenTests, ...supportFiles], clone)) return { outcome: 'setup-failed' };
-  const r = runTests(clone, kase, box, timeoutSeconds);
+  const r = runTests(clone, kase, box, timeoutSeconds, outputFile, mask);
   if (r.timedOut) return { outcome: 'timeout' };
   return { outcome: r.ok ? 'pass' : 'tests-failed' };
 }

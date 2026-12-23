@@ -132,6 +132,27 @@ test('the original change passes', () => {
   writeOriginalSource(clone);
   assert.equal(grade().outcome, 'pass');
 });
+test('the test command output is kept in outputFile: a failing run shows which test failed', () => {
+  const outputFile = join(scratch, 'grade-output.txt');
+  write(clone, 'src/b.mjs', 'export function mul() { return 0; }\n');
+  assert.equal(grade({ outputFile }).outcome, 'tests-failed');
+  const text = readFileSync(outputFile, 'utf8');
+  assert.match(text, /mul/);
+  assert.match(text, /0 !== 6/);
+});
+test('the mask text is replaced in the kept test output', () => {
+  const outputFile = join(scratch, 'grade-masked.txt');
+  write(clone, 'src/b.mjs', 'console.log("printed not-a-real-credential");\nexport function mul() { return 0; }\n');
+  assert.equal(grade({ outputFile, mask: 'not-a-real-credential' }).outcome, 'tests-failed');
+  const text = readFileSync(outputFile, 'utf8');
+  assert.match(text, /printed \[credential removed\]/);
+  assert.doesNotMatch(text, /not-a-real-credential/);
+});
+test('a run with no change leaves no outputFile: its tests never ran', () => {
+  const outputFile = join(scratch, 'grade-no-change.txt');
+  assert.equal(grade({ outputFile }).outcome, 'no-change');
+  assert.equal(existsSync(outputFile), false);
+});
 test('setup output listed in setupPaths is not a change', () => {
   // a node_modules symlink created by setup, recorded right after setup
   const r = grade({ clone: cloneWithSetupLink, cloneBase: cloneWithSetupLinkBase, kase: { ...kase, setupPaths: ['node_modules'] } });
