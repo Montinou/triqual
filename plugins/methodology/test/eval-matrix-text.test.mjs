@@ -112,6 +112,31 @@ test('unwrapTestCommand finds the runner beside a here-document that is empty, q
   assert.equal(unwrapTestCommand(commit), null);
   assert.equal(unwrapTestCommand(`${commit} && node --test a.test.mjs`), 'node --test a.test.mjs');
 });
+test('unwrapTestCommand reads a shift in arithmetic as arithmetic, never as the start of a here-document', () => {
+  for (const before of ['echo $((1 << 3))', 'x=$((1<<20))', '(( x = 1 << 2 ))', 'echo "size $((1<<10))"', 'echo $(( (1 << 2) + 1 ))', 'if (( n << 1 )); then echo big; fi']) {
+    assert.equal(unwrapTestCommand(`${before}\nnpm test`), 'npm test', before);
+  }
+  assert.equal(unwrapTestCommand('for (( i = 1; i < 8; i = i << 1 )); do echo $i; done\nnpm test'), 'npm test');
+  // Two opening parentheses that close one at a time are a subshell in a group, where a here-document is one.
+  assert.equal(unwrapTestCommand('x=$((cat <<EOF\nnpm test was green\nEOF\n) | wc -l)\ntracker add /wt/n.md'), null);
+  // A here-document after the arithmetic is still one.
+  assert.equal(unwrapTestCommand('n=$((1<<2))\ncat > /wt/n.md <<EOF\nnpm test was green\nEOF\ntracker add /wt/n.md'), null);
+  assert.equal(unwrapTestCommand('(( n = 1 << 2 ))\ncat > /wt/n.md <<EOF\nnpm test was green\nEOF\nnode --test a.test.mjs'), 'node --test a.test.mjs');
+});
+test('unwrapTestCommand reads a comment as a comment: its quote opens no string and its << no here-document', () => {
+  // A quote in a comment before a here-document does not hide where the document starts.
+  assert.equal(unwrapTestCommand("# don't stop here\ncat > /wt/n.md <<EOF\nit's done\nnpm test was green\nEOF\ntracker add /wt/n.md"), null);
+  assert.equal(unwrapTestCommand("cat > /wt/n.md <<EOF # the agent's note\nit's done\nvitest was run\nEOF\ntracker add /wt/n.md"), null);
+  // A << in a comment opens nothing, and a runner after a comment is found, whatever the comment holds.
+  assert.equal(unwrapTestCommand('# uses <<EOF below\nnpm test'), 'npm test');
+  assert.equal(unwrapTestCommand("# don't stop\nnpm test"), 'npm test');
+  assert.equal(unwrapTestCommand("cat > /wt/n.md <<EOF\nx\nEOF\n# it's done\nnode --test a.test.mjs"), 'node --test a.test.mjs');
+  assert.equal(unwrapTestCommand('npm test # the whole suite'), 'npm test');
+  // A # inside a word or a string is no comment.
+  assert.equal(unwrapTestCommand('echo a#b <<EOF\nnpm test was run\nEOF\ntracker add /wt/n.md'), null);
+  assert.equal(unwrapTestCommand('echo $# <<EOF\nnpm test was run\nEOF\ntracker add /wt/n.md'), null);
+  assert.equal(unwrapTestCommand('echo "# heading" > /wt/n.md && npm test'), 'npm test');
+});
 test('testCommandOf passes the work dirs on', () => {
   assert.equal(testCommandOf([{ command: 'cd /wt/sub && npm test', ok: true }], ['/wt']), 'cd /wt/sub && npm test');
 });

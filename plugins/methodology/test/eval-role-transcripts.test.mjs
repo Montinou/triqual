@@ -180,6 +180,12 @@ test('bashWritesOf reads the writes beside an empty here-document and none from 
   const command = "cat > /b/a.md <<'EOF'\nEOF\necho x > /b/b.md\ncat > /b/c.md <<'END-NOTE'\necho y > /b/not-written.md\nEND-NOTE";
   assert.deepEqual(role.bashWritesOf(command, '/w'), ['/b/a.md', '/b/b.md', '/b/c.md']);
 });
+test('bashWritesOf reads the writes after arithmetic and beside a comment, and none from a comment or the text after it', () => {
+  assert.deepEqual(role.bashWritesOf('(( n = 1 << 2 ))\necho $((1<<4))\necho x > /b/a.md', '/w'), ['/b/a.md']);
+  assert.deepEqual(role.bashWritesOf("# don't stop here\ncat > /b/n.md <<EOF\nit's done\necho x > /b/not-written.md\nEOF", '/w'), ['/b/n.md']);
+  assert.deepEqual(role.bashWritesOf('# then: echo x > /b/not-written.md\necho y > /b/a.md # and > /b/neither.md', '/w'), ['/b/a.md']);
+  assert.deepEqual(role.bashWritesOf('echo "# heading" > /b/a.md; echo a#b > /b/c.md', '/w'), ['/b/a.md', '/b/c.md']);
+});
 test('bashWritesOf lists the absolute paths a command writes', () => {
   assert.deepEqual(role.bashWritesOf('echo x > /b/a.md && echo y >> "/b/c.md"', '/w'), ['/b/a.md', '/b/c.md']);
   assert.deepEqual(role.bashWritesOf('cd /b && echo x | tee -a t.md', '/w'), ['/b/t.md']);
