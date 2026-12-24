@@ -1,6 +1,6 @@
 // The screen of the replay cases: the oracle and null check of every case that has not passed it, then, for each checked case
-// without `fair`, one question to a model outside the matrix: does the brief state everything the tests check? It is never
-// given a run result or a path the repository excludes. node: built-ins only.
+// without `fair`, one question to a model outside the matrix: is the case fair (`INSTRUCTIONS`)? It is never given a run
+// result or a path the repository excludes. node: built-ins only.
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -35,12 +35,41 @@ const SCHEMA = {
     why: { type: 'string' },
   },
 };
+// The three ways a case is unfair. The copy is what a graded run gives its agent: a clone that holds one commit, after the
+// repository's setup command, and a sandbox that opens, of the files under the home, the unit's copy of the brief files and
+// the installed plugin, which the agent also loads (files outside the home stay readable; the model is told "only", which
+// errs toward not held). The plugin's path changes with every version, so a brief that names a
+// file there is served only until the next update. Nearly every harvested brief names the test lock of the plugin cache,
+// which a run replaces by its own, so a helper command is said not to count. The model is not told which paths a
+// repository's entry excludes: nothing of them is sent. The file the model names for an `unknown` is not stored (only the
+// case id is kept): the clause stays because it makes the model look for the code it lacks before it answers; on the one
+// case decided by files not shown it answered `fair` in 4 of 7 asks without the clause and in 2 of 7 with it, too few to prove.
 const INSTRUCTIONS = [
   'You screen a coding task for an evaluation. A programmer gets only the brief and the repository at its base version, and the',
-  'work is graded by the hidden tests. Say whether the brief states everything those tests check (names, values, messages,',
-  'formats, behaviors) that the programmer could not tell from the base version. The original diff is one solution.',
-  'Answer verdict "fair", "unfair" or "unknown", and say why in a sentence or two. For "unfair", `quotes` holds exact text copied',
-  'from the material below, character for character, that shows what the tests check and the brief does not state.',
+  'work is graded by the hidden tests. The programmer works in a copy that holds that one version and what its setup installs,',
+  'such as its dependencies: no earlier commit or other git history. Of the rest of the machine the programmer has only the',
+  'brief files shown below and a plugin named methodology, whose skills the programmer can use by name. A file named by a path',
+  'into one version of that plugin is there only while that version is installed, so count it as not held. The original diff',
+  'is one solution. The task is unfair in any of these three cases:',
+  '1. The brief does not state everything those tests check (names, values, messages, formats, behaviors) that the programmer',
+  '   could not tell from the base version.',
+  '2. The brief or a brief file sends the programmer to something the copy does not hold, for rules that bind the work, for',
+  '   requirements or for sources: an earlier version of a file, or a file elsewhere on the machine. A programmer who cannot',
+  '   read what binds the work stops, whether or not the tests check it. A helper command the copy lacks, such as a wrapper',
+  '   to run the tests through, is not such a case: the tests run without it.',
+  '3. A hidden test would fail another solution that does what the brief asks, because it accepts only one of several ways',
+  '   the brief and the base version leave open, such as one way of calling a dependency or one of several equivalent outputs.',
+  '   Take the assertions on an exact text, call or structure one by one. For each, find every place where the base version',
+  '   already does the same kind of thing (each declaration, call or message of that kind) and read what the words of the',
+  '   brief allow. When those give more than one way and the brief does not choose between them, the assertion must accept',
+  '   each one: that the original diff took the way the test accepts does not make it the only one.',
+  'A step the tests do not check, such as a report or a progress entry, makes no task unfair by itself, also when the brief',
+  'points outside the copy for how to do that step.',
+  'Of the base version you are shown only the files the original diff changes. Answer verdict "fair", "unfair" or "unknown",',
+  'and say why in a sentence or two. Answer "unknown" when the verdict rests on code of the base version that is not shown',
+  'below, and name the file you would need. For "unfair", `quotes` holds exact text copied from the material below, character',
+  'for character, that shows what the tests check and the brief does not state, what the brief sends the programmer to that',
+  'the copy does not hold, or what a test accepts only one way of.',
 ].join('\n');
 
 function store(kase, changes) {
