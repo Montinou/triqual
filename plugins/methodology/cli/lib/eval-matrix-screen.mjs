@@ -36,11 +36,14 @@ const SCHEMA = {
   },
 };
 // The three ways a case is unfair. The copy is what a graded run gives its agent: a clone that holds one commit, after the
-// repository's setup command, and a sandbox that opens, of the machine's other files, the unit's copy of the brief files and
-// the installed plugin, which the agent also loads. The plugin's path changes with every version, so a brief that names a
+// repository's setup command, and a sandbox that opens, of the files under the home, the unit's copy of the brief files and
+// the installed plugin, which the agent also loads (files outside the home stay readable; the model is told "only", which
+// errs toward not held). The plugin's path changes with every version, so a brief that names a
 // file there is served only until the next update. Nearly every harvested brief names the test lock of the plugin cache,
 // which a run replaces by its own, so a helper command is said not to count. The model is not told which paths a
-// repository's entry excludes: nothing of them is sent.
+// repository's entry excludes: nothing of them is sent. The file the model names for an `unknown` is not stored (only the
+// case id is kept): the clause stays because it makes the model look for the code it lacks before it answers; on the one
+// case decided by files not shown it answered `fair` in 4 of 7 asks without the clause and in 2 of 7 with it, too few to prove.
 const INSTRUCTIONS = [
   'You screen a coding task for an evaluation. A programmer gets only the brief and the repository at its base version, and the',
   'work is graded by the hidden tests. The programmer works in a copy that holds that one version and what its setup installs,',
