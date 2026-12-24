@@ -200,8 +200,9 @@ function deriveCase(d, { role, id, entries, plugins }) {
   const foreign = (p) => !readable(p) && [p, realOf(p)].some((q) => q !== null && inCheckout(q));
   // A brief is recovered from a whole Read, a whole `cat` or a Write of the dispatching transcript, in that order, and last
   // from its own file when that has not changed since the dispatch. A plugin file stays a path (a replay opens it as it is),
-  // and an excluded file is never opened.
-  const onDisk = mdPathsOf(d.prompt ?? '').filter((p) => !readable(p) && !excluded(p));
+  // and neither an excluded file nor a file of another checkout is ever opened (the two a rewrite reports lost).
+  const underWork = (p) => workDirs.some((dir) => p.startsWith(`${dir}/`));
+  const onDisk = mdPathsOf(d.prompt ?? '').filter((p) => !readable(p) && !excluded(p) && (underWork(p) || !foreign(p)));
   const reads = [...act.reads, ...catReadsOf(act.bashes), ...d.writes, ...unchangedSince(onDisk, Date.parse(d.dispatchedAt ?? ''))];
   const rewritten = rewritePrompt(d.prompt ?? '', {
     workDirs, reads, exists: (p) => existsSync(p), tracked, excluded, readable, foreign,

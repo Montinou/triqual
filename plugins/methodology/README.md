@@ -572,7 +572,7 @@ transcripts under `<evals>/matrix/transcripts/` and what the hidden tests printe
   directory. The agent and the hidden tests get the same `PATH`, so a tool that lives under the home directory (a `pnpm`
   of a global npm prefix) is on none of them, and a setup that needs one installs it into the first `PATH` entry. For a
   pnpm repository:
-  `B="${PATH%%:*}" && npm install --prefix "$B/.pnpm" --no-save --no-audit --no-fund "$(node -p "require('./package.json').packageManager.split('+')[0]")" && ln -sf .pnpm/node_modules/.bin/pnpm "$B/pnpm" && pnpm install --frozen-lockfile`.
+  `B="${PATH%%:*}" && npm install --prefix "$B/.pnpm" --no-save --no-audit --no-fund "$(node -p "require('./package.json').packageManager.split('+')[0]")" && ln -sf .pnpm/node_modules/.bin/pnpm "$B/pnpm" && pnpm install --frozen-lockfile`. It needs the `packageManager` field in `package.json`.
 - Each unit runs in a throwaway clone of the case's repository at its base commit, set up by the repository's `setup`
   command. The agent runs under `sandbox-exec` with bypass permissions, and the hidden tests grade it under the same profile.
   The prompt and every file of the case are filled with the clone's paths, and each `node <path>/test-lock --` in them

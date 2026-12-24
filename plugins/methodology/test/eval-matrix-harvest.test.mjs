@@ -2,10 +2,11 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import {
+import fs, {
   chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync,
   writeFileSync,
 } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { casesDir } from '../cli/lib/eval-matrix-cases.mjs';
@@ -174,6 +175,15 @@ function run(dispatches, { evals = fresh('evals-'), repos: listedRepos = repos()
 }
 
 const none = () => Object.fromEntries(REASONS.map((reason) => [reason, 0]));
+
+// The files a harvest reads while `fn` runs: every path given to readFileSync, by any module.
+function readsDuring(fn) {
+  const real = fs.readFileSync;
+  const paths = [];
+  fs.readFileSync = (path, ...rest) => { paths.push(String(path)); return real(path, ...rest); };
+  syncBuiltinESMExports();
+  try { return { ...fn(), paths }; } finally { fs.readFileSync = real; syncBuiltinESMExports(); }
+}
 
 test('caseId is the first 16 hex of sha256 over role and tool use id', () => {
   assert.equal(caseId(ROLE, 't1'), createHash('sha256').update(`${ROLE}\nt1`).digest('hex').slice(0, 16));
@@ -513,7 +523,7 @@ test('a brief no read gives is its file, when the file has not changed since the
   }
 });
 
-test('an unchanged brief under an excluded path of its repository, or of another checkout, is still brief-lost', () => {
+test('an unchanged brief under an excluded path of its repository, or of another checkout, is never opened and is still brief-lost', () => {
   const guarded = join(root, 'work', 'guarded-unchanged-repo');
   init(guarded);
   const ok = feature(guarded, 'ok', 'feat: ok');
@@ -521,12 +531,16 @@ test('an unchanged brief under an excluded path of its repository, or of another
   const earlier = new Date(Date.parse(AT) - 1000);
   utimesSync(join(guarded, EXCLUDED, 'brief.md'), earlier, earlier);
   const guard = { 'guarded-unchanged-repo': { setup: 'true', path: guarded, exclude: [EXCLUDED] } };
-  const { r } = run([dispatch('x1', 'ok', ok, { cwd: guarded, prompt: `Implement ok() in src/ok.mjs from ${join(guarded, EXCLUDED, 'brief.md')}.` })], { repos: guard });
+  const mine = join(guarded, EXCLUDED, 'brief.md');
+  const { r, paths } = readsDuring(() => run([dispatch('x1', 'ok', ok, { cwd: guarded, prompt: `Implement ok() in src/ok.mjs from ${mine}.` })], { repos: guard }));
   assert.deepEqual(r, { found: 1, kept: 0, filled: 0, excluded: { ...none(), 'brief-lost': 1 } });
+  assert.ok(paths.length > 0 && !paths.includes(mine), 'the excluded brief was opened');
   write(unlisted, 'old-notes.md', 'Other notes.\n');
   utimesSync(join(unlisted, 'old-notes.md'), earlier, earlier);
-  const other = run([dispatch('x2', 'bee', sha.bee, { prompt: `Implement bee() in src/bee.mjs from ${join(unlisted, 'old-notes.md')}.` })]);
+  const theirs = join(unlisted, 'old-notes.md');
+  const other = readsDuring(() => run([dispatch('x2', 'bee', sha.bee, { prompt: `Implement bee() in src/bee.mjs from ${theirs}.` })]));
   assert.deepEqual([other.r.kept, other.r.excluded['brief-lost']], [0, 1]);
+  assert.ok(other.paths.length > 0 && !other.paths.includes(theirs), 'the brief of another checkout was opened');
 });
 
 test('a quiet commit is found by subject, which counts only when one commit of it is in the dispatch window', () => {

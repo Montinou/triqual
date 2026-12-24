@@ -85,6 +85,33 @@ test('unwrapTestCommand reads no command from the text of a here-document', () =
   assert.equal(unwrapTestCommand('cat <<-END > /wt/x.md\n\tjest was run\n\tEND\nnpm test'), 'npm test');
   assert.equal(testCommandOf([{ command: 'node --test a.test.mjs', ok: true }, { command: note, ok: true }]), 'node --test a.test.mjs');
 });
+test('unwrapTestCommand ends a here-document where a shell does: at the line that is its delimiter word and nothing else', () => {
+  const after = (open, close = 'EOF') => `cat > /wt/n.md ${open}\nvitest was run\n${close}\ntracker add /wt/n.md`;
+  // The delimiter is a shell word, whatever its characters and quoting.
+  for (const [open, close] of [["<<'END-NOTE'", 'END-NOTE'], ["<<'EOF.md'", 'EOF.md'], ['<<\\EOF', 'EOF'], ["<<'MY EOF'", 'MY EOF'], ['<< "EOF"', 'EOF']]) {
+    assert.equal(unwrapTestCommand(after(open, close)), null, open);
+    assert.equal(unwrapTestCommand(`${after(open, close)}\nnode --test a.test.mjs`), 'node --test a.test.mjs', open);
+  }
+  // An indented delimiter line ends only a `<<-` document, and only when the indent is tabs.
+  assert.equal(unwrapTestCommand("cat > /wt/n.md <<'EOF'\nfirst\n  EOF\nnpm test was green\nEOF\ntracker add /wt/n.md"), null);
+  assert.equal(unwrapTestCommand('cat > /wt/n.md <<-EOF\n\tfirst\n  EOF\n\tnpm test was green\n\tEOF\ntracker add /wt/n.md'), null);
+  // Several documents opened on one line follow each other.
+  assert.equal(unwrapTestCommand('cat <<A <<B\none\nA\nnpm test was run\nB\ntracker add /wt/n.md'), null);
+  assert.equal(unwrapTestCommand('cat <<A <<B\none\nA\ntwo\nB\nnpm test'), 'npm test');
+  // A document with no delimiter line runs to the end of the command.
+  assert.equal(unwrapTestCommand("cat > /wt/n.md <<'EOF'\nnpm test was green"), null);
+});
+test('unwrapTestCommand finds the runner beside a here-document that is empty, quoted text or a here-string', () => {
+  const later = "cat > /wt/g.md <<'EOF'\nx\nEOF";
+  assert.equal(unwrapTestCommand(`cat > /wt/f.md <<'EOF'\nEOF\nnode --test a.mjs\n${later}`), 'node --test a.mjs');
+  assert.equal(unwrapTestCommand(`grep '<<EOF' /wt/f.md\nnpm test\n${later}`), 'npm test');
+  assert.equal(unwrapTestCommand(`grep "<<EOF" /wt/f.md\nnpm test\n${later}`), 'npm test');
+  assert.equal(unwrapTestCommand(`wc -c <<<EOF\nnode --test a.mjs\n${later}`), 'node --test a.mjs');
+  // A document inside a quoted command substitution, as a commit message is written, with a quote in its text.
+  const commit = 'git commit -q -m "$(cat <<\'EOF\'\nfeat: x\n\nnpm test said "ok" (twice)\nEOF\n)"';
+  assert.equal(unwrapTestCommand(commit), null);
+  assert.equal(unwrapTestCommand(`${commit} && node --test a.test.mjs`), 'node --test a.test.mjs');
+});
 test('testCommandOf passes the work dirs on', () => {
   assert.equal(testCommandOf([{ command: 'cd /wt/sub && npm test', ok: true }], ['/wt']), 'cd /wt/sub && npm test');
 });

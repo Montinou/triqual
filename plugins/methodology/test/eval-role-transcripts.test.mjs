@@ -176,6 +176,10 @@ test('taskOf and planOf', () => {
   assert.equal(planOf('Plan: /docs/2026-11-22-role-transcript-replay.md task T3'), '2026-11-22-role-transcript-replay');
 });
 
+test('bashWritesOf reads the writes beside an empty here-document and none from the text of one', () => {
+  const command = "cat > /b/a.md <<'EOF'\nEOF\necho x > /b/b.md\ncat > /b/c.md <<'END-NOTE'\necho y > /b/not-written.md\nEND-NOTE";
+  assert.deepEqual(role.bashWritesOf(command, '/w'), ['/b/a.md', '/b/b.md', '/b/c.md']);
+});
 test('bashWritesOf lists the absolute paths a command writes', () => {
   assert.deepEqual(role.bashWritesOf('echo x > /b/a.md && echo y >> "/b/c.md"', '/w'), ['/b/a.md', '/b/c.md']);
   assert.deepEqual(role.bashWritesOf('cd /b && echo x | tee -a t.md', '/w'), ['/b/t.md']);
