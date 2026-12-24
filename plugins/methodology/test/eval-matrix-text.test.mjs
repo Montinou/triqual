@@ -61,6 +61,30 @@ test('unwrapTestCommand keeps a cd below the work dir root and drops one at the 
 test('unwrapTestCommand splits only outside quotes', () => {
   assert.equal(unwrapTestCommand("node --test --test-name-pattern='a && b' a.test.mjs"), "node --test --test-name-pattern='a && b' a.test.mjs");
 });
+test('unwrapTestCommand takes a runner that pnpm runs in a workspace package', () => {
+  const run = 'pnpm --filter @app/web exec vitest run src/a.test.ts';
+  assert.equal(unwrapTestCommand(`node /p/scripts/test-lock -- ${run}`), run);
+  assert.equal(unwrapTestCommand(`cd /wt && TEST_TIMEOUT=900 ${run} 2>&1 | tail -20`, ['/wt']), `TEST_TIMEOUT=900 ${run} 2>&1`);
+  assert.equal(unwrapTestCommand('pnpm exec vitest run src/a.test.ts'), 'pnpm exec vitest run src/a.test.ts');
+  assert.equal(unwrapTestCommand('pnpm -F web exec jest a.test.ts'), 'pnpm -F web exec jest a.test.ts');
+  assert.equal(unwrapTestCommand('pnpm --filter=@app/web exec vitest run a.test.ts'), 'pnpm --filter=@app/web exec vitest run a.test.ts');
+  assert.equal(unwrapTestCommand('pnpm --filter @app/web test -- src/a.test.ts'), 'pnpm --filter @app/web test -- src/a.test.ts');
+  assert.equal(unwrapTestCommand('pnpm --filter @app/web --filter @app/core test'), 'pnpm --filter @app/web --filter @app/core test');
+});
+test('unwrapTestCommand takes no pnpm command that runs something else', () => {
+  for (const command of [
+    'pnpm --filter @app/web exec tsc --noEmit', 'pnpm --filter @app/web build', 'pnpm exec eslint .', 'pnpm install',
+    'pnpm --filter', 'pnpm --filter @app/web', 'pnpm --filter @app/web exec', 'pnpm exec', 'pnpm --filter @app/web testing',
+    'pnpm --filter @app/web exec vitestx run',
+  ]) assert.equal(unwrapTestCommand(command), null, command);
+});
+test('unwrapTestCommand reads no command from the text of a here-document', () => {
+  const note = "cat > /wt/entry.md <<'EOF'\n- **Verification:** ran the tests\nvitest src/a 80 files passed\nnpm test was green\nEOF\ntracker add /wt/entry.md";
+  assert.equal(unwrapTestCommand(note), null);
+  assert.equal(unwrapTestCommand(`${note}\nnode --test a.test.mjs`), 'node --test a.test.mjs');
+  assert.equal(unwrapTestCommand('cat <<-END > /wt/x.md\n\tjest was run\n\tEND\nnpm test'), 'npm test');
+  assert.equal(testCommandOf([{ command: 'node --test a.test.mjs', ok: true }, { command: note, ok: true }]), 'node --test a.test.mjs');
+});
 test('testCommandOf passes the work dirs on', () => {
   assert.equal(testCommandOf([{ command: 'cd /wt/sub && npm test', ok: true }], ['/wt']), 'cd /wt/sub && npm test');
 });

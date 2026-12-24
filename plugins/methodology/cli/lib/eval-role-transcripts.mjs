@@ -222,9 +222,11 @@ export function unquote(raw) {
 // outside quotes and heredoc bodies. A relative path resolves against the cwd of the call, or the last `cd` before it in the same
 // command. A target with a variable, command substitution or glob is unknown and left out.
 const HEREDOC_BODY = /(<<-?\s*(['"]?)(\w+)\2[^\n]*)\n[\s\S]*?\n[ \t]*\3[ \t]*(?=\n|$)/g;
+// A command without the text of its here-documents, which is data and never a command; the line that opens each one stays.
+export const withoutHeredocBodies = (command) => command.replace(HEREDOC_BODY, '$1');
 const REDIRECT = /^\d*>>?(.*)$/s;
 export function bashWritesOf(command, cwd) {
-  const text = command.replace(HEREDOC_BODY, '$1');
+  const text = withoutHeredocBodies(command);
   const out = new Set();
   let dir = typeof cwd === 'string' && posix.isAbsolute(cwd) ? cwd : null;
   const add = (raw) => {

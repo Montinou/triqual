@@ -355,6 +355,9 @@ export async function runMatrix({
   };
   // What a unit's processes run with; no credential unless `token` is given.
   const envFor = (unit, token) => agentEnv({ env, unit, token, home: accountHome });
+  // Setup runs outside the sandbox with the caller's environment, without a credential, and with the PATH of its unit, as in a
+  // screen: what it resolves (node, npm) and what it installs into the unit's bin is what the agent and the hidden tests find.
+  const setupEnv = (unit) => ({ ...gradingEnv(env), PATH: envFor(unit).PATH });
   const drop = (dir) => {
     try { rmSync(dir, { recursive: true, force: true }); } catch { /* what a unit left unremovable stays in the temp directory */ }
   };
@@ -386,7 +389,7 @@ export async function runMatrix({
     if (source === null) return null;
     try {
       const { base } = cloneAt(source, kase.base, { exclude: entry.exclude ?? [], dir: unit.clone });
-      if (!runSetup(unit.clone, entry, { repo: source, env: gradingEnv(env) }).ok) return null;
+      if (!runSetup(unit.clone, entry, { repo: source, env: setupEnv(unit) }).ok) return null;
       const setupPaths = setupPathsOf(unit.clone);
       if (setupPaths === null) return null;
       const caseDir = join(unit.root, 'case');

@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import {
-  chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync,
+  chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync,
+  writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
@@ -472,6 +473,60 @@ test('a brief printed in one command with another file, an echoed line between t
   assert.equal(read('m1').prompt, 'Read {{CASE}}/files/four.md and {{CASE}}/files/common.md about bee.mjs.');
   assert.equal(file('m1', 'four.md'), 'Add it in {{WORK}}/src/x.mjs.\n');
   assert.equal(file('m1', 'common.md'), common);
+});
+
+test('a brief no read gives is its file, when the file has not changed since the dispatch', () => {
+  const text = `Add it in ${join(listed, 'src', 'x.mjs')}.\n`;
+  const stored = 'Add it in {{WORK}}/src/x.mjs.\n';
+  const workspace = join(listed, '.methodology', 'sdd');
+  const [old, printed_, changed] = ['old-brief.md', 'printed-brief.md', 'changed-brief.md'].map((name) => join(workspace, name));
+  const plugin = join(process.env.HOME, '.claude', 'plugins', 'cache', 'old-plugin.md');
+  mkdirSync(workspace, { recursive: true });
+  mkdirSync(dirname(plugin), { recursive: true });
+  for (const file of [old, printed_, changed, plugin]) writeFileSync(file, text);
+  const dispatched = new Date(AT);
+  const earlier = new Date(dispatched.getTime() - 1000);
+  for (const file of [old, plugin]) utimesSync(file, earlier, earlier);
+  utimesSync(printed_, dispatched, dispatched);
+  utimesSync(changed, new Date(dispatched.getTime() + 1000), new Date(dispatched.getTime() + 1000));
+  try {
+    const { r, read, file, has } = run([
+      dispatch('u1', 'bee', sha.bee, { prompt: `Read ${old} about bee.mjs.` }),
+      // What the agent printed with other output is not split, and what its whole read gave wins over the file.
+      dispatch('u2', 'quiet', sha.quiet, {
+        prompt: `Read ${printed_} and ${old} about quiet.mjs.`,
+        steps: [ran(`cat ${printed_}; git status --short`, `${text} M src/a.mjs\n`), { read: old, text: 'As it was read.\n' }, ...steps('quiet', sha.quiet)],
+      }),
+      dispatch('u3', 'gamma', sha.gamma, { prompt: `Read ${changed} about gamma.mjs.` }),
+      dispatch('u4', 'side', sha.side, { prompt: `Read ${plugin} about side.mjs.` }),
+    ]);
+    assert.deepEqual([r.kept, r.excluded['brief-lost']], [3, 1]);
+    assert.equal(read('u1').prompt, 'Read {{CASE}}/files/old-brief.md about bee.mjs.');
+    assert.equal(file('u1', 'old-brief.md'), stored);
+    assert.equal(read('u2').prompt, 'Read {{CASE}}/files/printed-brief.md and {{CASE}}/files/old-brief.md about quiet.mjs.');
+    assert.equal(file('u2', 'printed-brief.md'), stored);
+    assert.equal(file('u2', 'old-brief.md'), 'As it was read.\n');
+    assert.ok(!has('u3'));
+    assert.equal(read('u4').prompt, `Read ${plugin} about side.mjs.`);
+  } finally {
+    rmSync(join(listed, '.methodology'), { recursive: true, force: true });
+  }
+});
+
+test('an unchanged brief under an excluded path of its repository, or of another checkout, is still brief-lost', () => {
+  const guarded = join(root, 'work', 'guarded-unchanged-repo');
+  init(guarded);
+  const ok = feature(guarded, 'ok', 'feat: ok');
+  write(guarded, `${EXCLUDED}/brief.md`, '# Untracked\n');
+  const earlier = new Date(Date.parse(AT) - 1000);
+  utimesSync(join(guarded, EXCLUDED, 'brief.md'), earlier, earlier);
+  const guard = { 'guarded-unchanged-repo': { setup: 'true', path: guarded, exclude: [EXCLUDED] } };
+  const { r } = run([dispatch('x1', 'ok', ok, { cwd: guarded, prompt: `Implement ok() in src/ok.mjs from ${join(guarded, EXCLUDED, 'brief.md')}.` })], { repos: guard });
+  assert.deepEqual(r, { found: 1, kept: 0, filled: 0, excluded: { ...none(), 'brief-lost': 1 } });
+  write(unlisted, 'old-notes.md', 'Other notes.\n');
+  utimesSync(join(unlisted, 'old-notes.md'), earlier, earlier);
+  const other = run([dispatch('x2', 'bee', sha.bee, { prompt: `Implement bee() in src/bee.mjs from ${join(unlisted, 'old-notes.md')}.` })]);
+  assert.deepEqual([other.r.kept, other.r.excluded['brief-lost']], [0, 1]);
 });
 
 test('a quiet commit is found by subject, which counts only when one commit of it is in the dispatch window', () => {
