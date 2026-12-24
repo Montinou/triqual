@@ -186,6 +186,19 @@ test('nothing of an excluded path reaches the model', async () => {
   for (const part of ['Add mul(a, b)', 'BRIEF-FILE-LINE', "test('mul'", '+export const mul', 'A_AT_BASE = 1']) assert.ok(input.includes(part), part);
 });
 
+test('the model is told what the copy holds, and the three ways a case is unfair', async () => {
+  const [{ input }] = (await screen(fixture())).calls;
+  const said = input.slice(0, input.indexOf('## Brief')).replace(/\s+/g, ' ');
+  assert.match(said, /no earlier commit or other git history/);
+  assert.match(said, /no file outside the repository and the brief files shown below/);
+  assert.match(said, /1\. The brief does not state everything those tests check/);
+  assert.match(said, /2\. The brief or a brief file sends the programmer to something the copy does not hold/);
+  assert.match(said, /A helper command the copy lacks, such as a wrapper to run the tests through, is not such a case/);
+  assert.match(said, /3\. A hidden test would fail another solution that does what the brief asks/);
+  assert.match(said, /find every place where the base version already does the same kind of thing/);
+  assert.match(said, /Answer "unknown" when the verdict rests on code of the base version that is not shown below/);
+});
+
 test('a tracked brief the prompt names is sent as it is at base, an excluded one is not', async () => {
   const fx = fixture({ cases: [{ prompt: 'Do {{WORK}}/docs/brief.md and {{WORK}}/private/task.md. Report to {{WORK}}/replay-report.md.' }] });
   const [{ input }] = (await screen(fx)).calls;

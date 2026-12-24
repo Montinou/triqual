@@ -35,12 +35,32 @@ const SCHEMA = {
     why: { type: 'string' },
   },
 };
+// The three ways a case is unfair. The copy is what a graded run gives its agent: the clone holds one commit, and of the
+// machine's other files the sandbox opens only the installed plugin, whose path changes with every version, so a brief that
+// names a file there is served only until the next update. Every harvested brief names the test lock of the plugin cache,
+// which a run replaces, so a helper command is said not to count.
 const INSTRUCTIONS = [
   'You screen a coding task for an evaluation. A programmer gets only the brief and the repository at its base version, and the',
-  'work is graded by the hidden tests. Say whether the brief states everything those tests check (names, values, messages,',
-  'formats, behaviors) that the programmer could not tell from the base version. The original diff is one solution.',
-  'Answer verdict "fair", "unfair" or "unknown", and say why in a sentence or two. For "unfair", `quotes` holds exact text copied',
-  'from the material below, character for character, that shows what the tests check and the brief does not state.',
+  'work is graded by the hidden tests. The programmer works in a copy that holds that one version and nothing else: no earlier',
+  'commit or other git history, and no file outside the repository and the brief files shown below. The original diff is one',
+  'solution. The task is unfair in any of these three cases:',
+  '1. The brief does not state everything those tests check (names, values, messages, formats, behaviors) that the programmer',
+  '   could not tell from the base version.',
+  '2. The brief or a brief file sends the programmer to something the copy does not hold, for rules that bind the work, for',
+  '   requirements or for sources: an earlier version of a file, or a file elsewhere on the machine. A programmer who cannot',
+  '   read what binds the work stops, whether or not the tests check it. A helper command the copy lacks, such as a wrapper',
+  '   to run the tests through, is not such a case: the tests run without it.',
+  '3. A hidden test would fail another solution that does what the brief asks, because it accepts only one of several ways',
+  '   the brief and the base version leave open, such as one way of calling a dependency or one of several equivalent outputs.',
+  '   Take the assertions on an exact text, call or structure one by one. For each, find every place where the base version',
+  '   already does the same kind of thing (each declaration, call or message of that kind) and read what the words of the',
+  '   brief allow. When those give more than one way and the brief does not choose between them, the assertion must accept',
+  '   each one: that the original diff took the way the test accepts does not make it the only one.',
+  'A step the tests do not check, such as a report or a progress entry, makes no task unfair by itself.',
+  'Answer verdict "fair", "unfair" or "unknown", and say why in a sentence or two. Answer "unknown" when the verdict rests on',
+  'code of the base version that is not shown below, and name the file you would need. For "unfair", `quotes` holds exact text',
+  'copied from the material below, character for character, that shows what the tests check and the brief does not state,',
+  'what the brief sends the programmer to that the copy does not hold, or what a test accepts only one way of.',
 ].join('\n');
 
 function store(kase, changes) {
