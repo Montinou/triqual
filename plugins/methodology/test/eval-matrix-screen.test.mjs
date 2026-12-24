@@ -189,14 +189,27 @@ test('nothing of an excluded path reaches the model', async () => {
 test('the model is told what the copy holds, and the three ways a case is unfair', async () => {
   const [{ input }] = (await screen(fixture())).calls;
   const said = input.slice(0, input.indexOf('## Brief')).replace(/\s+/g, ' ');
+  assert.match(said, /holds that one version and what its setup installs/);
   assert.match(said, /no earlier commit or other git history/);
-  assert.match(said, /no file outside the repository and the brief files shown below/);
+  assert.match(said, /a plugin named methodology, whose skills the programmer can use by name/);
+  assert.match(said, /is there only while that version is installed, so count it as not held/);
   assert.match(said, /1\. The brief does not state everything those tests check/);
   assert.match(said, /2\. The brief or a brief file sends the programmer to something the copy does not hold/);
   assert.match(said, /A helper command the copy lacks, such as a wrapper to run the tests through, is not such a case/);
   assert.match(said, /3\. A hidden test would fail another solution that does what the brief asks/);
   assert.match(said, /find every place where the base version already does the same kind of thing/);
-  assert.match(said, /Answer "unknown" when the verdict rests on code of the base version that is not shown below/);
+  assert.match(said, /also when the brief points outside the copy for how to do that step/);
+  assert.match(said, /Of the base version you are shown only the files the original diff changes/);
+  assert.match(said, /Answer "unknown" when the verdict rests on code of the base version that is not shown below, and name the file you would need/);
+});
+
+test('a quote from a brief file marks a case unfair', async () => {
+  const fx = fixture();
+  write(join(dirname(fx.file('case-1')), 'files', 'brief.md'), 'The rules of rules-elsewhere.md bind this task.\n');
+  const r = await screen(fx, { replies: [answer('unfair', ['rules-elsewhere.md bind this task'], 'the rules are not in the copy')] });
+  assert.equal(fx.read().fair, false);
+  assert.equal(fx.read().fairWhy, 'the rules are not in the copy');
+  assert.match(r.out, /^unfair 1: case-1$/m);
 });
 
 test('a tracked brief the prompt names is sent as it is at base, an excluded one is not', async () => {

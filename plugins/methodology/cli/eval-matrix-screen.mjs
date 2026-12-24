@@ -8,7 +8,7 @@ import { loadReplayRepos, replayReposPath } from './lib/eval-matrix-repos.mjs';
 import { screenCases } from './lib/eval-matrix-screen.mjs';
 import { evalsDir } from './lib/eval-paths.mjs';
 
-export const SUMMARY = 'check the replay cases of a role and whether each brief states what its tests check';
+export const SUMMARY = 'check the replay cases of a role and whether each one is fair';
 
 const USAGE = [
   'usage: triqual eval matrix screen --role <R>',
