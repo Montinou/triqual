@@ -348,6 +348,19 @@ test('a rerun that fails before the agent starts leaves no test output and no tr
   assert.deepEqual(stale.filter((file) => existsSync(file)), []);
 });
 
+test('setup runs with the PATH of its unit, whose first entry is the unit bin the agent and the tests get', async () => {
+  // A tool that setup installs into the first PATH entry is then found by the agent and by the hidden tests.
+  repos({ setup: `printf '%s\n' "$PATH" >> '${setupLog}'; test -x "\${PATH%%:*}/test-lock" && echo shim >> '${setupLog}'` });
+  assert.equal((await run(one)).code, 0);
+  const [path, shim] = lines(setupLog);
+  assert.equal(shim, 'shim');
+  // The whole PATH is the agent's, not the unit bin put before the caller's PATH.
+  assert.equal(path, calls()[0].env.PATH);
+  const first = path.split(delimiter)[0];
+  assert.match(first, /\/unit\/bin$/);
+  assert.ok(!first.startsWith(fakeDir));
+});
+
 test('max_tokens, a serving error and a failed setup go to errors.jsonl', async () => {
   plan({ byCase: { 'case-a': 'max-tokens', 'case-b': 'serving', 'case-c': 'no-result' } });
   addCase('case-c');

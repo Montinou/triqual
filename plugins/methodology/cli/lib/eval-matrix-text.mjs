@@ -4,7 +4,7 @@
 // libraries only.
 import { posix } from 'node:path';
 import { secretName } from './eval-matrix-grade.mjs';
-import { ENV_WORD, separatorLength, splitOutsideQuotes, unquote, words } from './eval-role-transcripts.mjs';
+import { ENV_WORD, separatorLength, splitOutsideQuotes, unquote, withoutHeredocBodies, words } from './eval-role-transcripts.mjs';
 
 export { bashWritesOf, taskOf, planOf } from './eval-role-transcripts.mjs';
 
@@ -23,10 +23,31 @@ const WORK_PATH = new RegExp(`\\{\\{WORK\\}\\}((?:\\/${SEG})+)`, 'g');
 const URL_WITH_USER = /[a-z][\w+.-]*:\/\/[^/?#\s]*@/i;
 const COMMIT_SHA = /\[[^\]\s]+(?: \([^)]*\))? ([0-9a-f]{7,40})\]/;
 
-// True when the text starts with a test runner.
+const isRunner = (text) => TEST_RUNNERS.some((runner) => text === runner || text.startsWith(`${runner} `));
+
+// What a pnpm command runs once its workspace filters are passed (`--filter <package>`, `-F <package>`, `--filter=<package>`,
+// any number of them): the script and its arguments. Null when the text is no pnpm command.
+function pnpmTask(text) {
+  const ws = words(text);
+  if (ws[0]?.raw !== 'pnpm') return null;
+  let i = 1;
+  for (;;) {
+    const w = ws[i]?.raw;
+    if (w === '--filter' || w === '-F') i += 2;
+    else if (w?.startsWith('--filter=')) i += 1;
+    else break;
+  }
+  return ws[i] ? text.slice(ws[i].start) : '';
+}
+
+// True when the text starts with a test runner: one of TEST_RUNNERS, or pnpm asked for `test`, or for a runner through `exec`,
+// in the workspace packages its filters name.
 function startsWithRunner(text) {
   const rest = text.trim();
-  return TEST_RUNNERS.some((runner) => rest === runner || rest.startsWith(`${runner} `));
+  if (isRunner(rest)) return true;
+  const task = pnpmTask(rest);
+  if (task === null) return false;
+  return isRunner(`pnpm ${task}`) || (/^exec\s/.test(task) && isRunner(task.replace(/^exec\s+/, '')));
 }
 
 // Whether an env prefix word carries a credential. A command with one is not taken: the case would store it and a run use it.
@@ -65,8 +86,10 @@ function cdTarget(segment, workDirs) {
   return SAFE_DIR.test(dir) ? dir : undefined;
 }
 
-// The first runner of a compound command and the kept `cd` before it. Null when there is none or a kept cd is unsafe.
-function commandRunner(command, workDirs) {
+// The first runner of a compound command and the kept `cd` before it. Null when there is none or a kept cd is unsafe. The text
+// of a here-document is no command: a line of it that starts with a runner's name is not taken.
+function commandRunner(whole, workDirs) {
+  const command = withoutHeredocBodies(whole);
   let cd = null;
   for (const segment of splitOutsideQuotes(command, (i) => separatorLength(command, i))) {
     const target = cdTarget(segment, workDirs);

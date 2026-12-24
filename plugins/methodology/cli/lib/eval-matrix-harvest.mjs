@@ -4,14 +4,14 @@
 // is run. No test command, no setup, no model. node: built-ins and the eval libraries only.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, posix, resolve } from 'node:path';
 import { casesDir, loadCases, writeCaseJson } from './eval-matrix-cases.mjs';
 import { TEST_FILE, caseFiles, existsAt, firstParent, resolveRef, textAt } from './eval-matrix-git.mjs';
 import { gitEnv, isExcluded } from './eval-matrix-repos.mjs';
 import {
-  briefPaths, catReadsOf, commitDirsOf, commitRefsOf, dirsOf, rewritePrompt, rewriteWorkPaths, testCommandOf,
+  briefPaths, catReadsOf, commitDirsOf, commitRefsOf, dirsOf, mdPathsOf, rewritePrompt, rewriteWorkPaths, testCommandOf,
 } from './eval-matrix-text.mjs';
 import { ensureDir } from './eval-paths.mjs';
 import { findDispatches, subagentActivity } from './eval-role-transcripts.mjs';
@@ -145,6 +145,20 @@ function holdsOf(path) {
   return (dir) => [dir, realOf(dir)].some((d) => d !== null && roots.some((root) => d === root || d.startsWith(`${root}/`)));
 }
 
+// The files among `paths` that were last modified at or before `time` (ms), as { path, content }: each still holds the text it
+// had then. A path that is no file, cannot be read or was modified later gives nothing, and so does a time that is not known.
+function unchangedSince(paths, time) {
+  if (!Number.isFinite(time)) return [];
+  const out = [];
+  for (const path of new Set(paths)) {
+    try {
+      const stat = statSync(path);
+      if (stat.isFile() && stat.mtimeMs <= time) out.push({ path, content: readFileSync(path, 'utf8') });
+    } catch { /* gone or unreadable: no source */ }
+  }
+  return out;
+}
+
 // The case of one dispatch, or the reason it is excluded. No git call comes before the entry is known. `plugins` is the home's
 // .claude/plugins directory. The replay sandbox opens only the installed methodology plugin directory under it, so the plugin
 // check below is broader than the sandbox: a file of another plugin there is kept too (a gap for a code change to close).
@@ -179,13 +193,17 @@ function deriveCase(d, { role, id, entries, plugins }) {
     if (base === null) return existsSync(p);
     return workDirs.some((dir) => p.startsWith(`${dir}/`) && existsAt(repo, base, p.slice(dir.length + 1)));
   };
-  // A brief is recovered from a whole Read, a whole `cat` or a Write of the dispatching transcript, in that order.
-  const reads = [...act.reads, ...catReadsOf(act.bashes), ...d.writes];
+  const readable = (p) => p.startsWith(`${plugins}/`);
   // A brief whose path, or whose real path, holds an exclude path of the repository is never kept: the clone lacks it, and a
   // recovered copy would hand the excluded file to the model.
   const excluded = (p) => [p, realOf(p)].some((q) => q !== null && holdsExcluded(q, entry.exclude));
-  const readable = (p) => p.startsWith(`${plugins}/`);
   const foreign = (p) => !readable(p) && [p, realOf(p)].some((q) => q !== null && inCheckout(q));
+  // A brief is recovered from a whole Read, a whole `cat` or a Write of the dispatching transcript, in that order, and last
+  // from its own file when that has not changed since the dispatch. A plugin file stays a path (a replay opens it as it is),
+  // and neither an excluded file nor a file of another checkout is ever opened (the two a rewrite reports lost).
+  const underWork = (p) => workDirs.some((dir) => p.startsWith(`${dir}/`));
+  const onDisk = mdPathsOf(d.prompt ?? '').filter((p) => !readable(p) && !excluded(p) && (underWork(p) || !foreign(p)));
+  const reads = [...act.reads, ...catReadsOf(act.bashes), ...d.writes, ...unchangedSince(onDisk, Date.parse(d.dispatchedAt ?? ''))];
   const rewritten = rewritePrompt(d.prompt ?? '', {
     workDirs, reads, exists: (p) => existsSync(p), tracked, excluded, readable, foreign,
   });
