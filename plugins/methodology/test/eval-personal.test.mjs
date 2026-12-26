@@ -100,7 +100,8 @@ test('applying it twice changes nothing more', () => {
     '+1 (555) 555.0100', '(555) 5550100', '(02) 55 55 01 00', '+33\u00a05\u00a055\u00a055\u00a001\u00a000', '555\u2011123\u20114567', 'who%2540example.not-a-mailbox.dev',
     'who@mail_srv.example.not-a-mailbox.dev', 'who@example.Go\u0301mez',
     '+34.555.550.100', '+3355-55-01-00', '(011) 4555-01-00', '++15555550100', '-555-555-0100', '-(555) 555-0100', '+1 555-555-0100 - 555-555-0102',
-    '+1\u2009555\u2009555\u20090100', '+1\u2014555\u2014555\u20140100', '555\u2212123\u22124567'];
+    '+1\u2009555\u2009555\u20090100', '+1\u2014555\u2014555\u20140100', '555\u2212123\u22124567',
+    '(555) 555-0100 1-(555) 555-0102', '(555) 555-0100 (2)', '(100) (200) (300)', 'Call 555-555-0100\u2014ask', '555-555-0100\u2013555-555-0102'];
   for (const text of odd) {
     const first = replacePersonal(text, NAMES);
     assert.notEqual(first, text, text);
@@ -119,6 +120,8 @@ test('replacePersonal stays linear on adversarial input', () => {
     `(123)${' 1'.repeat(150_000)}`, `+${'12 '.repeat(100_000)}`, '+2026-12-25'.repeat(27_000), '%2540'.repeat(60_000), 'a%2540'.repeat(50_000), `a@${'_a'.repeat(150_000)}`,
     '-(555) 555-0100 '.repeat(18_000), '++15555550100 '.repeat(21_000), `+1${' (22)'.repeat(60_000)}x`, '(42) 4555-01-00 '.repeat(18_000), `+${'12\u3000'.repeat(100_000)}x`,
     '+34.555.550.100 '.repeat(20_000), '+192.168.100.200 '.repeat(20_000), `+${'1'.repeat(300_000)}`, `-${'12-'.repeat(100_000)}`,
+    `${'(22)'.repeat(75_000)}x`, `${'(22) '.repeat(60_000)}(22x`, `(22)${'22.'.repeat(90_000)}22x`, '(555) 555-0100 1-(555) 555-0102 '.repeat(9_000),
+    '555-555-0100\u2014'.repeat(23_000), `${'(22)2222x'.repeat(33_000)}`,
     `a@example.c${'\u0301'.repeat(300_000)}`, `a@${'.b\u0301'.repeat(100_000)}`, '+@example.bb'.repeat(25_000), `${'+'.repeat(300_000)}@example.bb`,
   ];
   for (const s of inputs) replacePersonal(s, NAMES);
@@ -137,7 +140,7 @@ test('in an excerpt, a lone capitalised word of a listed name is replaced; in a 
 
 // Each shape that is read as a phone: a leading +, an area code in parentheses, or a dash between its groups. Between the
 // digits: spaces of any width (also ones that do not break, written here as escapes), dashes of any length and the minus
-// sign, parentheses after a +, and a point before a group of two to four digits. After a +, dotted groups of three digits
+// sign, parentheses, and a point before a group of two to four digits. After a +, dotted groups of three digits
 // and groups that only look like a date are phones too: one group above 255, a month or a day that does not exist.
 const PHONES = ['+15555550100', '+5491155550100', '+34 555 55 01 00', '+1.555.555.0100', '+33 5 55 55 01 00', '+54 911 5555-0100', '+1 (555) 555-0100',
   '(011)5555-0101', '(011) 5555-0101', '555-123-4567', '11 5555-0100', '54 911 5555-0100', '1-800-555-0100',
@@ -164,7 +167,12 @@ test('a number with a sign of being a phone keeps its shape and loses its digits
 const TWO = [['+1 555-555-0100 - 555-555-0102', '+2 444-444-9211 - 444-444-9213'], ['(555) 555-0100 - 555-555-0102', '(444) 444-9211 - 444-444-9213'],
   ['+1 (555) 555-0100  (555) 555-0102', '+2 (444) 444-9211  (444) 444-9213'], ['+54 11 5555-0100 - 11 5555-0102', '+43 22 4444-9211 - 22 4444-9213'],
   ['+1 555-555-0100 555-555-0102', '+2 444-444-9211 444-444-9213'], ['call +1 555-555-0100, +1 555-555-0102.', 'call +2 444-444-9211, +2 444-444-9213.'],
-  ['+1 555-555-0100 / 555-555-0102', '+2 444-444-9211 / 444-444-9213'], ['(555) 555-0100\n(555) 555-0102', '(444) 444-9211\n(444) 444-9213']];
+  ['+1 555-555-0100 / 555-555-0102', '+2 444-444-9211 / 444-444-9213'], ['(555) 555-0100\n(555) 555-0102', '(444) 444-9211\n(444) 444-9213'],
+  // After an area code in parentheses: a second number with its own country code and parentheses, and a count in parentheses.
+  ['(555) 555-0100 1-(555) 555-0102', '(444) 444-9211 2-(444) 444-9213'], ['(555) 555-0100 - 1-(555) 555-0102', '(444) 444-9211 - 2-(444) 444-9213'],
+  ['(555) 555-0100 1(555) 555-0102', '(444) 444-9211 2(444) 444-9213'], ['(555) 555-0100-(555) 555-0102', '(444) 444-9211-(444) 444-9213'],
+  ['(011) 5555-0100 54-(011) 5555-0102', '(022) 4444-9211 43-(022) 4444-9213'], ['(555) 555-0100 (555) 555-0102', '(444) 444-9211 (444) 444-9213'],
+  ['office (555) 555-0100 - 1-(555) 555-0102 cell', 'office (444) 444-9211 - 2-(444) 444-9213 cell'], ['(555) 555-0100 (2)', '(444) 444-9211 (3)']];
 
 test('of two numbers on one line no digit is left: every group joined to a number with a sign goes with it', () => {
   for (const [line, other] of TWO) {
@@ -172,6 +180,24 @@ test('of two numbers on one line no digit is left: every group joined to a numbe
     assert.notEqual(out, line, line);
     assert.equal(shape(out), shape(line), line);
     assert.equal(replacePersonal(other), out, line);
+  }
+});
+
+test('with neither sign, a number before a long dash and a word or another number is replaced: only a hyphen right after it says an id', () => {
+  for (const [line, other] of [['Call 555-555-0100\u2014ask for the manager.', 'Call 444-444-9211\u2014ask for the manager.'],
+    ['My cell is 11 5555-0100\u2014thanks', 'My cell is 22 4444-9211\u2014thanks'], ['1-800-555-0100\u2014toll free', '2-900-444-9211\u2014toll free'],
+    ['555-555-0100\u2014555-555-0102', '444-444-9211\u2014444-444-9213'], ['555-555-0100\u2013555-555-0102', '444-444-9211\u2013444-444-9213'],
+    ['555-555-0100\u2212ask', '444-444-9211\u2212ask'], ['555\u2011555\u20110100\u2014ask', '444\u2011444\u20119211\u2014ask'],
+    // Two numbers a space apart, the second written with long dashes: its first group is not taken for the last of the first.
+    ['11 5555\u20110100 555\u2013555\u20110102', '22 4444\u20119211 444\u2013444\u20119213'],
+    ['555\u2212555-0100 555\u2014555\u20130102', '444\u2212444-9211 444\u2014444\u20139213']]) {
+    const out = replacePersonal(line);
+    assert.notEqual(out, line, line);
+    assert.equal(shape(out), shape(line), line);
+    assert.equal(replacePersonal(other), out, line);
+  }
+  for (const value of ['555-555-0100-ask', '555-555-0100-555-555-0102', '555-555-0100-x5', '1234-5678-9012-3456', '550e8400-1234-4567-8901-abcdefabcdef']) {
+    assert.equal(replacePersonal(value), value, value);
   }
 });
 
@@ -225,9 +251,18 @@ test('the limits the README names hold: what is not read as a phone, and what is
   for (const value of ['555 555 0100', '11 5555 0100', '555.555.0100', '5555550100', 'phone_555-123-4567', '06-12-34-56-78', '555-55-01-00',
     '+49 555/5555-0100', '+54.9.11.5555.0100', '+1.5555550100',
     'tel.(555) 555-0100', '+ 1 555 555 0100', '+(1) 555 555 0100', '+1\t555\t555\t0100', '( 555 ) 555-0100', '555 - 555 - 0100', '555-555-0100-555-555-0102',
-    '+44.20.55.55', '+2012-10-15', 'tel-555-123-4567', 'fax+15555550100', '--555-123-4567']) assert.equal(replacePersonal(value), value, value);
+    '+44.20.55.55', '+2012-10-15', 'tel-555-123-4567', 'fax+15555550100', '--555-123-4567',
+    // Letters or a point and one digit glued after the number; and a phone whose first groups read as a machine address or a date.
+    '+1 555-555-0102x5', '(555) 555-0102x5', '555-555-0102x5', '555-555-0100.5', '+44.20.55.55-0100', '+34.91.55.55 01 00', '+5411-10-15-0100']) assert.equal(replacePersonal(value), value, value);
+  // Of a number glued to letters only the last group stays when the groups before it are enough for the sign.
+  assert.match(replacePersonal('+54 11 5555-0102x5'), /^\+\d\d \d\d \d{4}-0102x5$/);
+  assert.notEqual(replacePersonal('+54 11 5555-0102x5').slice(0, 11), '+54 11 5555');
+  // A number without a + right after another number and a hyphen stays; the first one is replaced.
+  assert.match(replacePersonal('555-555-0100-(555) 555-0102'), /^\d{3}-\d{3}-\d{4}-\(555\) 555-0102$/);
+  assert.notEqual(replacePersonal('555-555-0100-(555) 555-0102').slice(0, 12), '555-555-0100');
   for (const value of ['+1234567890 rows', '+10 20 30 40 50', '+10.25 20.50 30.75', '(2019) 123 456 789', 'lines 1200-1350 2400', 'order 123-456-789',
-    '+2026-13-45', '+2026-00-10', '+999.168.100.200', '(2019) 2026-13-45', '+1 555-555-0100 - 3 items']) {
+    '+2026-13-45', '+2026-00-10', '+999.168.100.200', '(2019) 2026-13-45', '+1 555-555-0100 - 3 items',
+    'peer (1024) 192.168.100.200', 'pid (1234) 1790000000000 up', '(100) (200) (300)', 'see (x,-555-123-4567)']) {
     const out = replacePersonal(value);
     assert.notEqual(out, value, value);
     assert.equal(shape(out), shape(value), value);

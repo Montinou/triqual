@@ -45,15 +45,20 @@ const MACHINE = String.raw`${OCTET}(?:\.${OCTET}){3}(?!\d|\.\d)`;
 // `i++` and the middle of an id are no start). A point before a number without a `+` is the middle of a larger number.
 const AFTER_PLUS = String.raw`(?<!\w|[\w+]\+)`;
 const AFTER_DASH = String.raw`(?<![\w.]|[\w.-]-)`;
+// No +: three groups (or four, the first of up to three digits) with a dash among them. A hyphen and a letter or a digit
+// right after them say an id; a longer dash there is prose. `more` is what else may not follow them.
+const three = (more) => String.raw`${AFTER_DASH}(?:\d{1,3}[${SPACE}${DASH}]?)?(?:\d{2,4}[${DASH}]\d{3,4}[${SPACE}${DASH}]|\d{2,4}[${SPACE}]\d{3,4}[${DASH}])\d{3,4}(?!-?\w|\.\d${more})`;
 const PHONES = [
   // + and 8 digits or more. Every group joined to them by those marks goes with them, so no piece of a second number on
   // the line is left. Not a date, not a machine address and not a first run of 16 digits or more (no phone is that
   // long), which an added line of a diff can start with.
   String.raw`${AFTER_PLUS}\+(?!${DATE}|${MACHINE}|\d{16})\d(?:${gap(`${SPACE}${DASH}()`)}\d){7,}(?!\w|\.\d)`,
-  // No +: an area code in parentheses and 6 digits or more after it, with every group joined to them.
-  String.raw`${AFTER_DASH}(?:\d{1,3}[${SPACE}${DASH}]?)?\(\d{2,5}\)(?![${SPACE}]?${DATE})(?:${gap(`${SPACE}${DASH}`)}\d){6,}(?!\w|\.\d)`,
-  // No +: three groups (or four, the first of up to three digits) with a dash among them.
-  String.raw`${AFTER_DASH}(?:\d{1,3}[${SPACE}${DASH}]?)?(?:\d{2,4}[${DASH}]\d{3,4}[${SPACE}${DASH}]|\d{2,4}[${SPACE}]\d{3,4}[${DASH}])\d{3,4}(?![${DASH}]?\w|\.\d)`,
+  // No +: an area code in parentheses and 6 digits or more after it, with every group joined to them, also a group in
+  // parentheses (the area code of a second number written right after it).
+  String.raw`${AFTER_DASH}(?:\d{1,3}[${SPACE}${DASH}]?)?\(\d{2,5}\)(?![${SPACE}]?${DATE})(?:${gap(`${SPACE}${DASH}()`)}\d){6,}(?!\w|\.\d)`,
+  // No +: the three groups. First the reading that ends before no dash and digit, so that a group of the next number on
+  // the line is not taken for the last one of this; then the one with a longer dash and a second number right after it.
+  three(String.raw`|[${DASH}]\d`), three(''),
 ].join('|');
 const PHONE = new RegExp(PHONES, 'gu');
 const WHOLE_PHONE = new RegExp(`^(?:${PHONES})$`, 'u');

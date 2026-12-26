@@ -501,33 +501,43 @@ digit after a point. It works by pattern:
   to 5 digits in parentheses and 6 digits or more after it; or three groups of digits with a dash among them, the first
   of 2 to 4 digits and the others of 3 or 4, with or without a country code before them (`555-123-4567`,
   `11 5555-0100`). After a `+` or an area code in parentheses, there can be up to three marks between two digits: spaces
-  (of any width, also ones that do not break; not a tab), dashes (of any length, and the minus sign) and, after a `+`,
-  parentheses; a point counts only before a group of two to four digits. Every group of digits that those marks join to
-  such a number goes with it, so a second number written right after it is replaced whole
-  (`+1 555-555-0100 - 555-555-0102`). In the three groups with neither sign, one space or one dash stands between two
-  of them. A number can start an added or a removed line of a
-  diff: the sign of the line stays. The number keeps its shape and gets other digits, the same ones for every number of
-  that shape, and never ones that start as a date or as a machine address.
+  (of any width, also ones that do not break; not a tab), dashes (of any length, and the minus sign) and parentheses; a
+  point counts only before a group of two to four digits. Every group of digits that those marks join to such a number
+  goes with it, so a second number written right after it is replaced whole (`+1 555-555-0100 - 555-555-0102`,
+  `(555) 555-0100 1-(555) 555-0102`). In the three groups with neither sign, one space or one dash stands between two
+  of them; a hyphen and a letter or a digit right after them say an id, and a longer dash there is prose, so the number
+  is read (`555-555-0100—ask`). One more `+` can stand right before a number with a `+`, and one hyphen before a number
+  without one, as the sign of an added or a removed line of a diff does, wherever no letter, digit or other such sign
+  comes before it (nor a point before the hyphen): the sign stays (`++1 555 555 0100`, `-555-555-0100`,
+  `(x,-555-123-4567)`). The number keeps its shape and gets other digits, the same ones for every number of that shape,
+  and never ones that start as a date or as a machine address.
   - Not caught: groups joined only by spaces or only by points without a `+` (`555 555 0100`, `11 5555 0100`,
-    `555.555.0100`); a bare run of digits; a number glued to letters or an underscore, also by a dash or a `+`
-    (`phone_555-123-4567`, `tel-555-123-4567`, `fax+15555550100`), or, for a number without a `+`, right after a point or
-    two dashes and, for one with a `+`, right after two more
-    (`tel.(555) 555-0100`, `--555-123-4567`, `+++1 555 555 0100`); groups of two digits joined only by dashes (`06-12-34-56-78`); a number with a
-    slash (`+49 555/5555-0100`) or with a tab between its groups; after a `+`, a point before one digit or before more
-    than four (`+54.9.11.5555.0100`, `+1.5555550100`), and a space or a parenthesis right after the `+`
-    (`+ 1 555 555 0100`, `+(1) 555 555 0100`); without a `+`, spaces inside the parentheses of an area code
-    (`( 555 ) 555-0100`); and, without a `+` or parentheses, three groups with a point or more than one mark between two of them (a dash with
-    spaces around it), or with a dash and more digits right after them, as an id has (`555-555-0100-555-555-0102`).
-  - Left as it is though it starts with a `+`, as an added line of a diff can: a date written year first with
-    hyphens, with a month of 01 to 12 and a day of 01 to 31 (`+2026-12-25`); four dotted groups that are each 255 or less (a machine address,
-    `+192.168.100.200`; a phone written that way, `+44.20.55.55`, stays too); a first run of 16 digits or more; and
-    anything with fewer than 8 digits (`+1.22.50`). A number in parentheses before such a date stays as well
-    (`(42) 2026-12-25`).
+    `555.555.0100`); a bare run of digits; a number glued to letters or an underscore, also by a hyphen or a `+`
+    (`phone_555-123-4567`, `tel-555-123-4567`, `fax+15555550100`), or, for a number without a `+`, right after a point
+    or two hyphens and, for one with a `+`, right after two more (`tel.(555) 555-0100`, `--555-123-4567`,
+    `+++1 555 555 0100`); a number without a `+` right after another number with neither sign and a hyphen (of
+    `555-555-0100-(555) 555-0102` the second stays); a number with letters, an underscore or a point and one digit
+    glued after it, as an extension or a decimal has, which stays whole (`+1 555-555-0102x5`, `(555) 555-0102x5`,
+    `555-555-0100.5`) or keeps its last group (`+54 11 5555-0102x5`); groups of two digits joined only by dashes
+    (`06-12-34-56-78`); a number with a slash (`+49 555/5555-0100`) or with a tab between its groups; after a `+`,
+    a point before one digit or before more than four (`+54.9.11.5555.0100`, `+1.5555550100`), and a space or a
+    parenthesis right after the `+` (`+ 1 555 555 0100`, `+(1) 555 555 0100`); without a `+`, spaces inside the
+    parentheses of an area code (`( 555 ) 555-0100`); and, without a `+` or parentheses, three groups with a point or
+    more than one mark between two of them (a dash with spaces around it), or with a hyphen and a letter or a digit
+    right after them, as an id has (`555-555-0100-555-555-0102`).
+  - Left as it is though it starts with a `+`, as an added line of a diff can: a date written year first with hyphens,
+    with a month of 01 to 12 and a day of 01 to 31 (`+2026-12-25`); four dotted groups that are each 255 or less (a
+    machine address, `+192.168.100.200`); a first run of 16 digits or more; and anything with fewer than 8 digits
+    (`+1.22.50`). A phone whose first groups read as such a date or machine address stays whole too, whatever follows
+    them but a digit glued to them or, after a machine address, a point and a digit (`+44.20.55.55`,
+    `+44.20.55.55-0100`, `+34.91.55.55 01 00`, `+5411-10-15-0100`). A number in parentheses before such a date stays as
+    well (`(42) 2026-12-25`).
   - Read as a phone though it is not one: other text that starts with a `+` and holds 8 digits or more in such groups
     (`+1234567890`, `+10 20 30 40 50`, `+10.25 20.50 30.75`), up to the last group that those marks join
-    (`+1 555-555-0100 - 3 items` loses its `3`); a number in parentheses with 6 digits or more after it
-    (`(2019) 123 456 789`); and three groups of digits where a dash joins two (`lines 1200-1350 2400`, an id such as
-    `123-456-789`).
+    (`+1 555-555-0100 - 3 items` loses its `3`, `(555) 555-0100 (2)` its `2`); a number in parentheses with 6 digits
+    or more after it, also a machine address, a long id or more numbers in parentheses (`(2019) 123 456 789`,
+    `(1024) 192.168.100.200`, `(100) (200) (300)`); and three groups of digits where a dash joins two
+    (`lines 1200-1350 2400`, an id such as `123-456-789`).
 - **Names.** Each name listed in `<evals>/review/names.txt` becomes a made-up name, whatever its case and accents: in the
   listed order, in reverse or with the surnames first (every rotation), written as one word (`anaRuiz`), or with its words
   apart by white space (also a line break and indentation) and up to three of `, . _ - ' ’ + / *` or `%20`, 40 characters
@@ -537,10 +547,11 @@ digit after a point. It works by pattern:
   fewer than three letters; a name inside a longer identifier (`getAnaRuiz`); a name listed with an apostrophe and written
   without it; and a word of a listed name, or two words of a three-word name, in a text where the whole name stands nowhere.
 
-`names.txt` holds one whole name per line, as UTF-8 text with any line ending (a vertical tab, a form feed and the Unicode
-line separators end a line too); you write it, no command prints it, and without it no name is replaced. A list that is there and cannot be read (a link that leads nowhere, the `review` directory
-too, or a file in another encoding) stops the read, so no text is read with its names in it. A line of one word is replaced
-wherever that word stands, in any case, so list a single word only when it is no ordinary word.
+`names.txt` holds one whole name per line, as UTF-8 text with any line ending (a vertical tab, a form feed and the
+Unicode line separators end a line too); you write it, no command prints it, and without it no name is replaced. A list
+that is there and cannot be read (a link that leads nowhere, the `review` directory too, or a file in another encoding)
+stops the read, so no text is read with its names in it. A line of one word is replaced wherever that word stands, in
+any case, so list a single word only when it is no ordinary word.
 
 The commands (none of them prints transcript text; output is counts, ids and paths):
 
