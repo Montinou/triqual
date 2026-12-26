@@ -594,6 +594,17 @@ test('renderForJudge replaces personal data before the cap: an address, a phone-
   rmSync(dir, { recursive: true, force: true });
 });
 
+test('renderForJudge redacts before it replaces personal data: the host of a connection string stays as it was', () => {
+  const dir = tmp();
+  const f = join(dir, 's.jsonl');
+  // The connection string of the fixtures above at a host that is not a reserved one: replaced first, it would get a made-up host.
+  writeTranscript(f, [turn('user', `use ${SECRETS.urlAuth.replace('db.example.test', 'example.not-a-mailbox.dev')} now`)]);
+  const out = renderForJudge(f);
+  assert.ok(out.endsWith('@example.not-a-mailbox.dev:5432/app now'), out);
+  assert.ok(out.includes('[redacted]') && !out.includes(TAILS.urlAuth), out);
+  rmSync(dir, { recursive: true, force: true });
+});
+
 test('redactSecrets stays linear on adversarial input', () => {
   const start = Date.now();
   for (const s of ['a.'.repeat(100_000), 'TOKEN'.repeat(30_000), 'a:'.concat('//b:').repeat(30_000), `${J('TO', 'KEN=')}${'x'.repeat(100_000)}`]) redactSecrets(s);

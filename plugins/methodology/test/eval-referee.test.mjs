@@ -373,3 +373,42 @@ test('eval --help lists referee', async () => {
   assert.equal(await evalMain(['--help'], { stdout: { write: (s) => { out += s; } }, stderr: { write: () => {} } }), 0);
   assert.ok(/^ {2}referee /m.test(out), out);
 });
+
+// A reference line written the old way: its quote was cut from a text whose personal data was not replaced. Invented values.
+function oldQuote(quote, names) {
+  const f = fixture();
+  writeFileSync(join(f.evals, 'review', 'reference.jsonl'), `${JSON.stringify({ sessionId: 's1', label: 'bad', reason: 'x', categories: { 'repeat-ask': { present: true, quote } } })}\n`);
+  if (names !== undefined) writeFileSync(join(f.evals, 'review', 'names.txt'), names);
+  return f;
+}
+
+async function refereeInput(quote, names) {
+  const f = oldQuote(quote, names);
+  try {
+    const { spawn, calls } = stub();
+    const r = await run(f, [], { spawn });
+    assert.equal(r.code, 0, r.err);
+    assert.equal(calls.length, 1);
+    return calls[0].input;
+  } finally { rmSync(f.base, { recursive: true, force: true }); }
+}
+
+const quoteLine = (input) => input.split('\n').find((l) => l.startsWith('Reference quote: '));
+
+test('a stored reference quote is sent with its address and listed name replaced by made-up values', async () => {
+  const input = await refereeInput('ask Zelmira Marisol Quintanar at zel.q@example.not-a-mailbox.dev again', 'Zelmira Marisol Quintanar\n');
+  assert.ok(!/zel\.q|not-a-mailbox|zelmira|marisol|quintanar/i.test(input), quoteLine(input));
+  assert.match(quoteLine(input), /^Reference quote: ask [A-Z][a-z]+ [A-Z][a-z]+ [A-Z][a-z]+ at [a-z]+\.[a-z]+\d\d@example\.(?:com|org|net) again$/);
+});
+
+test('a stored reference quote holding one capitalised word of a listed name has that word replaced', async () => {
+  const input = await refereeInput('Quintanar asked for it twice', 'Zelmira Marisol Quintanar\n');
+  assert.ok(!/quintanar/i.test(input), quoteLine(input));
+  assert.match(quoteLine(input), /^Reference quote: [A-Z][a-z]+ asked for it twice$/);
+});
+
+test('without a names list the address of a stored reference quote is still replaced', async () => {
+  const input = await refereeInput('ask Zelmira at zel.q@example.not-a-mailbox.dev again');
+  assert.ok(!/zel\.q|not-a-mailbox/.test(input), quoteLine(input));
+  assert.match(quoteLine(input), /^Reference quote: ask Zelmira at [a-z]+\.[a-z]+\d\d@example\.(?:com|org|net) again$/);
+});

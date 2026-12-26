@@ -476,18 +476,38 @@ kept text in place of the transcript. A session whose transcript changed within 
 directory drops the kept text; the next round keeps again what is still readable. A session with nothing to judge (no
 user or assistant text) is skipped by those commands, not counted as an error, and reported as `empty`.
 
-Before a render reaches a model its credentials are redacted and its personal data is replaced by made-up values: an email
-address by `given.surname<nn>@example.<com|org|net>` (the same address always by the same one; an address at a reserved
-domain and a `git@host:path` remote stay), a phone-like number by one of the same shape, and each name listed in
-`<evals>/review/names.txt` by a made-up name, however it is joined, cased, accented or ordered (`Ana Ruiz`, `ana-ruiz`,
-`ANA_RUIZ`, `anaRuiz`, `Ruiz, Ana`). In a text where a listed name stands whole, each word of every listed name that starts
-with a capital is replaced too. `names.txt` holds one whole name per line; you write it, no command prints it, and without
-it no name is replaced. A line of one word is replaced wherever that word stands, in any case, so list a single word only
-when it is no ordinary word. The same text always gives the same result. The replacement is also applied when a kept render is
-read, so a render kept by an earlier version is cleaned without being rewritten. It works by pattern, so it does not catch
-a name that is not listed, a word of a listed name in a text where no listed name stands whole, or a lowercase word of a
-name; and a file name with an `@` before its extension, as images made for double-density screens have, is read as an
-address.
+Before a render reaches a model its credentials are redacted and its personal data is replaced by made-up values. The
+referee's reference quote and the notes that the `improving-evals` skill prints are replaced too; the `eval matrix` and
+`eval slices` commands send text to a model without this replacement yet. The same text always gives the same result. The
+replacement is also applied when a kept render is read, so a render kept by an earlier version is cleaned without being
+rewritten. It works by pattern:
+
+- **Addresses.** An address is looked for in each run of address characters (letters, also accented ones, digits and
+  `. _ % + -`) that holds an `@` or `%40`. Everything from the start of the run to the end of its last host with a dotted
+  suffix becomes one `given.surname<nn>@example.<com|org|net>`, the same text always the same one, written with `@` or
+  `%40` as it was; what follows that host stays. So nothing is left of a long name, of a chain of several `@` or of a list
+  of addresses joined by `%2C`, and such a list becomes one address. A run stays when every host in it is at a reserved
+  domain, when nothing stands before the `@` (a decorator, a scoped package) and when it is a `git@host:path` remote. An
+  ssh target, a database user at a host, and a package or file name with an `@` before a dotted suffix (as images made for
+  double-density screens have) are rewritten too. Not caught: a quoted local part, an `@` written as a JSON escape, and
+  the part of a name before a character that is no address character (the `o'` of a name with an apostrophe).
+- **Phones.** A number is read as a phone only with a sign of one: a leading `+` (8 to 15 digits), an area code in
+  parentheses, or a dash in three or more groups of digits. It keeps its shape and gets other digits. Not caught: groups
+  joined only by spaces or only by dots without a `+` (`555 555 0100`, `11 5555 0100`, `555.555.0100`), a bare run of
+  digits, and a number glued to letters or an underscore (`phone_555-123-4567`). Read as a phone though it is not one: a
+  `+` followed by 8 to 15 digits (an added line of a diff that starts with a long number), and three digit groups where a
+  dash joins two (`lines 1200-1350 2400`).
+- **Names.** Each name listed in `<evals>/review/names.txt` becomes a made-up name, whatever its case and accents: in the
+  listed order, in reverse or with the surnames first (every rotation), written as one word (`anaRuiz`), or with its words
+  apart by white space (also a line break and indentation) and up to three of `, . _ - ' ’ + / *` or `%20`, 40 characters
+  at most. In a text where a listed name stands whole, each word of three letters or more of every listed name that starts
+  with a capital is replaced too; in the reference quote and the notes, which are pieces of a longer text, that holds
+  without a whole name. Not caught: a name that is not listed; a lowercase word of a name; a lone word of a name with
+  fewer than three letters; a name inside a longer identifier (`getAnaRuiz`); a name listed with an apostrophe and written
+  without it; and a word of a listed name, or two words of a three-word name, in a text where the whole name stands nowhere.
+
+`names.txt` holds one whole name per line; you write it, no command prints it, and without it no name is replaced. A line
+of one word is replaced wherever that word stands, in any case, so list a single word only when it is no ordinary word.
 
 The commands (none of them prints transcript text; output is counts, ids and paths):
 

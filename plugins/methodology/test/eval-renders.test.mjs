@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { renderForJudge } from '../cli/lib/eval-judge.mjs';
@@ -245,6 +245,17 @@ test('a names list that is there and cannot be read stops the read, and the mess
   const f = fixture([{ id: 's1', text: 'invented task' }]);
   try {
     mkdirSync(join(f.evals, 'review', 'names.txt'), { recursive: true });
+    assert.throws(() => personalNames(f.evals), /^Error: renders: the names list cannot be read$/);
+    assert.throws(() => sessionRender(f.evals, f.sessions[0]), /the names list cannot be read/);
+    assert.throws(() => keep(f), /the names list cannot be read/);
+  } finally { rmSync(f.base, { recursive: true, force: true }); }
+});
+
+test('a names list that is a link to a missing file stops the read too', () => {
+  const f = fixture([{ id: 's1', text: 'invented task' }]);
+  try {
+    mkdirSync(join(f.evals, 'review'), { recursive: true });
+    symlinkSync(join(f.base, 'no-such-list.txt'), join(f.evals, 'review', 'names.txt'));
     assert.throws(() => personalNames(f.evals), /^Error: renders: the names list cannot be read$/);
     assert.throws(() => sessionRender(f.evals, f.sessions[0]), /the names list cannot be read/);
     assert.throws(() => keep(f), /the names list cannot be read/);

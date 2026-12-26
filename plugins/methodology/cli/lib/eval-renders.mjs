@@ -3,7 +3,7 @@
 // host deletes its transcript. keepRenders is the only writer (and remover); every reader goes through sessionRender, which never writes.
 // A kept render is private session text: it is never printed or logged here. Personal data is replaced by made-up values
 // (lib/eval-personal.mjs) in every text read here, also in a render kept before that rule. node: built-ins only.
-import { chmodSync, closeSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, lstatSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { renderForJudge } from './eval-judge.mjs';
 import { replacePersonal } from './eval-personal.mjs';
@@ -50,12 +50,13 @@ function readKept(path) {
 }
 
 // The names to replace in what a model reads: <evals>/review/names.txt, one whole name per line ("Ana Ruiz"), written by the
-// owner. No file means no names. A file that is there and cannot be read throws, so no text is read with its names in it;
-// the names are private and never printed.
+// owner. No file means no names. A file that is there and cannot be read (also a link to a missing file) throws, so no text
+// is read with its names in it; the names are private and never printed.
 export function personalNames(evals) {
+  const path = join(evals, 'review', 'names.txt');
   let raw;
-  try { raw = readFileSync(join(evals, 'review', 'names.txt'), 'utf8'); } catch (err) {
-    if (err?.code === 'ENOENT') return [];
+  try { raw = readFileSync(path, 'utf8'); } catch (err) {
+    if (err?.code === 'ENOENT' && lstatSync(path, { throwIfNoEntry: false }) === undefined) return [];
     throw new Error('renders: the names list cannot be read');
   }
   return raw.split('\n').map((line) => line.trim()).filter((line) => line !== '');

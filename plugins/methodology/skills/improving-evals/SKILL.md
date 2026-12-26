@@ -39,10 +39,11 @@ already running, another session has the round: stop and say so.
    this round is skipped: it was attempted. An empty `revise` ends the round: report it.
 
    a. **Read the notes.** The `misleading` notes of that category's rulings, on train sessions only. This command
-      lists them; run it with the category id in place of `<id>`, and never open `rulings.jsonl` any other way:
+      lists them; run it with the category id in place of `<id>`, and never open `rulings.jsonl` any other way. The command
+      prints each note with its personal data replaced by made-up values:
 
 ```sh
-node -e "Promise.all([import('./plugins/methodology/cli/lib/eval-validate.mjs'),import('./plugins/methodology/cli/lib/eval-paths.mjs'),import('node:fs'),import('node:os')]).then(([{splitOf},{evalsDir},fs,os])=>((d,j=f=>fs.readFileSync(d+f,'utf8').split('\\n').filter(Boolean).map(l=>JSON.parse(l)))=>((t)=>j('/rulings.jsonl').filter(x=>x.category===process.argv[1]).filter(x=>t.has(x.sessionId)).filter(x=>x.misleading).forEach(x=>console.log(x.misleading)))(new Set(j('/review/sample.jsonl').filter(s=>splitOf(s.sessionId,s.stratum)==='train').map(s=>s.sessionId))))(evalsDir(process.env,os.homedir())))" <id>
+node -e "Promise.all([import('./plugins/methodology/cli/lib/eval-validate.mjs'),import('./plugins/methodology/cli/lib/eval-paths.mjs'),import('node:fs'),import('node:os'),import('./plugins/methodology/cli/lib/eval-personal.mjs'),import('./plugins/methodology/cli/lib/eval-renders.mjs')]).then(([{splitOf},{evalsDir},fs,os,{replacePersonal},{personalNames}])=>((d,j=f=>fs.readFileSync(d+f,'utf8').split('\\n').filter(Boolean).map(l=>JSON.parse(l)))=>((t,n)=>j('/rulings.jsonl').filter(x=>x.category===process.argv[1]).filter(x=>t.has(x.sessionId)).filter(x=>x.misleading).forEach(x=>console.log(replacePersonal(x.misleading,n,{excerpt:true}))))(new Set(j('/review/sample.jsonl').filter(s=>splitOf(s.sessionId,s.stratum)==='train').map(s=>s.sessionId)),personalNames(d)))(evalsDir(process.env,os.homedir())))" <id>
 ```
 
    b. **Read the dev counts.** A category with no `scores` entry, or no `version` in it, in the report is skipped: it is

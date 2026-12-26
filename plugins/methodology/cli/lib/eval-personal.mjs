@@ -15,28 +15,52 @@ const SURNAME = ['romero', 'vega', 'molina', 'castro', 'ortiz', 'rubio', 'marin'
 
 const digest = (kind, value) => createHash('sha256').update(`${kind}:${value}`).digest();
 
-// Every run is bounded, so a long run of address characters without an `@` costs a constant per character. An address never
-// ends inside a run of letters: a cut there would leave letters after the made-up address, and a second pass would read
-// them as part of its domain.
-const EMAIL = /[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,255}\.[A-Za-z]{2,24}(?![A-Za-z])/g;
+// An address is looked for in a run of address characters that holds a separator: an at sign, or %40 (an address in a
+// query string). The run is read whole, so nothing of a long local part, of a chain of several at signs or of a list of
+// addresses joined by other address characters is left beside the made-up address. Letters with accents count.
+const RUN = /[\p{L}\p{M}\p{N}._%+@-]+/gu;
+const SEPARATOR = /(@|%40)/;
+// What follows a separator when it is a domain: its labels and a last one of 2 to 24 letters, the longest that ends there.
+// A domain never ends inside a run of letters.
+const DOMAIN = /^[\p{L}\p{M}\p{N}.-]+\.\p{L}{2,24}(?![\p{L}\p{M}])/u;
 // Domains no real mailbox has (RFC 2606 and RFC 6761): what a made-up address uses, and what is left as it stands.
 const RESERVED = /(?:^|\.)(?:example\.(?:com|org|net)|test|example|invalid|localhost)$/;
 const DOMAINS = ['example.com', 'example.org', 'example.net'];
-// Three or four groups of digits, the last two of three or four digits each: +54 911 5555-0100, (011) 5555-0101. A number
-// that goes on after a point (1 234 567.89) is no phone; the point that ends a sentence is none of the number.
-const PHONE = /(?<![\w.])\+?\d{1,3}[ -]?\(?\d{2,4}\)?[ -]\d{3,4}[ -]\d{3,4}(?!\w|\.\d)/g;
+// Digits are read as a phone only with a sign of one: a leading `+`, an area code in parentheses or a dash between two
+// groups. So ids, ports, sizes, sums, dates and versions stay. A number that goes on after a point (1 234 567.89) is no
+// phone; the point that ends a sentence is none of the number.
+const PHONE = new RegExp([
+  String.raw`(?<![\w+])\+\d(?:[ ()-]{0,2}\d){7,14}(?!\w|\.\d)`, // + and 8 to 15 digits
+  String.raw`(?<![\w+])\+\d{1,3}(?:\.\d{2,4}){2,4}(?!\w|\.\d)`, // + and dotted groups
+  // No +: an area code in parentheses, or three groups (or four, the first of up to three digits) with a dash among them.
+  String.raw`(?<![\w.-])(?:\d{1,3}[ -]?)?(?:\(\d{2,4}\)[ -]?\d{3,4}[ -]|\d{2,4}-\d{3,4}[ -]|\d{2,4} \d{3,4}-)\d{3,4}(?!-?\w|\.\d)`,
+].join('|'), 'g');
 
-// given.surname<two digits>@example.<com|org|net>, picked by the address in lowercase. An address at a reserved domain and a
-// git remote (git@host:path) are not a person's mailbox and stay.
-function fakeEmail(address, pools) {
-  const at = address.lastIndexOf('@');
-  const local = address.slice(0, at).toLowerCase();
-  const domain = address.slice(at + 1).toLowerCase();
-  if (local === 'git' || RESERVED.test(domain)) return address;
-  const h = digest('email', `${local}@${domain}`);
+// A run with an address in it: everything up to the end of its last domain becomes one made-up address,
+// given.surname<two digits> at example.<com|org|net>, picked by what it replaces in lowercase and written with the
+// separator the run had there. What follows the last domain stays. A run stays as it is when it holds no domain, when all
+// its domains are reserved (so a made-up address is never replaced again), when nothing stands before the separator (a
+// decorator, a scoped package) and when it is a git remote (git at a host).
+function fakeAddress(run, pools) {
+  const parts = run.split(SEPARATOR); // piece, separator, piece, separator, piece...
+  let at = parts[0].length;
+  let last = null;
+  let real = false;
+  for (let i = 2; i < parts.length; i += 2) {
+    const domain = DOMAIN.exec(parts[i])?.[0];
+    if (domain !== undefined) {
+      last = { local: at, separator: parts[i - 1], domain, end: at + parts[i - 1].length + domain.length };
+      real ||= !RESERVED.test(domain.toLowerCase());
+    }
+    at += parts[i - 1].length + parts[i].length;
+  }
+  if (!real || last.local === 0) return run;
+  const local = run.slice(0, last.local).toLowerCase();
+  if (local === 'git') return run;
+  const h = digest('email', `${local}@${last.domain.toLowerCase()}`);
   const given = pools.given[h.readUInt16BE(0) % pools.given.length];
   const surname = pools.surname[h.readUInt16BE(2) % pools.surname.length];
-  return `${given}.${surname}${10 + (h[4] % 90)}@${DOMAINS[h[5] % DOMAINS.length]}`;
+  return `${given}.${surname}${10 + (h[4] % 90)}${last.separator}${DOMAINS[h[5] % DOMAINS.length]}${run.slice(last.end)}`;
 }
 
 // The same shape with other digits, picked by the shape alone: every number of one shape becomes the same number, which is
@@ -52,8 +76,11 @@ const ASCII = /^[\x00-\x7f]*$/;
 // lowercase.
 const fold = (s) => (ASCII.test(s) ? s : s.normalize('NFD').replace(/\p{M}/gu, '')).toLowerCase();
 const LETTERS = /\p{L}[\p{L}\p{M}]*/gu;
-// What may stand between two words of a whole name: `Ana Ruiz`, `ana-ruiz`, `ana_ruiz`, `ana.ruiz`, `Ruiz, Ana`.
-const GAP = /^[\s,._-]{1,3}$/;
+// What may stand between two words of a whole name, at most GAP_MAX characters in all: any white space (also a line break
+// and the indentation after it) and up to three of , . _ - ' ’ + / * or %20, as in `ana-ruiz`, `Ruiz, Ana`, `**Ana** Ruiz`,
+// `O'Brien`, `ana%20ruiz`.
+const GAP_MAX = 40;
+const GAP = /^\s*(?:(?:[,._'\u2019+\/*-]|%20)\s*){0,3}$/;
 const SINGLE_MIN = 3;
 
 const isUpper = (s) => s !== s.toLowerCase();
@@ -77,7 +104,8 @@ function assign(words, pool, fakes) {
 }
 
 // What the names pass needs of the list: the pools without the listed words, the word sequences a whole name is found by
-// (in the listed order and in reverse), the made-up word of each listed word, and the words replaced one by one.
+// (in the listed order, in every rotation of it, as when surnames come first, and in reverse), the made-up word of each
+// listed word, and the words replaced one by one.
 function nameTable(names) {
   const listed = [];
   for (const name of Array.isArray(names) ? names : []) {
@@ -92,14 +120,17 @@ function nameTable(names) {
   assign(all, pools.surname, fakes);
   const byFirst = new Map();
   const joined = new Map();
+  const added = new Set();
   const add = (words) => {
+    if (added.has(words.join(' '))) return;
+    added.add(words.join(' '));
     if (!byFirst.has(words[0])) byFirst.set(words[0], []);
     byFirst.get(words[0]).push(words);
     if (words.length > 1) joined.set(words.join(''), words);
   };
   for (const words of listed) {
-    add(words);
-    if (words.length > 1) add([...words].reverse());
+    for (let from = 0; from < words.length; from += 1) add([...words.slice(from), ...words.slice(0, from)]);
+    add([...words].reverse());
   }
   for (const seqs of byFirst.values()) seqs.sort((a, b) => b.length - a.length);
   const single = new Set([...all].filter((word) => word.length >= SINGLE_MIN));
@@ -126,15 +157,16 @@ function pieces(token, words) {
 
 // Replaces every whole listed name, and, in a text where a listed name stands whole, each word of SINGLE_MIN letters or more
 // of any listed name that starts with a capital: a text that names one listed person is about the listed people, and there
-// another one is often called by one word. In any other text a word of a name is an ordinary word and stays. One pass over
-// the words of the text.
-function replaceNames(text, { fakes, byFirst, joined, single }) {
+// another one is often called by one word. In any other text a word of a name is an ordinary word and stays, unless the text
+// is an `excerpt` of a longer one, where the whole name may stand in the part that was left out. One pass over the words of
+// the text.
+function replaceNames(text, { fakes, byFirst, joined, single }, excerpt) {
   const starts = [];
   const ends = [];
   for (const m of text.matchAll(LETTERS)) { starts.push(m.index); ends.push(m.index + m[0].length); }
   const token = (i) => text.slice(starts[i], ends[i]);
   const made = new Array(starts.length).fill(null);
-  let whole = false;
+  let whole = excerpt;
   for (let i = 0; i < starts.length; i += 1) {
     const raw = token(i);
     const word = fold(raw);
@@ -148,7 +180,10 @@ function replaceNames(text, { fakes, byFirst, joined, single }) {
       const n = seq.length;
       if (i + n > starts.length) continue;
       let fits = true;
-      for (let k = 1; k < n && fits; k += 1) fits = GAP.test(text.slice(ends[i + k - 1], starts[i + k])) && fold(token(i + k)) === seq[k];
+      // The length is checked before the text between two words is cut out, so a long run costs nothing.
+      for (let k = 1; k < n && fits; k += 1) {
+        fits = starts[i + k] - ends[i + k - 1] <= GAP_MAX && GAP.test(text.slice(ends[i + k - 1], starts[i + k])) && fold(token(i + k)) === seq[k];
+      }
       if (!fits) continue;
       for (let k = 0; k < n; k += 1) made[i + k] = cased(fakes.get(seq[k]), token(i + k));
       whole = true;
@@ -175,9 +210,10 @@ function replaceNames(text, { fakes, byFirst, joined, single }) {
 }
 
 // `input` with its email addresses, its phone-like numbers and the names of `names` (whole names such as "Ana Ruiz", one per
-// entry) replaced by made-up values.
-export function replacePersonal(input, names = []) {
+// entry) replaced by made-up values. With `excerpt`, the input is a piece of a longer text: each word of SINGLE_MIN letters
+// or more of a listed name that starts with a capital is replaced whether or not a whole name stands in the piece.
+export function replacePersonal(input, names = [], { excerpt = false } = {}) {
   const table = nameTable(names);
-  const text = String(input).replace(EMAIL, (address) => fakeEmail(address, table.pools)).replace(PHONE, fakePhone);
-  return table.listed.length === 0 ? text : replaceNames(text, table);
+  const text = String(input).replace(RUN, (run) => (run.includes('@') || run.includes('%40') ? fakeAddress(run, table.pools) : run)).replace(PHONE, fakePhone);
+  return table.listed.length === 0 ? text : replaceNames(text, table, excerpt);
 }

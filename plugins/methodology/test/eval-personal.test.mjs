@@ -94,7 +94,9 @@ test('applying it twice changes nothing more', () => {
   // Shapes at the edge of what the patterns read: a last label longer than a top-level name, a local part longer than one,
   // an address followed by a digit or a dash, two addresses run together, a name twice in a row.
   const odd = [`who@example.co.${'a'.repeat(27)}`, `${'x'.repeat(100)}@example.not-a-mailbox.dev`, 'who@example.not-a-mailbox.dev7', 'who@example.not-a-mailbox.dev-1',
-    'one@example.not-a-mailbox.dev@other.example.not-a-mailbox.dev', 'Zelmira Zelmira Quintanar Zelmira', 'quintanar zelmira quintanar', '011 5555-0101 5555-0102'];
+    'one@example.not-a-mailbox.dev@other.example.not-a-mailbox.dev', 'Zelmira Zelmira Quintanar Zelmira', 'quintanar zelmira quintanar', '011 5555-0101 5555-0102',
+    'alice@realm@example.not-a-mailbox.dev', 'a@b@c@d@example.not-a-mailbox.dev', 'who%40example.not-a-mailbox.dev', '+15555550100', '+1.555.555.0100',
+    '(011)5555-0101', '+1 (555) 555-0100', '1-800-555-0100', '54 911 5555-0100'];
   for (const text of odd) {
     const first = replacePersonal(text, NAMES);
     assert.notEqual(first, text, text);
@@ -105,7 +107,118 @@ test('applying it twice changes nothing more', () => {
 test('replacePersonal stays linear on adversarial input', () => {
   const start = Date.now();
   const inputs = ['a'.repeat(400_000), 'a.'.repeat(150_000), 'a@'.repeat(150_000), 'a@b.'.repeat(80_000), '1 '.repeat(150_000), '12-'.repeat(100_000), 'Zelmira '.repeat(40_000), 'zelmira-'.repeat(40_000),
-    `${'a'.repeat(64)}@${'a'.repeat(255)}`.repeat(1250), `${'a'.repeat(64)}@${`a.${'b'.repeat(25)}`.repeat(9)}`.repeat(1300)];
+    `${'a'.repeat(64)}@${'a'.repeat(255)}`.repeat(1250), `${'a'.repeat(64)}@${`a.${'b'.repeat(25)}`.repeat(9)}`.repeat(1300),
+    'a%40'.repeat(75_000), '+1(.-)'.repeat(50_000), `+1${'(.-)'.repeat(75_000)}`, `Zelmira${' '.repeat(39)}`.repeat(7_500), `Zelmira${'%20'.repeat(100_000)}Quintanar`,
+    '%40'.repeat(100_000), 'a@example.cc'.repeat(25_000), `${'a'.repeat(300_000)}@example.cc`, `a@${'.a'.repeat(150_000)}`, `a@${`.${'b'.repeat(25)}`.repeat(11_500)}`,
+    `${'a'.repeat(64)}@`.repeat(4600), `x@${'a-'.repeat(150_000)}`,
+  ];
   for (const s of inputs) replacePersonal(s, NAMES);
   assert.ok(Date.now() - start < 3000, `took ${Date.now() - start} ms`);
+});
+
+test('in an excerpt, a lone capitalised word of a listed name is replaced; in a whole text it stays', () => {
+  const line = 'Berrocal answered first; quintanar in lowercase stays.';
+  assert.equal(replacePersonal(line, NAMES), line, 'no whole name, not an excerpt');
+  const once = replacePersonal(line, NAMES, { excerpt: true });
+  assert.match(once, /^[A-Z][a-z]+ answered first; quintanar in lowercase stays\.$/);
+  assert.ok(!once.includes('Berrocal'));
+  assert.equal(replacePersonal(once, NAMES, { excerpt: true }), once, 'a made-up word is not replaced again');
+  assert.equal(replacePersonal(line, [], { excerpt: true }), line, 'no names listed');
+});
+
+// Each shape that is read as a phone: a leading +, an area code in parentheses, or a dash between its groups.
+const PHONES = ['+15555550100', '+5491155550100', '+34 555 55 01 00', '+1.555.555.0100', '+33 5 55 55 01 00', '+54 911 5555-0100', '+1 (555) 555-0100',
+  '(011)5555-0101', '(011) 5555-0101', '555-123-4567', '11 5555-0100', '54 911 5555-0100', '1-800-555-0100'];
+const shape = (value) => value.replace(/\d/g, 'd');
+
+test('a number with a sign of being a phone keeps its shape and loses its digits', () => {
+  for (const value of PHONES) {
+    const out = replacePersonal(value);
+    assert.notEqual(out, value, value);
+    assert.equal(shape(out), shape(value), value);
+  }
+  assert.match(replacePersonal('call +54 9 11 5555-0100.'), /^call \+\d\d \d \d\d \d{4}-\d{4}\.$/, 'the final dot stays');
+  assert.ok(!replacePersonal('call +54 9 11 5555-0100.').includes('5555-0100'));
+});
+
+test('digit groups with no sign of a phone stay: ids, ports, sizes, dates, versions, addresses of machines, counts', () => {
+  for (const value of ['550e8400-1234-4567-8901-abcdefabcdef', 'CVE-2026-1234-5678', '1234-5678-9012-3456', 'port 8080 8081 8082', 'sizes 100 200 300 400',
+    'size 1024 2048 4096', '2026-12-25', '2026-12-25 10:30:00', 'v1.22.5', '192.168.100.200', '1 234 567.89', 'id 1234567890123', '+1.2345678e10',
+    '+3.14159265', 'x+15555550100', '2024-2025', 'lines 1200-1350', '5555-0100', '@@ -1,5 +1,7 @@', 'tests 117, pass 117, fail 0']) {
+    assert.equal(replacePersonal(value), value);
+  }
+});
+
+const MADE = '[a-z]+\\.[a-z]+\\d\\d';
+const DOMAIN = 'example\\.(?:com|org|net)';
+const made = (before, after, at = '@') => new RegExp(`^${before}${MADE}${at}${DOMAIN}${after}$`);
+
+test('an address is replaced whole: with accents, with %40, with more than one @', () => {
+  assert.match(replacePersonal('write zélmira.q@example.not-a-mailbox.dev now'), made('write ', ' now'));
+  assert.match(replacePersonal('write peña@example.not-a-mailbox.dev now'), made('write ', ' now'));
+  assert.match(replacePersonal('write zel.q@example.peñasco.dev now'), made('write ', ' now'));
+  const query = replacePersonal('https://example.org/x?e=zel.q%40example.not-a-mailbox.dev&n=1');
+  assert.match(query, made('https://example\\.org/x\\?e=', '&n=1', '%40'));
+  assert.equal(replacePersonal('zel.q@example.not-a-mailbox.dev').replace('@', '%40'), replacePersonal('zel.q%40example.not-a-mailbox.dev'), 'the same address, the same made-up one');
+  const chain = replacePersonal('to alice@realm@example.not-a-mailbox.dev now');
+  assert.match(chain, made('to ', ' now'));
+  assert.equal(replacePersonal(chain), chain);
+  const [first, second, ...rest] = replacePersonal('zel.q@example.not-a-mailbox.dev,ana.b@example.not-a-mailbox.dev').split(',');
+  assert.equal(rest.length, 0);
+  assert.match(first, made('', ''));
+  assert.match(second, made('', ''));
+  assert.notEqual(first, second);
+  const kept = 'git@github.com:org/repo.git zel@example.org pkg@1.2.3';
+  assert.equal(replacePersonal(kept), kept);
+});
+
+test('nothing of an address is left when more address characters or another separator follow it', () => {
+  const D = 'example.not-a-mailbox.dev';
+  const texts = [`zel.q@${D}@x`, `ana.b@${D}@example.com`, `zel.q@${D}.....@x`, Array.from({ length: 8 }, (_, i) => `zel.q${i}%40${D}`).join('%2C'),
+    `${'x'.repeat(100)}@${D}`, `q=see%20zel.q%40${D}`];
+  for (const text of texts) {
+    const once = replacePersonal(text);
+    assert.ok(!/not-a-mailbox|zel|ana\.b|xxx/i.test(once), `${text} -> ${once}`);
+    assert.equal(replacePersonal(once), once, text);
+  }
+  assert.ok(replacePersonal(`zel.q@${D}@x`).endsWith('@x'), 'what follows the last host stays');
+  assert.ok(replacePersonal(`write to zel.q@${D}.`).endsWith('.'), 'the point that ends the sentence stays');
+});
+
+test('an address glued to any other address characters is replaced whole', () => {
+  const junk = ['q', 'Q', '7', '.', '-', '_', '+', '%', '@', '%40', '%2C', 'q.qq', '@q', 'q@', ' ', ',', '<', '='];
+  const after = ['', ' ', ',', '.', '-', '_', '7', '%2C', '@q', '.qq', '>', ':', '/'];
+  let seed = 12345;
+  const pick = (n) => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed % n; };
+  let left = 0;
+  let first = '';
+  for (let i = 0; i < 5000; i += 1) {
+    let text = '';
+    for (let k = pick(6); k > 0; k -= 1) text += junk[pick(junk.length)];
+    text += `mkrlocal.w${pick(4) === 0 ? '%40' : '@'}example.mkrdomain.dev${after[pick(after.length)]}`;
+    for (let k = pick(5); k > 0; k -= 1) text += junk[pick(junk.length)];
+    const once = replacePersonal(text);
+    if (/mkrlocal|mkrdomain/.test(once)) { left += 1; first ||= `${text} -> ${once}`; }
+    assert.equal(replacePersonal(once), once, text);
+  }
+  assert.equal(left, 0, `${left} of 5000 left, the first: ${first}`);
+});
+
+test('a run with no address in it stays: a decorator, a scoped package, an encoded scope, reserved hosts, a git remote, a redacted credential', () => {
+  for (const text of ['@app.route("/x")', '@pytest.fixture', '@scope/pkg@1.2.3', '%40types%2Fnode', 'a%40example.com%2Cb%40example.org', 'ssh://git@example.host.dev/org/repo.git',
+    '[redacted]@example.not-a-mailbox.dev:5432/app', 'user@localhost', 'price 5 @ 3.50 each', 'image@sha256:abc']) assert.equal(replacePersonal(text, NAMES), text);
+});
+
+const LONG = ['Zelmira Marisol Quintanar', "Anselmo O'Brien"];
+
+test('a whole name is found surname first, in every rotation and across the marks that join words', () => {
+  for (const value of ['Quintanar, Zelmira Marisol', 'Quintanar Zelmira Marisol', 'Marisol Quintanar Zelmira', 'Zelmira%20Marisol%20Quintanar',
+    'Zelmira+Marisol+Quintanar', 'zelmira/marisol/quintanar', '**Zelmira** Marisol Quintanar', 'Zelmira Marisol\n    Quintanar', "Anselmo O'Brien",
+    'Anselmo O\u2019Brien']) {
+    const out = replacePersonal(value, LONG);
+    assert.ok(!/zelmira|marisol|quintanar|anselmo|brien/i.test(out), `${JSON.stringify(value)} -> ${JSON.stringify(out)}`);
+    assert.equal(replacePersonal(out, LONG), out, value);
+  }
+  const far = `zelmira${' '.repeat(41)}marisol quintanar`;
+  assert.equal(replacePersonal(far, LONG), far, 'more than 40 characters between two words');
 });
