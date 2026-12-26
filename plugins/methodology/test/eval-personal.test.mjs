@@ -96,7 +96,9 @@ test('applying it twice changes nothing more', () => {
   const odd = [`who@example.co.${'a'.repeat(27)}`, `${'x'.repeat(100)}@example.not-a-mailbox.dev`, 'who@example.not-a-mailbox.dev7', 'who@example.not-a-mailbox.dev-1',
     'one@example.not-a-mailbox.dev@other.example.not-a-mailbox.dev', 'Zelmira Zelmira Quintanar Zelmira', 'quintanar zelmira quintanar', '011 5555-0101 5555-0102',
     'alice@realm@example.not-a-mailbox.dev', 'a@b@c@d@example.not-a-mailbox.dev', 'who%40example.not-a-mailbox.dev', '+15555550100', '+1.555.555.0100',
-    '(011)5555-0101', '+1 (555) 555-0100', '1-800-555-0100', '54 911 5555-0100'];
+    '(011)5555-0101', '+1 (555) 555-0100', '1-800-555-0100', '54 911 5555-0100',
+    '+1 (555) 555.0100', '(555) 5550100', '(02) 55 55 01 00', '+33\u00a05\u00a055\u00a055\u00a001\u00a000', '555\u2011123\u20114567', 'who%2540example.not-a-mailbox.dev',
+    'who@mail_srv.example.not-a-mailbox.dev', 'who@example.Go\u0301mez'];
   for (const text of odd) {
     const first = replacePersonal(text, NAMES);
     assert.notEqual(first, text, text);
@@ -111,6 +113,9 @@ test('replacePersonal stays linear on adversarial input', () => {
     'a%40'.repeat(75_000), '+1(.-)'.repeat(50_000), `+1${'(.-)'.repeat(75_000)}`, `Zelmira${' '.repeat(39)}`.repeat(7_500), `Zelmira${'%20'.repeat(100_000)}Quintanar`,
     '%40'.repeat(100_000), 'a@example.cc'.repeat(25_000), `${'a'.repeat(300_000)}@example.cc`, `a@${'.a'.repeat(150_000)}`, `a@${`.${'b'.repeat(25)}`.repeat(11_500)}`,
     `${'a'.repeat(64)}@`.repeat(4600), `x@${'a-'.repeat(150_000)}`,
+    '+1 '.repeat(100_000), '(11) '.repeat(60_000), '(555) 5.'.repeat(37_500), '+1\u00a0'.repeat(100_000), '+1.22'.repeat(60_000), '\u20111'.repeat(150_000),
+    `(123)${' 1'.repeat(150_000)}`, `+${'12 '.repeat(100_000)}`, '+2026-12-25'.repeat(27_000), '%2540'.repeat(60_000), 'a%2540'.repeat(50_000), `a@${'_a'.repeat(150_000)}`,
+    `a@example.c${'\u0301'.repeat(300_000)}`, `a@${'.b\u0301'.repeat(100_000)}`, '+@example.bb'.repeat(25_000), `${'+'.repeat(300_000)}@example.bb`,
   ];
   for (const s of inputs) replacePersonal(s, NAMES);
   assert.ok(Date.now() - start < 3000, `took ${Date.now() - start} ms`);
@@ -126,9 +131,14 @@ test('in an excerpt, a lone capitalised word of a listed name is replaced; in a 
   assert.equal(replacePersonal(line, [], { excerpt: true }), line, 'no names listed');
 });
 
-// Each shape that is read as a phone: a leading +, an area code in parentheses, or a dash between its groups.
+// Each shape that is read as a phone: a leading +, an area code in parentheses, or a dash between its groups. Between the
+// digits: spaces (also ones that do not break, written here as escapes), dashes (also a hyphen and an en dash), parentheses
+// after a +, and a point before a group of two to four digits.
 const PHONES = ['+15555550100', '+5491155550100', '+34 555 55 01 00', '+1.555.555.0100', '+33 5 55 55 01 00', '+54 911 5555-0100', '+1 (555) 555-0100',
-  '(011)5555-0101', '(011) 5555-0101', '555-123-4567', '11 5555-0100', '54 911 5555-0100', '1-800-555-0100'];
+  '(011)5555-0101', '(011) 5555-0101', '555-123-4567', '11 5555-0100', '54 911 5555-0100', '1-800-555-0100',
+  '+1 555.555.0100', '+1 (555) 555.0100', '+1-555.555.0100', '+44.20.5555.0100', '+54 9 11 5555-0100', '+1 (555) - 555 - 0100', '(555) 555.0100', '(555) 5550100',
+  '(11) 95555-0100', '(02) 55 55 01 00', '(011) 15 5555-0100', '1 (555) 555-0100', '+33\u00a05\u00a055\u00a055\u00a001\u00a000', '+33\u202f5\u202f55\u202f55\u202f01\u202f00',
+  '+1\u2011555\u2011555\u20110100', '555\u2011123\u20114567', '555\u2013123\u20134567', '(011)\u00a05555\u20110101'];
 const shape = (value) => value.replace(/\d/g, 'd');
 
 test('a number with a sign of being a phone keeps its shape and loses its digits', () => {
@@ -144,8 +154,21 @@ test('a number with a sign of being a phone keeps its shape and loses its digits
 test('digit groups with no sign of a phone stay: ids, ports, sizes, dates, versions, addresses of machines, counts', () => {
   for (const value of ['550e8400-1234-4567-8901-abcdefabcdef', 'CVE-2026-1234-5678', '1234-5678-9012-3456', 'port 8080 8081 8082', 'sizes 100 200 300 400',
     'size 1024 2048 4096', '2026-12-25', '2026-12-25 10:30:00', 'v1.22.5', '192.168.100.200', '1 234 567.89', 'id 1234567890123', '+1.2345678e10',
-    '+3.14159265', 'x+15555550100', '2024-2025', 'lines 1200-1350', '5555-0100', '@@ -1,5 +1,7 @@', 'tests 117, pass 117, fail 0']) {
-    assert.equal(replacePersonal(value), value);
+    '+3.14159265', 'x+15555550100', '2024-2025', 'lines 1200-1350', '5555-0100', '@@ -1,5 +1,7 @@', 'tests 117, pass 117, fail 0',
+    // What an added line of a diff can start with, and a number in parentheses before a date or after a name.
+    '+1.22.50', '+10.15.20', '+192.168.100.200', '+2026-12-25', '+2026-12-25 release', '+12/25/2026', '+0.125', '+1.5 2.5 3.5 4.5', '+100 files',
+    '(42) 2026-12-25', 'f(10) 2000 3000', 'step (3) 1024 2048', '2026-12-25T10:30:00+02:00', '2024\u20132025', 'lines 1200\u20131350']) {
+    assert.equal(replacePersonal(value), value, value);
+  }
+});
+
+test('the limits the README names hold: what is not read as a phone, and what is read as one though it is none', () => {
+  for (const value of ['555 555 0100', '11 5555 0100', '555.555.0100', '5555550100', 'phone_555-123-4567', '06-12-34-56-78', '555-55-01-00',
+    '+49 555/5555-0100', '+54.9.11.5555.0100', '+1.5555550100']) assert.equal(replacePersonal(value), value, value);
+  for (const value of ['+1234567890 rows', '+10 20 30 40 50', '+10.25 20.50 30.75', '(2019) 123 456 789', 'lines 1200-1350 2400', 'order 123-456-789']) {
+    const out = replacePersonal(value);
+    assert.notEqual(out, value, value);
+    assert.equal(shape(out), shape(value), value);
   }
 });
 
@@ -207,6 +230,26 @@ test('an address glued to any other address characters is replaced whole', () =>
 test('a run with no address in it stays: a decorator, a scoped package, an encoded scope, reserved hosts, a git remote, a redacted credential', () => {
   for (const text of ['@app.route("/x")', '@pytest.fixture', '@scope/pkg@1.2.3', '%40types%2Fnode', 'a%40example.com%2Cb%40example.org', 'ssh://git@example.host.dev/org/repo.git',
     '[redacted]@example.not-a-mailbox.dev:5432/app', 'user@localhost', 'price 5 @ 3.50 each', 'image@sha256:abc']) assert.equal(replacePersonal(text, NAMES), text);
+});
+
+test('a run with no letter or digit before the separator stays: a decorator or a git remote on an added or removed line of a diff', () => {
+  // The decorators are of an invented module named example.
+  for (const text of ['+@example.fixture', '-@example.route("/x")', '+@example.mark.parametrize("a", [1])', '-+@example.fixture', '_@example.fixture', '100%2540',
+    '+git@example.host.dev:org/repo.git', '-git@example.host.dev:org/repo.git']) assert.equal(replacePersonal(text, NAMES), text, text);
+  assert.match(replacePersonal('+zel.q@example.not-a-mailbox.dev'), made('', ''), 'an address on an added line is still replaced, with its sign');
+});
+
+test('an address is found with a last label in another script or with an accent as a separate mark, a host with an underscore, a separator encoded twice', () => {
+  const D = 'example.not-a-mailbox.dev';
+  const listed = ['Ana Gómez'];
+  for (const text of ['who@example.भारत', `who@mail_srv.${D}`, `who%2540${D}`, 'who@example.Go\u0301mez', `who@example.${'q'.repeat(30)}`]) {
+    for (const options of [undefined, { excerpt: true }]) {
+      const once = replacePersonal(text, listed, options);
+      assert.match(once, made('', '', '(?:@|%2540)'), text);
+      assert.equal(replacePersonal(once, listed, options), once, text);
+    }
+  }
+  assert.match(replacePersonal(`q=who%2540${D}&n=1`), made('q=', '&n=1', '%2540'));
 });
 
 const LONG = ['Zelmira Marisol Quintanar', "Anselmo O'Brien"];

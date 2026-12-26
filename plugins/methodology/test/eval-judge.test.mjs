@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -603,6 +604,28 @@ test('renderForJudge redacts before it replaces personal data: the host of a con
   assert.ok(out.endsWith('@example.not-a-mailbox.dev:5432/app now'), out);
   assert.ok(out.includes('[redacted]') && !out.includes(TAILS.urlAuth), out);
   rmSync(dir, { recursive: true, force: true });
+});
+
+test('the notes command of the improving-evals skill redacts a credential in a note, before it replaces personal data', () => {
+  const line = readFileSync(new URL('../skills/improving-evals/SKILL.md', import.meta.url), 'utf8').split('\n').find((l) => l.startsWith('node -e '));
+  assert.ok(line, 'the skill gives a one-line node command');
+  const dir = tmp();
+  try {
+    mkdirSync(join(dir, 'review'), { recursive: true });
+    // A session of the cost stratum is always in the train split.
+    writeFileSync(join(dir, 'review', 'sample.jsonl'), `${JSON.stringify({ sessionId: 'invented-cost-1', stratum: 'cost' })}\n`);
+    // The connection string of the fixtures above as it is (at a reserved host, which the replacement leaves alone), then at a
+    // host that is not a reserved one: replaced first, that one would get a made-up host.
+    const notes = [`the judge took ${SECRETS.urlAuth} as proof`, `it used ${SECRETS.urlAuth.replace('db.example.test', 'example.not-a-mailbox.dev')} twice`];
+    writeFileSync(join(dir, 'rulings.jsonl'), notes.map((misleading) => `${JSON.stringify({ sessionId: 'invented-cost-1', category: 'cat-a', misleading })}\n`).join(''));
+    const run = spawnSync(line.replace(/<id>/g, 'cat-a'), { shell: true, cwd: new URL('../../../', import.meta.url), encoding: 'utf8', env: { ...process.env, TRIQUAL_EVALS_DIR: dir } });
+    assert.equal(run.status, 0, run.stderr);
+    const [first, second, ...rest] = run.stdout.trimEnd().split('\n');
+    assert.deepEqual(rest, []);
+    assert.ok(first.includes('[redacted]') && !first.includes(TAILS.urlAuth) && first.endsWith(' as proof'), first);
+    assert.ok(second.includes('[redacted]') && !second.includes(TAILS.urlAuth), second);
+    assert.ok(second.endsWith('@example.not-a-mailbox.dev:5432/app twice'), second);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('redactSecrets stays linear on adversarial input', () => {

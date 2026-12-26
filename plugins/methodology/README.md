@@ -477,26 +477,42 @@ directory drops the kept text; the next round keeps again what is still readable
 user or assistant text) is skipped by those commands, not counted as an error, and reported as `empty`.
 
 Before a render reaches a model its credentials are redacted and its personal data is replaced by made-up values. The
-referee's reference quote and the notes that the `improving-evals` skill prints are replaced too; the `eval matrix` and
-`eval slices` commands send text to a model without this replacement yet. The same text always gives the same result. The
+referee's reference quote and the notes that the `improving-evals` skill prints are cleaned the same way; the `eval matrix`
+and `eval slices` commands send text to a model without this replacement yet. The same text always gives the same result. The
 replacement is also applied when a kept render is read, so a render kept by an earlier version is cleaned without being
-rewritten. It works by pattern:
+rewritten. The quote (300 characters) and a note (500) are pieces cut to a length: an address or a name that the cut went
+through is not recognised, and its piece stays. It works by pattern:
 
 - **Addresses.** An address is looked for in each run of address characters (letters, also accented ones, digits and
-  `. _ % + -`) that holds an `@` or `%40`. Everything from the start of the run to the end of its last host with a dotted
-  suffix becomes one `given.surname<nn>@example.<com|org|net>`, the same text always the same one, written with `@` or
-  `%40` as it was; what follows that host stays. So nothing is left of a long name, of a chain of several `@` or of a list
-  of addresses joined by `%2C`, and such a list becomes one address. A run stays when every host in it is at a reserved
-  domain, when nothing stands before the `@` (a decorator, a scoped package) and when it is a `git@host:path` remote. An
-  ssh target, a database user at a host, and a package or file name with an `@` before a dotted suffix (as images made for
-  double-density screens have) are rewritten too. Not caught: a quoted local part, an `@` written as a JSON escape, and
-  the part of a name before a character that is no address character (the `o'` of a name with an apostrophe).
-- **Phones.** A number is read as a phone only with a sign of one: a leading `+` (8 to 15 digits), an area code in
-  parentheses, or a dash in three or more groups of digits. It keeps its shape and gets other digits. Not caught: groups
-  joined only by spaces or only by dots without a `+` (`555 555 0100`, `11 5555 0100`, `555.555.0100`), a bare run of
-  digits, and a number glued to letters or an underscore (`phone_555-123-4567`). Read as a phone though it is not one: a
-  `+` followed by 8 to 15 digits (an added line of a diff that starts with a long number), and three digit groups where a
-  dash joins two (`lines 1200-1350 2400`).
+  `. _ % + -`) that holds an `@`, a `%40` or a `%2540` (an address encoded twice). Everything from the start of the run to
+  the end of its last host with a dotted suffix becomes one `given.surname<nn>@example.<com|org|net>`, the same text always
+  the same one, written with the separator it had; what follows that host stays. The suffix is two letters or more, in any
+  script, and a host can hold an underscore. So nothing is left of a long name, of a chain of several `@` or of a list of
+  addresses joined by `%2C`, and such a list becomes one address. A run stays when every host in it is at a reserved
+  domain, when no letter or digit stands before the separator (a decorator, also on an added or removed line of a diff; a
+  scoped package) and when it is a `git@host:path` remote. An ssh target, a database user at a host, and a package or file
+  name with an `@` before a dotted suffix (as images made for double-density screens have) are rewritten too. Not caught: a
+  quoted local part, an `@` written as a JSON escape, an address at a host written in numbers, and the part of a name
+  before a character that is no address character (the `o'` of a name with an apostrophe).
+- **Phones.** A number is read as a phone only with a sign of one: a leading `+` and 8 to 15 digits; an area code of 2 to
+  5 digits in parentheses and 6 to 10 digits after it; or three groups of digits with a dash among them, the first of 2 to
+  4 digits and the others of 3 or 4, with or without a country code before them (`555-123-4567`, `11 5555-0100`). After a
+  `+` or an area code in parentheses, there can be up to three marks between two digits: spaces (also ones that do not
+  break), dashes (also a hyphen or an en dash) and, after a `+`, parentheses; a point counts only before a group of two to
+  four digits. In the three groups with neither sign, one space or one dash stands between two of them. The number keeps
+  its shape and gets other digits, the same ones for every number of that shape.
+  - Not caught: groups joined only by spaces or only by points without a `+` (`555 555 0100`, `11 5555 0100`,
+    `555.555.0100`); a bare run of digits; a number glued to letters or an underscore (`phone_555-123-4567`); groups of
+    two digits joined only by dashes (`06-12-34-56-78`); a number with a slash (`+49 555/5555-0100`); and, after a `+`,
+    a point before one digit or before more than four (`+54.9.11.5555.0100`, `+1.5555550100`); and, without a `+` or
+    parentheses, three groups with a point or more than one mark between two of them (a dash with spaces around it).
+  - Left as it is though it starts with a `+`, as an added line of a diff can: a date written year first
+    (`+2026-12-25`), four dotted groups of up to three digits (a machine address), and anything with fewer than 8 digits
+    (`+1.22.50`).
+  - Read as a phone though it is not one: other text that starts with a `+` and holds 8 to 15 digits in such groups
+    (`+1234567890`, `+10 20 30 40 50`, `+10.25 20.50 30.75`); a number in parentheses with 6 to 10 digits after it
+    (`(2019) 123 456 789`); and three groups of digits where a dash joins two (`lines 1200-1350 2400`, an id such as
+    `123-456-789`).
 - **Names.** Each name listed in `<evals>/review/names.txt` becomes a made-up name, whatever its case and accents: in the
   listed order, in reverse or with the surnames first (every rotation), written as one word (`anaRuiz`), or with its words
   apart by white space (also a line break and indentation) and up to three of `, . _ - ' ’ + / *` or `%20`, 40 characters
@@ -506,8 +522,10 @@ rewritten. It works by pattern:
   fewer than three letters; a name inside a longer identifier (`getAnaRuiz`); a name listed with an apostrophe and written
   without it; and a word of a listed name, or two words of a three-word name, in a text where the whole name stands nowhere.
 
-`names.txt` holds one whole name per line; you write it, no command prints it, and without it no name is replaced. A line
-of one word is replaced wherever that word stands, in any case, so list a single word only when it is no ordinary word.
+`names.txt` holds one whole name per line, as UTF-8 text with any line ending; you write it, no command prints it, and
+without it no name is replaced. A list that is there and cannot be read (a link that leads nowhere, the `review` directory
+too, or a file in another encoding) stops the read, so no text is read with its names in it. A line of one word is replaced
+wherever that word stands, in any case, so list a single word only when it is no ordinary word.
 
 The commands (none of them prints transcript text; output is counts, ids and paths):
 

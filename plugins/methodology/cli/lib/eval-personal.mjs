@@ -15,32 +15,44 @@ const SURNAME = ['romero', 'vega', 'molina', 'castro', 'ortiz', 'rubio', 'marin'
 
 const digest = (kind, value) => createHash('sha256').update(`${kind}:${value}`).digest();
 
-// An address is looked for in a run of address characters that holds a separator: an at sign, or %40 (an address in a
-// query string). The run is read whole, so nothing of a long local part, of a chain of several at signs or of a list of
-// addresses joined by other address characters is left beside the made-up address. Letters with accents count.
+// An address is looked for in a run of address characters that holds a separator: an at sign, %40 (an address in a query
+// string) or %2540 (one encoded twice). The run is read whole, so nothing of a long local part, of a chain of several at
+// signs or of a list of addresses joined by other address characters is left beside the made-up address. Letters with
+// accents count.
 const RUN = /[\p{L}\p{M}\p{N}._%+@-]+/gu;
-const SEPARATOR = /(@|%40)/;
-// What follows a separator when it is a domain: its labels and a last one of 2 to 24 letters, the longest that ends there.
-// A domain never ends inside a run of letters.
-const DOMAIN = /^[\p{L}\p{M}\p{N}.-]+\.\p{L}{2,24}(?![\p{L}\p{M}])/u;
+const SEPARATOR = /(@|%40|%2540)/;
+// What follows a separator when it is a domain: its labels and a last one of two letters or more (a letter with its marks is
+// one), the longest that ends there. A domain never ends inside a run of letters.
+const DOMAIN = /^[\p{L}\p{M}\p{N}._-]+\.\p{L}[\p{L}\p{M}]+(?![\p{L}\p{M}])/u;
 // Domains no real mailbox has (RFC 2606 and RFC 6761): what a made-up address uses, and what is left as it stands.
 const RESERVED = /(?:^|\.)(?:example\.(?:com|org|net)|test|example|invalid|localhost)$/;
 const DOMAINS = ['example.com', 'example.org', 'example.net'];
 // Digits are read as a phone only with a sign of one: a leading `+`, an area code in parentheses or a dash between two
-// groups. So ids, ports, sizes, sums, dates and versions stay. A number that goes on after a point (1 234 567.89) is no
-// phone; the point that ends a sentence is none of the number.
+// groups. So ports, sizes, sums, dates, versions and most ids stay. A number that goes on after a point (1 234 567.89) is
+// no phone; the point that ends a sentence is none of the number.
+const SPACE = String.raw` \u00a0\u202f`; // a space, also the two that do not break
+const DASH = String.raw`\-\u2010-\u2013`; // a dash, also the hyphens and the en dash
+// Between two digits: up to three of the marks, or up to two and a point before a group of two to four digits (so a
+// decimal is no phone).
+const gap = (marks) => String.raw`(?:[${marks}]{0,3}|[${marks}]{0,2}\.(?=\d{2,4}(?!\d)))`;
+const ISO_DATE = String.raw`\d{4}-\d{2}-\d{2}(?!\d)`;
 const PHONE = new RegExp([
-  String.raw`(?<![\w+])\+\d(?:[ ()-]{0,2}\d){7,14}(?!\w|\.\d)`, // + and 8 to 15 digits
-  String.raw`(?<![\w+])\+\d{1,3}(?:\.\d{2,4}){2,4}(?!\w|\.\d)`, // + and dotted groups
-  // No +: an area code in parentheses, or three groups (or four, the first of up to three digits) with a dash among them.
-  String.raw`(?<![\w.-])(?:\d{1,3}[ -]?)?(?:\(\d{2,4}\)[ -]?\d{3,4}[ -]|\d{2,4}-\d{3,4}[ -]|\d{2,4} \d{3,4}-)\d{3,4}(?!-?\w|\.\d)`,
+  // + and 8 to 15 digits; not a date written year first and not four dotted groups of up to three digits (a machine
+  // address), which an added line of a diff can start with.
+  String.raw`(?<![\w+])\+(?!${ISO_DATE}|\d{1,3}(?:\.\d{1,3}){3}(?![.\d]))\d(?:${gap(`${SPACE}${DASH}()`)}\d){7,14}(?!\w|\.\d)`,
+  // No +: an area code in parentheses and 6 to 10 digits after it.
+  String.raw`(?<![\w.-])(?:\d{1,3}[${SPACE}${DASH}]?)?\(\d{2,5}\)(?![${SPACE}]?${ISO_DATE})(?:${gap(`${SPACE}${DASH}`)}\d){6,10}(?!\w|\.\d)`,
+  // No +: three groups (or four, the first of up to three digits) with a dash among them.
+  String.raw`(?<![\w.-])(?:\d{1,3}[${SPACE}${DASH}]?)?(?:\d{2,4}[${DASH}]\d{3,4}[${SPACE}${DASH}]|\d{2,4}[${SPACE}]\d{3,4}[${DASH}])\d{3,4}(?![${DASH}]?\w|\.\d)`,
 ].join('|'), 'g');
 
 // A run with an address in it: everything up to the end of its last domain becomes one made-up address,
 // given.surname<two digits> at example.<com|org|net>, picked by what it replaces in lowercase and written with the
 // separator the run had there. What follows the last domain stays. A run stays as it is when it holds no domain, when all
-// its domains are reserved (so a made-up address is never replaced again), when nothing stands before the separator (a
-// decorator, a scoped package) and when it is a git remote (git at a host).
+// its domains are reserved (so a made-up address is never replaced again), when no letter or digit stands before the
+// separator (a decorator, also on an added or removed line of a diff; a scoped package) and when it is a git remote (git at
+// a host, also after the sign of a diff line).
+const SIGNS = /^[^\p{L}\p{N}]+/u;
 function fakeAddress(run, pools) {
   const parts = run.split(SEPARATOR); // piece, separator, piece, separator, piece...
   let at = parts[0].length;
@@ -54,9 +66,10 @@ function fakeAddress(run, pools) {
     }
     at += parts[i - 1].length + parts[i].length;
   }
-  if (!real || last.local === 0) return run;
+  if (!real) return run;
   const local = run.slice(0, last.local).toLowerCase();
-  if (local === 'git') return run;
+  const word = local.replace(SIGNS, '');
+  if (word === '' || word === 'git') return run;
   const h = digest('email', `${local}@${last.domain.toLowerCase()}`);
   const given = pools.given[h.readUInt16BE(0) % pools.given.length];
   const surname = pools.surname[h.readUInt16BE(2) % pools.surname.length];
@@ -214,6 +227,6 @@ function replaceNames(text, { fakes, byFirst, joined, single }, excerpt) {
 // or more of a listed name that starts with a capital is replaced whether or not a whole name stands in the piece.
 export function replacePersonal(input, names = [], { excerpt = false } = {}) {
   const table = nameTable(names);
-  const text = String(input).replace(RUN, (run) => (run.includes('@') || run.includes('%40') ? fakeAddress(run, table.pools) : run)).replace(PHONE, fakePhone);
+  const text = String(input).replace(RUN, (run) => (SEPARATOR.test(run) ? fakeAddress(run, table.pools) : run)).replace(PHONE, fakePhone);
   return table.listed.length === 0 ? text : replaceNames(text, table, excerpt);
 }

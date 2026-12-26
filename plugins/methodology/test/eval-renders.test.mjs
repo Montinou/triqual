@@ -251,6 +251,45 @@ test('a names list that is there and cannot be read stops the read, and the mess
   } finally { rmSync(f.base, { recursive: true, force: true }); }
 });
 
+test('a review directory that is a link to nowhere stops the read; a link to a directory with no list gives no names', () => {
+  const f = fixture([{ id: 's1', text: 'invented task' }]);
+  try {
+    mkdirSync(f.evals, { recursive: true });
+    symlinkSync(join(f.base, 'no-such-directory'), join(f.evals, 'review'));
+    assert.throws(() => personalNames(f.evals), /^Error: renders: the names list cannot be read$/);
+    assert.throws(() => sessionRender(f.evals, f.sessions[0]), /the names list cannot be read/);
+    rmSync(join(f.evals, 'review'));
+    mkdirSync(join(f.base, 'elsewhere'));
+    symlinkSync(join(f.base, 'elsewhere'), join(f.evals, 'review'));
+    assert.deepEqual(personalNames(f.evals), []);
+    writeFileSync(join(f.base, 'elsewhere', 'names.txt'), 'Zelmira Quintanar\n');
+    assert.deepEqual(personalNames(f.evals), ['Zelmira Quintanar']);
+  } finally { rmSync(f.base, { recursive: true, force: true }); }
+});
+
+test('a names list that is not UTF-8 text stops the read, and the message holds no name', () => {
+  const f = fixture([{ id: 's1', text: 'invented task' }]);
+  try {
+    const wide = Buffer.from('Zelmira Quintanar\n', 'utf16le');
+    for (const bytes of [Buffer.concat([Buffer.from([0xff, 0xfe]), wide]), wide, Buffer.from('Zelmira Qui\u00f1ones\n', 'latin1')]) {
+      listNames(f.evals, bytes);
+      assert.throws(() => personalNames(f.evals), /^Error: renders: the names list cannot be read$/);
+      assert.throws(() => sessionRender(f.evals, f.sessions[0]), /the names list cannot be read/);
+      assert.throws(() => keep(f), /the names list cannot be read/);
+    }
+  } finally { rmSync(f.base, { recursive: true, force: true }); }
+});
+
+test('the names list is read with any line ending and with a byte order mark', () => {
+  const f = fixture([]);
+  try {
+    listNames(f.evals, 'Zelmira Quintanar\rOdalys Berrocal\r');
+    assert.deepEqual(personalNames(f.evals), ['Zelmira Quintanar', 'Odalys Berrocal']);
+    listNames(f.evals, '\ufeffZelmira Qui\u00f1ones\r\nOdalys Berrocal\n');
+    assert.deepEqual(personalNames(f.evals), ['Zelmira Qui\u00f1ones', 'Odalys Berrocal']);
+  } finally { rmSync(f.base, { recursive: true, force: true }); }
+});
+
 test('a names list that is a link to a missing file stops the read too', () => {
   const f = fixture([{ id: 's1', text: 'invented task' }]);
   try {

@@ -50,16 +50,24 @@ function readKept(path) {
 }
 
 // The names to replace in what a model reads: <evals>/review/names.txt, one whole name per line ("Ana Ruiz"), written by the
-// owner. No file means no names. A file that is there and cannot be read (also a link to a missing file) throws, so no text
-// is read with its names in it; the names are private and never printed.
+// owner as UTF-8 text with any line ending. No file means no names. A list that is there and cannot be read (a link that
+// leads nowhere, the review directory too, or a file that is not UTF-8 text) throws, so no text is read with its names in
+// it; the names are private and never printed.
 export function personalNames(evals) {
-  const path = join(evals, 'review', 'names.txt');
-  let raw;
-  try { raw = readFileSync(path, 'utf8'); } catch (err) {
-    if (err?.code === 'ENOENT' && lstatSync(path, { throwIfNoEntry: false }) === undefined) return [];
-    throw new Error('renders: the names list cannot be read');
+  const dir = join(evals, 'review');
+  const path = join(dir, 'names.txt');
+  const unreadable = () => new Error('renders: the names list cannot be read');
+  let bytes;
+  try { bytes = readFileSync(path); } catch (err) {
+    // No list is an empty one only when nothing is there: neither the file nor its directory is a link that leads nowhere.
+    const gone = (p) => lstatSync(p, { throwIfNoEntry: false }) === undefined;
+    if (err?.code === 'ENOENT' && gone(path) && (gone(dir) || statSync(dir, { throwIfNoEntry: false }) !== undefined)) return [];
+    throw unreadable();
   }
-  return raw.split('\n').map((line) => line.trim()).filter((line) => line !== '');
+  let text;
+  try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { throw unreadable(); }
+  if (text.includes('\u0000')) throw unreadable(); // UTF-16 with no byte order mark reads as UTF-8 with NUL characters
+  return text.split(/\r\n|\r|\n/).map((line) => line.trim()).filter((line) => line !== '');
 }
 
 // The text to judge for `session` ({ sessionId, file }): its kept render when there is one, else the render of its
