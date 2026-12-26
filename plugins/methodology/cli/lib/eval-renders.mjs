@@ -50,7 +50,8 @@ function readKept(path) {
 }
 
 // The names to replace in what a model reads: <evals>/review/names.txt, one whole name per line ("Ana Ruiz"), written by the
-// owner as UTF-8 text with any line ending. No file means no names. A list that is there and cannot be read (a link that
+// owner as UTF-8 text with any line ending (also a vertical tab, a form feed and the Unicode line separators, so two names
+// are never read as one). No file means no names. A list that is there and cannot be read (a link that
 // leads nowhere, the review directory too, or a file that is not UTF-8 text) throws, so no text is read with its names in
 // it; the names are private and never printed.
 export function personalNames(evals) {
@@ -67,7 +68,7 @@ export function personalNames(evals) {
   let text;
   try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { throw unreadable(); }
   if (text.includes('\u0000')) throw unreadable(); // UTF-16 with no byte order mark reads as UTF-8 with NUL characters
-  return text.split(/\r\n|\r|\n/).map((line) => line.trim()).filter((line) => line !== '');
+  return text.split(/[\r\n\v\f\u0085\u2028\u2029]+/).map((line) => line.trim()).filter((line) => line !== '');
 }
 
 // The text to judge for `session` ({ sessionId, file }): its kept render when there is one, else the render of its

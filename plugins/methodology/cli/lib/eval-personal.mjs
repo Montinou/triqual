@@ -28,23 +28,35 @@ const DOMAIN = /^[\p{L}\p{M}\p{N}._-]+\.\p{L}[\p{L}\p{M}]+(?![\p{L}\p{M}])/u;
 const RESERVED = /(?:^|\.)(?:example\.(?:com|org|net)|test|example|invalid|localhost)$/;
 const DOMAINS = ['example.com', 'example.org', 'example.net'];
 // Digits are read as a phone only with a sign of one: a leading `+`, an area code in parentheses or a dash between two
-// groups. So ports, sizes, sums, dates, versions and most ids stay. A number that goes on after a point (1 234 567.89) is
+// groups. So ports, sizes, sums, versions and most ids stay. A number that goes on after a point (1 234 567.89) is
 // no phone; the point that ends a sentence is none of the number.
-const SPACE = String.raw` \u00a0\u202f`; // a space, also the two that do not break
-const DASH = String.raw`\-\u2010-\u2013`; // a dash, also the hyphens and the en dash
+const SPACE = String.raw`\p{Zs}`; // a space of a line, of any width, also the ones that do not break (a tab is none)
+const DASH = String.raw`\p{Pd}\u2212`; // a dash of any length, also the hyphens and the minus sign
 // Between two digits: up to three of the marks, or up to two and a point before a group of two to four digits (so a
 // decimal is no phone).
 const gap = (marks) => String.raw`(?:[${marks}]{0,3}|[${marks}]{0,2}\.(?=\d{2,4}(?!\d)))`;
-const ISO_DATE = String.raw`\d{4}-\d{2}-\d{2}(?!\d)`;
-const PHONE = new RegExp([
-  // + and 8 to 15 digits; not a date written year first and not four dotted groups of up to three digits (a machine
-  // address), which an added line of a diff can start with.
-  String.raw`(?<![\w+])\+(?!${ISO_DATE}|\d{1,3}(?:\.\d{1,3}){3}(?![.\d]))\d(?:${gap(`${SPACE}${DASH}()`)}\d){7,14}(?!\w|\.\d)`,
-  // No +: an area code in parentheses and 6 to 10 digits after it.
-  String.raw`(?<![\w.-])(?:\d{1,3}[${SPACE}${DASH}]?)?\(\d{2,5}\)(?![${SPACE}]?${ISO_DATE})(?:${gap(`${SPACE}${DASH}`)}\d){6,10}(?!\w|\.\d)`,
+// A date written year first, with a month and a day that exist.
+const DATE = String.raw`\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?!\d)`;
+// A machine address: four dotted groups, each 255 or less.
+const OCTET = String.raw`(?:25[0-5]|2[0-4]\d|[01]?\d?\d)`;
+const MACHINE = String.raw`${OCTET}(?:\.${OCTET}){3}(?!\d|\.\d)`;
+// Where a number can start: after no word character. A sign of a line of a diff may stand before it: one `+` before a
+// number with a `+`, one `-` before a number without, when that sign follows no word character and no other sign (so a sum,
+// `i++` and the middle of an id are no start). A point before a number without a `+` is the middle of a larger number.
+const AFTER_PLUS = String.raw`(?<!\w|[\w+]\+)`;
+const AFTER_DASH = String.raw`(?<![\w.]|[\w.-]-)`;
+const PHONES = [
+  // + and 8 digits or more. Every group joined to them by those marks goes with them, so no piece of a second number on
+  // the line is left. Not a date, not a machine address and not a first run of 16 digits or more (no phone is that
+  // long), which an added line of a diff can start with.
+  String.raw`${AFTER_PLUS}\+(?!${DATE}|${MACHINE}|\d{16})\d(?:${gap(`${SPACE}${DASH}()`)}\d){7,}(?!\w|\.\d)`,
+  // No +: an area code in parentheses and 6 digits or more after it, with every group joined to them.
+  String.raw`${AFTER_DASH}(?:\d{1,3}[${SPACE}${DASH}]?)?\(\d{2,5}\)(?![${SPACE}]?${DATE})(?:${gap(`${SPACE}${DASH}`)}\d){6,}(?!\w|\.\d)`,
   // No +: three groups (or four, the first of up to three digits) with a dash among them.
-  String.raw`(?<![\w.-])(?:\d{1,3}[${SPACE}${DASH}]?)?(?:\d{2,4}[${DASH}]\d{3,4}[${SPACE}${DASH}]|\d{2,4}[${SPACE}]\d{3,4}[${DASH}])\d{3,4}(?![${DASH}]?\w|\.\d)`,
-].join('|'), 'g');
+  String.raw`${AFTER_DASH}(?:\d{1,3}[${SPACE}${DASH}]?)?(?:\d{2,4}[${DASH}]\d{3,4}[${SPACE}${DASH}]|\d{2,4}[${SPACE}]\d{3,4}[${DASH}])\d{3,4}(?![${DASH}]?\w|\.\d)`,
+].join('|');
+const PHONE = new RegExp(PHONES, 'gu');
+const WHOLE_PHONE = new RegExp(`^(?:${PHONES})$`, 'u');
 
 // A run with an address in it: everything up to the end of its last domain becomes one made-up address,
 // given.surname<two digits> at example.<com|org|net>, picked by what it replaces in lowercase and written with the
@@ -76,12 +88,19 @@ function fakeAddress(run, pools) {
   return `${given}.${surname}${10 + (h[4] % 90)}${last.separator}${DOMAINS[h[5] % DOMAINS.length]}${run.slice(last.end)}`;
 }
 
-// The same shape with other digits, picked by the shape alone: every number of one shape becomes the same number, which is
-// what makes the result stay as it is when it is read again.
+// The same shape with other digits, picked by the shape alone: every number of one shape becomes the same number. A made-up
+// number is one that the next read finds whole again: never one that starts as a date or as a machine address, which
+// would be left there while a piece after it is replaced once more. That is what makes the result stay as it is when it is
+// read again.
+const TURNS = 16;
 function fakePhone(number) {
-  const h = digest('phone', number.replace(/\d/g, 'd'));
-  let i = 0;
-  return number.replace(/\d/g, () => { const byte = h[i % h.length]; i += 1; return String(i === 1 ? 1 + (byte % 9) : byte % 10); });
+  const shape = number.replace(/\d/g, 'd');
+  for (let turn = 0; ; turn += 1) {
+    const h = digest('phone', turn === 0 ? shape : `${shape}#${turn}`);
+    let i = 0;
+    const made = number.replace(/\d/g, () => { const byte = h[i % h.length]; i += 1; return String(i === 1 ? 1 + (byte % 9) : byte % 10); });
+    if (turn === TURNS || WHOLE_PHONE.test(made)) return made;
+  }
 }
 
 const ASCII = /^[\x00-\x7f]*$/;

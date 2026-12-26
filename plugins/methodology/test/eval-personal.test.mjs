@@ -98,7 +98,9 @@ test('applying it twice changes nothing more', () => {
     'alice@realm@example.not-a-mailbox.dev', 'a@b@c@d@example.not-a-mailbox.dev', 'who%40example.not-a-mailbox.dev', '+15555550100', '+1.555.555.0100',
     '(011)5555-0101', '+1 (555) 555-0100', '1-800-555-0100', '54 911 5555-0100',
     '+1 (555) 555.0100', '(555) 5550100', '(02) 55 55 01 00', '+33\u00a05\u00a055\u00a055\u00a001\u00a000', '555\u2011123\u20114567', 'who%2540example.not-a-mailbox.dev',
-    'who@mail_srv.example.not-a-mailbox.dev', 'who@example.Go\u0301mez'];
+    'who@mail_srv.example.not-a-mailbox.dev', 'who@example.Go\u0301mez',
+    '+34.555.550.100', '+3355-55-01-00', '(011) 4555-01-00', '++15555550100', '-555-555-0100', '-(555) 555-0100', '+1 555-555-0100 - 555-555-0102',
+    '+1\u2009555\u2009555\u20090100', '+1\u2014555\u2014555\u20140100', '555\u2212123\u22124567'];
   for (const text of odd) {
     const first = replacePersonal(text, NAMES);
     assert.notEqual(first, text, text);
@@ -115,6 +117,8 @@ test('replacePersonal stays linear on adversarial input', () => {
     `${'a'.repeat(64)}@`.repeat(4600), `x@${'a-'.repeat(150_000)}`,
     '+1 '.repeat(100_000), '(11) '.repeat(60_000), '(555) 5.'.repeat(37_500), '+1\u00a0'.repeat(100_000), '+1.22'.repeat(60_000), '\u20111'.repeat(150_000),
     `(123)${' 1'.repeat(150_000)}`, `+${'12 '.repeat(100_000)}`, '+2026-12-25'.repeat(27_000), '%2540'.repeat(60_000), 'a%2540'.repeat(50_000), `a@${'_a'.repeat(150_000)}`,
+    '-(555) 555-0100 '.repeat(18_000), '++15555550100 '.repeat(21_000), `+1${' (22)'.repeat(60_000)}x`, '(42) 4555-01-00 '.repeat(18_000), `+${'12\u3000'.repeat(100_000)}x`,
+    '+34.555.550.100 '.repeat(20_000), '+192.168.100.200 '.repeat(20_000), `+${'1'.repeat(300_000)}`, `-${'12-'.repeat(100_000)}`,
     `a@example.c${'\u0301'.repeat(300_000)}`, `a@${'.b\u0301'.repeat(100_000)}`, '+@example.bb'.repeat(25_000), `${'+'.repeat(300_000)}@example.bb`,
   ];
   for (const s of inputs) replacePersonal(s, NAMES);
@@ -132,13 +136,17 @@ test('in an excerpt, a lone capitalised word of a listed name is replaced; in a 
 });
 
 // Each shape that is read as a phone: a leading +, an area code in parentheses, or a dash between its groups. Between the
-// digits: spaces (also ones that do not break, written here as escapes), dashes (also a hyphen and an en dash), parentheses
-// after a +, and a point before a group of two to four digits.
+// digits: spaces of any width (also ones that do not break, written here as escapes), dashes of any length and the minus
+// sign, parentheses after a +, and a point before a group of two to four digits. After a +, dotted groups of three digits
+// and groups that only look like a date are phones too: one group above 255, a month or a day that does not exist.
 const PHONES = ['+15555550100', '+5491155550100', '+34 555 55 01 00', '+1.555.555.0100', '+33 5 55 55 01 00', '+54 911 5555-0100', '+1 (555) 555-0100',
   '(011)5555-0101', '(011) 5555-0101', '555-123-4567', '11 5555-0100', '54 911 5555-0100', '1-800-555-0100',
   '+1 555.555.0100', '+1 (555) 555.0100', '+1-555.555.0100', '+44.20.5555.0100', '+54 9 11 5555-0100', '+1 (555) - 555 - 0100', '(555) 555.0100', '(555) 5550100',
   '(11) 95555-0100', '(02) 55 55 01 00', '(011) 15 5555-0100', '1 (555) 555-0100', '+33\u00a05\u00a055\u00a055\u00a001\u00a000', '+33\u202f5\u202f55\u202f55\u202f01\u202f00',
-  '+1\u2011555\u2011555\u20110100', '555\u2011123\u20114567', '555\u2013123\u20134567', '(011)\u00a05555\u20110101'];
+  '+1\u2011555\u2011555\u20110100', '555\u2011123\u20114567', '555\u2013123\u20134567', '(011)\u00a05555\u20110101',
+  '+34.555.550.100', '+52.555.555.010', '+351.555.010.055', '+1.555.555.010', '+3355-55-01-00', '+5411-55-55-01-00', '+5255-55-55-0100', '(011) 4555-01-00',
+  '+1\u2009555\u2009555\u20090100', '+1\u2007555\u2007555\u20070100', '+1\u3000555\u3000555\u30000100', '+1\u2014555\u2014555\u20140100', '+1\u2212555\u2212555\u22120100',
+  '555\u2212123\u22124567', '555\u2014123\u20144567', '(011)\u20095555\u20140101', '+1 555 555 0100 555 0102 555 0104 555 0106'];
 const shape = (value) => value.replace(/\d/g, 'd');
 
 test('a number with a sign of being a phone keeps its shape and loses its digits', () => {
@@ -151,21 +159,75 @@ test('a number with a sign of being a phone keeps its shape and loses its digits
   assert.ok(!replacePersonal('call +54 9 11 5555-0100.').includes('5555-0100'));
 });
 
+// Two numbers on one line. Each pair is the same line with other digits everywhere: a made-up number depends on the shape
+// alone, so both lines give the same result only when no digit of either number is left.
+const TWO = [['+1 555-555-0100 - 555-555-0102', '+2 444-444-9211 - 444-444-9213'], ['(555) 555-0100 - 555-555-0102', '(444) 444-9211 - 444-444-9213'],
+  ['+1 (555) 555-0100  (555) 555-0102', '+2 (444) 444-9211  (444) 444-9213'], ['+54 11 5555-0100 - 11 5555-0102', '+43 22 4444-9211 - 22 4444-9213'],
+  ['+1 555-555-0100 555-555-0102', '+2 444-444-9211 444-444-9213'], ['call +1 555-555-0100, +1 555-555-0102.', 'call +2 444-444-9211, +2 444-444-9213.'],
+  ['+1 555-555-0100 / 555-555-0102', '+2 444-444-9211 / 444-444-9213'], ['(555) 555-0100\n(555) 555-0102', '(444) 444-9211\n(444) 444-9213']];
+
+test('of two numbers on one line no digit is left: every group joined to a number with a sign goes with it', () => {
+  for (const [line, other] of TWO) {
+    const out = replacePersonal(line);
+    assert.notEqual(out, line, line);
+    assert.equal(shape(out), shape(line), line);
+    assert.equal(replacePersonal(other), out, line);
+  }
+});
+
+test('a number that starts an added or a removed line of a diff is replaced, and the sign of the line stays', () => {
+  for (const [line, other] of [['++1 555 555 0100', '++2 444 444 9211'], ['++15555550100', '++24444449211'], ['-555-555-0100', '-444-444-9211'], ['-(555) 555-0100', '-(444) 444-9211'],
+    ['-11 5555-0100', '-22 4444-9211'], ['@@ -1,2 +1,2 @@\n-555-123-4567\n+555-123-4568\n', '@@ -1,2 +1,2 @@\n-444-012-3456\n+444-012-3457\n']]) {
+    const out = replacePersonal(line);
+    assert.notEqual(out, line, line);
+    assert.equal(shape(out), shape(line), line);
+    assert.equal(replacePersonal(other), out, line);
+  }
+  // No start of a number: a sign after a word character or after another sign (a sum, an increment, the middle of an id).
+  for (const value of ['x++15555550100', '+++1 555 555 0100', 'i++ 15555550100', '1+15555550100', 'a-555-555-0100', '--555-555-0100', 'id.-555-555-0100', 'a-(555) 555-0100',
+    '-2026-12-25', '-1234-5678-9012-3456', '-550e8400-1234-4567-8901-abcdefabcdef', '@@ -1200,6 +1200,8 @@', '-v1.22.5', '-192.168.100.200']) {
+    assert.equal(replacePersonal(value), value, value);
+  }
+});
+
+test('a made-up number never starts as a date or as a machine address, so a second read finds it whole and leaves it', () => {
+  const date = /^\+\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?!\d)/;
+  const octet = '(?:25[0-5]|2[0-4]\\d|[01]?\\d?\\d)';
+  const machine = new RegExp(`^\\+${octet}(?:\\.${octet}){3}(?!\\d|\\.\\d)`);
+  // For the shape of each of these the first number that the hash picks is such a start (a date, a machine address), which
+  // the next read would leave while it replaces the piece after it. Another number is picked. Each pair is the same line
+  // with other digits everywhere: the same result for both says that no digit of the line is left.
+  for (const [value, other] of [['+3355-55-01-00 11 5555-0100', '+4466-66-12-11 22 6666-1211'], ['+55.55.555.555 555-555-0100', '+66.66.666.666 666-666-1211'],
+    ['+55.55.555.555  (555) 555-0100', '+66.66.666.666  (666) 666-1211']]) {
+    const once = replacePersonal(value);
+    assert.notEqual(once, value, value);
+    assert.equal(shape(once), shape(value), value);
+    assert.ok(!date.test(once) && !machine.test(once), value);
+    assert.equal(replacePersonal(other), once, value);
+    assert.equal(replacePersonal(once), once, value);
+  }
+});
+
 test('digit groups with no sign of a phone stay: ids, ports, sizes, dates, versions, addresses of machines, counts', () => {
   for (const value of ['550e8400-1234-4567-8901-abcdefabcdef', 'CVE-2026-1234-5678', '1234-5678-9012-3456', 'port 8080 8081 8082', 'sizes 100 200 300 400',
     'size 1024 2048 4096', '2026-12-25', '2026-12-25 10:30:00', 'v1.22.5', '192.168.100.200', '1 234 567.89', 'id 1234567890123', '+1.2345678e10',
     '+3.14159265', 'x+15555550100', '2024-2025', 'lines 1200-1350', '5555-0100', '@@ -1,5 +1,7 @@', 'tests 117, pass 117, fail 0',
     // What an added line of a diff can start with, and a number in parentheses before a date or after a name.
     '+1.22.50', '+10.15.20', '+192.168.100.200', '+2026-12-25', '+2026-12-25 release', '+12/25/2026', '+0.125', '+1.5 2.5 3.5 4.5', '+100 files',
-    '(42) 2026-12-25', 'f(10) 2000 3000', 'step (3) 1024 2048', '2026-12-25T10:30:00+02:00', '2024\u20132025', 'lines 1200\u20131350']) {
+    '(42) 2026-12-25', 'f(10) 2000 3000', 'step (3) 1024 2048', '2026-12-25T10:30:00+02:00', '2024\u20132025', 'lines 1200\u20131350',
+    // The same at the end of a sentence, a machine address of two-digit groups, and a run of digits too long for a phone.
+    '+192.168.100.200.', '+2026-12-25.', '+10.15.20.30', '+255.255.255.255 up', '+1234567890123456', '+1234567890123456 bytes', '(42) 2026-12-25.']) {
     assert.equal(replacePersonal(value), value, value);
   }
 });
 
 test('the limits the README names hold: what is not read as a phone, and what is read as one though it is none', () => {
   for (const value of ['555 555 0100', '11 5555 0100', '555.555.0100', '5555550100', 'phone_555-123-4567', '06-12-34-56-78', '555-55-01-00',
-    '+49 555/5555-0100', '+54.9.11.5555.0100', '+1.5555550100']) assert.equal(replacePersonal(value), value, value);
-  for (const value of ['+1234567890 rows', '+10 20 30 40 50', '+10.25 20.50 30.75', '(2019) 123 456 789', 'lines 1200-1350 2400', 'order 123-456-789']) {
+    '+49 555/5555-0100', '+54.9.11.5555.0100', '+1.5555550100',
+    'tel.(555) 555-0100', '+ 1 555 555 0100', '+(1) 555 555 0100', '+1\t555\t555\t0100', '( 555 ) 555-0100', '555 - 555 - 0100', '555-555-0100-555-555-0102',
+    '+44.20.55.55', '+2012-10-15', 'tel-555-123-4567', 'fax+15555550100', '--555-123-4567']) assert.equal(replacePersonal(value), value, value);
+  for (const value of ['+1234567890 rows', '+10 20 30 40 50', '+10.25 20.50 30.75', '(2019) 123 456 789', 'lines 1200-1350 2400', 'order 123-456-789',
+    '+2026-13-45', '+2026-00-10', '+999.168.100.200', '(2019) 2026-13-45', '+1 555-555-0100 - 3 items']) {
     const out = replacePersonal(value);
     assert.notEqual(out, value, value);
     assert.equal(shape(out), shape(value), value);
@@ -175,6 +237,18 @@ test('the limits the README names hold: what is not read as a phone, and what is
 const MADE = '[a-z]+\\.[a-z]+\\d\\d';
 const DOMAIN = 'example\\.(?:com|org|net)';
 const made = (before, after, at = '@') => new RegExp(`^${before}${MADE}${at}${DOMAIN}${after}$`);
+
+test('of what a cut went through, the pieces the README names stay and the whole words of a name are replaced', () => {
+  // A reference quote and a note are cut to a length: the cut can go through a name, an address or a phone.
+  const cut = replacePersonal('then asked Zelmira Quint', NAMES, { excerpt: true });
+  assert.match(cut, /^then asked \p{Lu}\p{L}+ Quint$/u, 'the cut word stays');
+  assert.ok(!cut.includes('Zelmira'), 'the whole word is replaced');
+  for (const piece of ['mail zelmira.quint', 'mail zelmira.q@exam', 'mail zelmira.q@example.n', 'call +54 911 5', 'call (011) 5555-0', 'call 11 5555-01']) {
+    assert.equal(replacePersonal(piece, NAMES, { excerpt: true }), piece, piece);
+  }
+  // Cut after two letters of the host's suffix, an address is still found; with 8 digits left, so is a number with a +.
+  for (const piece of ['mail zelmira.q@example.no', 'call +54 911 555']) assert.notEqual(replacePersonal(piece, NAMES, { excerpt: true }), piece, piece);
+});
 
 test('an address is replaced whole: with accents, with %40, with more than one @', () => {
   assert.match(replacePersonal('write zélmira.q@example.not-a-mailbox.dev now'), made('write ', ' now'));

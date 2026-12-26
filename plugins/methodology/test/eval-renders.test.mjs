@@ -290,6 +290,17 @@ test('the names list is read with any line ending and with a byte order mark', (
   } finally { rmSync(f.base, { recursive: true, force: true }); }
 });
 
+test('the names list is read with the other line separators too, so two names are never one entry', () => {
+  const f = fixture([]);
+  try {
+    // A line separator, a paragraph separator, a next line, a vertical tab and a form feed.
+    for (const mark of ['\u2028', '\u2029', '\u0085', '\v', '\f']) {
+      listNames(f.evals, `Zelmira Quintanar${mark}Odalys Berrocal${mark}`);
+      assert.deepEqual(personalNames(f.evals), ['Zelmira Quintanar', 'Odalys Berrocal'], `U+${mark.codePointAt(0).toString(16)}`);
+    }
+  } finally { rmSync(f.base, { recursive: true, force: true }); }
+});
+
 test('a names list that is a link to a missing file stops the read too', () => {
   const f = fixture([{ id: 's1', text: 'invented task' }]);
   try {
