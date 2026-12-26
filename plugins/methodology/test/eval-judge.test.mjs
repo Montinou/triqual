@@ -4,7 +4,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { main } from '../cli/eval-judge.mjs';
-import { loadJudgePrompt, judgeSession, redactSecrets, renderForJudge } from '../cli/lib/eval-judge.mjs';
+import { RENDER_CAP, loadJudgePrompt, judgeSession, redactSecrets, renderForJudge } from '../cli/lib/eval-judge.mjs';
 import { keepRenders } from '../cli/lib/eval-renders.mjs';
 import { readJsonl } from '../cli/lib/eval-store.mjs';
 
@@ -576,6 +576,22 @@ test('the dispatcher lists judge', async () => {
   assert.equal(await dispatch([], { stdout: { write: (s) => { out += s; } }, stderr: { write: () => {} } }), 0);
   assert.match(out, /^ {2}judge /m);
   rmSync(tmp(), { recursive: true, force: true });
+});
+
+test('renderForJudge replaces personal data before the cap: an address, a phone-like number and a listed name', () => {
+  const dir = tmp();
+  const f = join(dir, 's.jsonl');
+  const filler = 'x'.repeat(RENDER_CAP);
+  writeTranscript(f, [
+    JSON.stringify({ type: 'user', message: { role: 'user', content: `mail invented.person@example.not-a-mailbox.dev, ring 011 5555-0100, ask Zelmira Quintanar ${filler} Zelmira agreed` } }),
+  ]);
+  const plain = renderForJudge(f);
+  assert.equal(plain.length, RENDER_CAP);
+  assert.match(plain, /^USER: mail [a-z]+\.[a-z]+\d\d@example\.(?:com|org|net), ring \d{3} \d{4}-\d{4}, ask Zelmira Quintanar x+ Zelmira agreed$/);
+  const named = renderForJudge(f, ['Zelmira Quintanar']);
+  assert.match(named, /, ask ([A-Z][a-z]+) [A-Z][a-z]+ x+ \1 agreed$/, 'the word past the cut is replaced too: the names are replaced before the cap');
+  assert.ok(!/zelmira|quintanar/i.test(named));
+  rmSync(dir, { recursive: true, force: true });
 });
 
 test('redactSecrets stays linear on adversarial input', () => {

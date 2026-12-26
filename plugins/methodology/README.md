@@ -476,6 +476,19 @@ kept text in place of the transcript. A session whose transcript changed within 
 directory drops the kept text; the next round keeps again what is still readable. A session with nothing to judge (no
 user or assistant text) is skipped by those commands, not counted as an error, and reported as `empty`.
 
+Before a render reaches a model its credentials are redacted and its personal data is replaced by made-up values: an email
+address by `given.surname<nn>@example.<com|org|net>` (the same address always by the same one; an address at a reserved
+domain and a `git@host:path` remote stay), a phone-like number by one of the same shape, and each name listed in
+`<evals>/review/names.txt` by a made-up name, however it is joined, cased, accented or ordered (`Ana Ruiz`, `ana-ruiz`,
+`ANA_RUIZ`, `anaRuiz`, `Ruiz, Ana`). In a text where a listed name stands whole, each word of every listed name that starts
+with a capital is replaced too. `names.txt` holds one whole name per line; you write it, no command prints it, and without
+it no name is replaced. A line of one word is replaced wherever that word stands, in any case, so list a single word only
+when it is no ordinary word. The same text always gives the same result. The replacement is also applied when a kept render is
+read, so a render kept by an earlier version is cleaned without being rewritten. It works by pattern, so it does not catch
+a name that is not listed, a word of a listed name in a text where no listed name stands whole, or a lowercase word of a
+name; and a file name with an `@` before its extension, as images made for double-density screens have, is read as an
+address.
+
 The commands (none of them prints transcript text; output is counts, ids and paths):
 
 | Command | What it does |
@@ -500,6 +513,7 @@ What the loop keeps under `<evals>`:
 |---|---|
 | `review/reference.jsonl` | The model's proposed label and categories for each sampled session. |
 | `review/renders/<sessionId>.txt` | The redacted render of each sampled session, kept so the session can be judged after its transcript is deleted. |
+| `review/names.txt` | Optional, written by you: the whole names, one per line, that are replaced by made-up ones in what a model reads. |
 | `rulings.jsonl` | The referee's rulings and the owner's rulings (`review serve --rule`, `source: owner`); a row is never changed. |
 | `role-models.jsonl` | The model ids, without effort, that `eval report` saw in the subagents of a reviewed task's assignment, in the experiment's role. `eval report` writes them and reads them back, so they outlive the transcripts. |
 | `matrix/results.jsonl`, `matrix/errors.jsonl`, `matrix/transcripts/`, `matrix/test-output/` | The model x effort matrix: graded runs, the runs that did not grade, one transcript per unit and what its hidden tests printed (see [the model and effort matrix](#the-model-and-effort-matrix)). |

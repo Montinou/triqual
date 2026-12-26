@@ -1,10 +1,12 @@
 // The session judges of the evals: the judge prompt files (a pinned model and effort), the redaction of what a judge may read,
 // the transcript rendering and one judge call. No secret reaches a judge: the rendered text passes through
-// redactSecrets before the cap. node: built-ins only.
+// redactSecrets before the cap, and then through replacePersonal (lib/eval-personal.mjs), which replaces email addresses,
+// phone-like numbers and listed names by made-up values. node: built-ins only.
 import { spawn as nodeSpawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { isLimit } from './eval-auth.mjs';
+import { replacePersonal } from './eval-personal.mjs';
 
 // Thrown for a judge prompt file that breaks the contract. The message names the field, never a value.
 export class JudgePromptError extends Error {
@@ -72,9 +74,10 @@ const textOf = (content) => (typeof content === 'string' ? content
   : Array.isArray(content) ? content.filter((b) => b?.type === 'text' && typeof b.text === 'string').map((b) => b.text).join('\n') : '');
 
 // The user and assistant text of a transcript, the names of the tools called and the error flag of tool results (never
-// a tool's input or output), redacted, then capped at RENDER_CAP keeping the first and last half. An unreadable file renders
-// empty; judgeSession treats an empty render as an error.
-export function renderForJudge(file) {
+// a tool's input or output), redacted, its personal data replaced by made-up values (`names` is the list of names to
+// replace), then capped at RENDER_CAP keeping the first and last half. An unreadable file renders empty; judgeSession treats
+// an empty render as an error.
+export function renderForJudge(file, names = []) {
   let raw = '';
   try { raw = readFileSync(file, 'utf8'); } catch { /* an unreadable transcript renders empty */ }
   const parts = [];
@@ -94,7 +97,7 @@ export function renderForJudge(file) {
       if (Array.isArray(content)) for (const b of content) if (b?.type === 'tool_use' && typeof b.name === 'string') parts.push(`[tool: ${b.name}]`);
     }
   }
-  const { text } = redactSecrets(parts.join('\n'));
+  const text = replacePersonal(redactSecrets(parts.join('\n')).text, names);
   return text.length > RENDER_CAP ? text.slice(0, KEEP) + text.slice(-KEEP) : text;
 }
 
