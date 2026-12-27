@@ -95,6 +95,7 @@ if (mode === 'child-then-hang') {
 else if (mode === 'max-tokens') { original(); result({ stop_reason: 'max_tokens' }); }
 else if (mode === 'no-usage') { original(); result({ modelUsage: undefined }); }
 else if (mode === 'nothing') result();
+else if (mode === 'blocked') result({ result: 'BLOCKED: the file is missing' });
 else { original(); result(); }
 `;
 
@@ -248,7 +249,7 @@ test('2 models x 2 efforts x 2 cases write 8 rows and 8 transcripts, and a rerun
   assert.ok(!Number.isNaN(Date.parse(at)));
   assert.deepEqual(row, {
     v: 1, role: 'tdd-implementer', roleHash: roleHash(ROLE_TEXT), pluginVersion: '7.7.7', claudeVersion: '9.9.9 (Claude Code)',
-    model: S, modelsSeen: [S], effort: 'low', case: 'case-a', run: 1, account: 'pro', outcome: 'pass',
+    model: S, modelsSeen: [S], effort: 'low', case: 'case-a', run: 1, account: 'pro', outcome: 'pass', status: null, fair: true,
     usage: { input_tokens: 10, output_tokens: 5 }, usd: 0.5, seconds: 1.5, turns: 3, attempts: 1,
   });
   assert.equal(readErrors(f.evals).length, 0);
@@ -767,4 +768,19 @@ test('the credential is never in clear in the test output of a runner that is ki
   const text = readFileSync(kept, 'utf8');
   assert.doesNotMatch(text, /tok-pro/);
   assert.match(text, /^printed \[credential removed\]$/m);
+});
+
+test('a graded row carries how the arm ended and the label its case had; an error row carries neither', async () => {
+  plan({ byCase: { 'case-a': 'blocked', 'case-b': 'hang', 'case-e': 'other-model' } });
+  addCase('case-c', { fair: undefined });
+  addCase('case-d', { fair: false });
+  addCase('case-e');
+  const r = await run({ models: S, efforts: 'low', cases: 'case-a,case-b,case-c,case-d,case-e' }, { timeoutSeconds: 2 });
+  assert.equal(r.code, 0, r.out);
+  const rows = readResults(f.evals).sort((a, b) => a.case.localeCompare(b.case));
+  assert.deepEqual(rows.map((x) => [x.case, x.status, x.fair]), [
+    ['case-a', 'BLOCKED', true], ['case-b', null, true], ['case-c', null, null], ['case-d', null, false],
+  ]);
+  const [failed] = readErrors(f.evals);
+  assert.deepEqual(['status' in failed, 'fair' in failed], [false, false]);
 });

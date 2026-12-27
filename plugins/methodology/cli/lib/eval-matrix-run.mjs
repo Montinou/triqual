@@ -27,7 +27,7 @@ import { mainCheckout } from './eval-matrix-git.mjs';
 import { gradeRun, gradingEnv } from './eval-matrix-grade.mjs';
 import { gitEnv, loadReplayRepos, replayReposPath, runSetup, sourceRepo } from './eval-matrix-repos.mjs';
 import {
-  appendError, appendResult, doneKeys, parseStream, roleHash, testOutputPath, transcriptPath, unitKey,
+  appendError, appendResult, doneKeys, finalStatus, parseStream, roleHash, testOutputPath, transcriptPath, unitKey,
 } from './eval-matrix-results.mjs';
 import {
   agentEnv, installDirs, sandboxAvailable, sandboxProfile, sandboxed, unitDirs,
@@ -407,7 +407,7 @@ export async function runMatrix({
     }
   };
 
-  // One start of a unit on one credential entry: { limit } or { outcome | class, modelsSeen, usage, usd, seconds, turns }.
+  // One start of a unit on one credential entry: { limit } or { outcome | class, modelsSeen, usage, usd, seconds, turns, resultText }.
   async function startUnit({ kase, id }, entry, box) {
     const none = { modelsSeen: [], usage: null, usd: null, seconds: null, turns: null };
     const { unit, profileFile } = box;
@@ -458,6 +458,7 @@ export async function runMatrix({
       usd: result.total_cost_usd ?? null,
       seconds: typeof result.duration_ms === 'number' ? result.duration_ms / 1000 : null,
       turns: result.num_turns ?? null,
+      resultText: result.result ?? null,
     };
     const stop = result.stop_reason;
     if (result.is_error === true && stop !== 'max_tokens' && stop !== 'refusal') return { ...figures, class: 'serving' };
@@ -511,11 +512,14 @@ export async function runMatrix({
       }
     };
     const { result, entry } = await chained.run({ attempt });
-    const { outcome, class: errorClass, modelsSeen, usage: used, usd, seconds, turns } = result;
+    const { outcome, class: errorClass, modelsSeen, usage: used, usd, seconds, turns, resultText } = result;
     const row = {
       v: 1, at: new Date().toISOString(), role, roleHash: hash, pluginVersion, claudeVersion, model: job.id.model, modelsSeen,
       effort: job.id.effort, case: job.id.case, run: job.id.run, account: entry.name,
-      ...(errorClass ? { class: errorClass } : { outcome }), usage: used, usd, seconds, turns, attempts,
+      ...(errorClass ? { class: errorClass } : {
+        outcome, status: finalStatus(resultText), fair: typeof job.kase.fair === 'boolean' ? job.kase.fair : null,
+      }),
+      usage: used, usd, seconds, turns, attempts,
     };
     record(errorClass ? appendError : appendResult, row);
     tally(errorClass ? summary.errors : summary.results, errorClass ?? outcome);
