@@ -1,10 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { renderForJudge } from '../cli/lib/eval-judge.mjs';
-import { QUIET_MS, keepRenders, renderPath, sessionRender, transcriptQuiet, transcriptReadable } from '../cli/lib/eval-renders.mjs';
+import { QUIET_MS, keepRenders, personalNames, renderPath, sessionRender, transcriptQuiet, transcriptReadable } from '../cli/lib/eval-renders.mjs';
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'cm-evrender-'));
 const mode = (f) => statSync(f).mode & 0o777;
@@ -221,5 +221,128 @@ test('transcriptReadable tells a readable file from an absent one, a directory a
     assert.equal(transcriptReadable(join(f.root, 'absent.jsonl')), false);
     assert.equal(transcriptReadable(f.root), false);
     assert.equal(transcriptReadable(null), false);
+  } finally { rmSync(f.base, { recursive: true, force: true }); }
+});
+
+// ---- personal data ----
+
+// Invented values: an address at a domain that names itself as no mailbox, a phone-like number and a made-up name.
+const PERSONAL = 'mail invented.person@example.not-a-mailbox.dev or ring 011 5555-0100 about Zelmira Quintanar; Zelmira agreed';
+const CLEAN = /^USER: mail [a-z]+\.[a-z]+\d\d@example\.(?:com|org|net) or ring \d{3} \d{4}-\d{4} about [A-Z][a-z]+ [A-Z][a-z]+; [A-Z][a-z]+ agreed\nASSISTANT: invented reply$/;
+const LEFT = /not-a-mailbox|5555|zelmira|quintanar/i;
+const listNames = (evals, text) => { mkdirSync(join(evals, 'review'), { recursive: true }); writeFileSync(join(evals, 'review', 'names.txt'), text); };
+
+test('personalNames reads <evals>/review/names.txt, one name per line, and is empty without the file', () => {
+  const f = fixture([]);
+  try {
+    assert.deepEqual(personalNames(f.evals), []);
+    listNames(f.evals, '  Zelmira Quintanar \n\nOdalys Berrocal\r\n');
+    assert.deepEqual(personalNames(f.evals), ['Zelmira Quintanar', 'Odalys Berrocal']);
+  } finally { rmSync(f.base, { recursive: true, force: true }); }
+});
+
+test('a names list that is there and cannot be read stops the read, and the message holds no name', () => {
+  const f = fixture([{ id: 's1', text: 'invented task' }]);
+  try {
+    mkdirSync(join(f.evals, 'review', 'names.txt'), { recursive: true });
+    assert.throws(() => personalNames(f.evals), /^Error: renders: the names list cannot be read$/);
+    assert.throws(() => sessionRender(f.evals, f.sessions[0]), /the names list cannot be read/);
+    assert.throws(() => keep(f), /the names list cannot be read/);
+  } finally { rmSync(f.base, { recursive: true, force: true }); }
+});
+
+test('a review directory that is a link to nowhere stops the read; a link to a directory with no list gives no names', () => {
+  const f = fixture([{ id: 's1', text: 'invented task' }]);
+  try {
+    mkdirSync(f.evals, { recursive: true });
+    symlinkSync(join(f.base, 'no-such-directory'), join(f.evals, 'review'));
+    assert.throws(() => personalNames(f.evals), /^Error: renders: the names list cannot be read$/);
+    assert.throws(() => sessionRender(f.evals, f.sessions[0]), /the names list cannot be read/);
+    rmSync(join(f.evals, 'review'));
+    mkdirSync(join(f.base, 'elsewhere'));
+    symlinkSync(join(f.base, 'elsewhere'), join(f.evals, 'review'));
+    assert.deepEqual(personalNames(f.evals), []);
+    writeFileSync(join(f.base, 'elsewhere', 'names.txt'), 'Zelmira Quintanar\n');
+    assert.deepEqual(personalNames(f.evals), ['Zelmira Quintanar']);
+  } finally { rmSync(f.base, { recursive: true, force: true }); }
+});
+
+test('a names list that is not UTF-8 text stops the read, and the message holds no name', () => {
+  const f = fixture([{ id: 's1', text: 'invented task' }]);
+  try {
+    const wide = Buffer.from('Zelmira Quintanar\n', 'utf16le');
+    for (const bytes of [Buffer.concat([Buffer.from([0xff, 0xfe]), wide]), wide, Buffer.from('Zelmira Qui\u00f1ones\n', 'latin1')]) {
+      listNames(f.evals, bytes);
+      assert.throws(() => personalNames(f.evals), /^Error: renders: the names list cannot be read$/);
+      assert.throws(() => sessionRender(f.evals, f.sessions[0]), /the names list cannot be read/);
+      assert.throws(() => keep(f), /the names list cannot be read/);
+    }
+  } finally { rmSync(f.base, { recursive: true, force: true }); }
+});
+
+test('the names list is read with any line ending and with a byte order mark', () => {
+  const f = fixture([]);
+  try {
+    listNames(f.evals, 'Zelmira Quintanar\rOdalys Berrocal\r');
+    assert.deepEqual(personalNames(f.evals), ['Zelmira Quintanar', 'Odalys Berrocal']);
+    listNames(f.evals, '\ufeffZelmira Qui\u00f1ones\r\nOdalys Berrocal\n');
+    assert.deepEqual(personalNames(f.evals), ['Zelmira Qui\u00f1ones', 'Odalys Berrocal']);
+  } finally { rmSync(f.base, { recursive: true, force: true }); }
+});
+
+test('the names list is read with the other line separators too, so two names are never one entry', () => {
+  const f = fixture([]);
+  try {
+    // A line separator, a paragraph separator, a next line, a vertical tab and a form feed.
+    for (const mark of ['\u2028', '\u2029', '\u0085', '\v', '\f']) {
+      listNames(f.evals, `Zelmira Quintanar${mark}Odalys Berrocal${mark}`);
+      assert.deepEqual(personalNames(f.evals), ['Zelmira Quintanar', 'Odalys Berrocal'], `U+${mark.codePointAt(0).toString(16)}`);
+    }
+  } finally { rmSync(f.base, { recursive: true, force: true }); }
+});
+
+test('a names list that is a link to a missing file stops the read too', () => {
+  const f = fixture([{ id: 's1', text: 'invented task' }]);
+  try {
+    mkdirSync(join(f.evals, 'review'), { recursive: true });
+    symlinkSync(join(f.base, 'no-such-list.txt'), join(f.evals, 'review', 'names.txt'));
+    assert.throws(() => personalNames(f.evals), /^Error: renders: the names list cannot be read$/);
+    assert.throws(() => sessionRender(f.evals, f.sessions[0]), /the names list cannot be read/);
+    assert.throws(() => keep(f), /the names list cannot be read/);
+  } finally { rmSync(f.base, { recursive: true, force: true }); }
+});
+
+test('a fresh render and the render keepRenders writes hold no address, no phone-like number and no listed name', () => {
+  const f = fixture([{ id: 's1', text: PERSONAL }]);
+  try {
+    listNames(f.evals, 'Zelmira Quintanar\n');
+    const fresh = sessionRender(f.evals, f.sessions[0]);
+    assert.match(fresh, CLEAN);
+    assert.deepEqual(keep(f), { kept: 1, empty: 0, unreadable: 0, failed: 0 });
+    const kept = readFileSync(renderPath(f.evals, 's1'), 'utf8');
+    assert.ok(!LEFT.test(kept), 'the kept file');
+    assert.equal(kept, fresh);
+    assert.equal(sessionRender(f.evals, f.sessions[0]), fresh, 'read again: the same text');
+  } finally { rmSync(f.base, { recursive: true, force: true }); }
+});
+
+test('a kept render written before personal data was replaced is cleaned when it is read, and the file is left as it was', () => {
+  const f = fixture([{ id: 's1', text: 'invented task' }]);
+  try {
+    listNames(f.evals, 'Zelmira Quintanar\n');
+    mkdirSync(join(f.evals, 'review', 'renders'), { recursive: true });
+    const old = `USER: ${PERSONAL}\nASSISTANT: invented reply`;
+    writeFileSync(renderPath(f.evals, 's1'), old);
+    assert.match(sessionRender(f.evals, f.sessions[0]), CLEAN);
+    assert.equal(readFileSync(renderPath(f.evals, 's1'), 'utf8'), old, 'sessionRender never writes');
+  } finally { rmSync(f.base, { recursive: true, force: true }); }
+});
+
+test('without a names list an address and a phone-like number are still replaced, and a name stays', () => {
+  const f = fixture([{ id: 's1', text: PERSONAL }]);
+  try {
+    const text = sessionRender(f.evals, f.sessions[0]);
+    assert.ok(!/not-a-mailbox|5555/.test(text));
+    assert.ok(text.includes('about Zelmira Quintanar; Zelmira agreed'));
   } finally { rmSync(f.base, { recursive: true, force: true }); }
 });

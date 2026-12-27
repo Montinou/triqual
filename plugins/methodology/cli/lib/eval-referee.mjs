@@ -7,7 +7,8 @@ import { askModel, appendPrivate } from './eval-ask.mjs';
 import { AuthError, ChainExhausted, childEnv, withChain } from './eval-auth.mjs';
 import { redactSecrets } from './eval-judge.mjs';
 import { ensureDir } from './eval-paths.mjs';
-import { sessionRender, transcriptReadable } from './eval-renders.mjs';
+import { replacePersonal } from './eval-personal.mjs';
+import { personalNames, sessionRender, transcriptReadable } from './eval-renders.mjs';
 import { readJsonl } from './eval-store.mjs';
 import { loadLabelCategories, loadRulings } from './eval-taxonomy.mjs';
 import { withStoreLock } from './role-eval.mjs';
@@ -124,6 +125,7 @@ export async function runReferee({ evals, sessions, categories, prompt, chain, s
   ensureDir(dirname(file));
   const labels = loadLabelCategories(join(evals, 'label-categories.jsonl'));
   const quoteOf = referenceQuotes(evals);
+  const names = personalNames(evals);
   const byEntry = {};
   let refereed = 0;
   let errors = 0;
@@ -149,8 +151,10 @@ export async function runReferee({ evals, sessions, categories, prompt, chain, s
       }
       const labeled = labels.get(session.sessionId).includes(c.id);
       const quote = quoteOf(session.sessionId, c.id);
+      // A stored quote may have been cut from a text whose personal data was not replaced, so it is cleaned here.
+      const cleaned = quote === null ? 'none' : replacePersonal(redactSecrets(quote).text, names, { excerpt: true });
       const input = `${prompt.body}\n\nFailure category: ${c.id} (${c.name})\nDefinition: ${c.definition}\nThe judge said: ${judge}\n`
-        + `The label says: ${labeled ? 'present' : 'absent'}\nReference quote: ${quote === null ? 'none' : redactSecrets(quote).text}\n\n--- session transcript ---\n${rendered}`;
+        + `The label says: ${labeled ? 'present' : 'absent'}\nReference quote: ${cleaned}\n\n--- session transcript ---\n${rendered}`;
       let outcome;
       try {
         outcome = await runner.run(input);

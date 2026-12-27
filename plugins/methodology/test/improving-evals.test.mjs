@@ -230,6 +230,32 @@ test('the node command lists the train-split misleading notes of one category, a
   }
 });
 
+test('the node command prints each note with its address and listed names replaced', () => {
+  const line = text.split('\n').find((l) => l.startsWith('node -e '));
+  const dir = mkdtempSync(join(tmpdir(), 'improving-evals-notes-'));
+  try {
+    mkdirSync(join(dir, 'review'), { recursive: true });
+    // A session of the cost stratum is always train; one of the random stratum is dev or test.
+    const [first, second] = ['invented-cost-1', 'invented-cost-2'];
+    const dev = Array.from({ length: 12 }, (_, i) => `invented-session-${i}`).find((id) => splitOf(id, 'random') === 'dev');
+    writeFileSync(join(dir, 'review', 'sample.jsonl'), [[first, 'cost'], [second, 'cost'], [dev, 'random']].map(([sessionId, stratum]) => `${JSON.stringify({ sessionId, stratum })}\n`).join(''));
+    writeFileSync(join(dir, 'review', 'names.txt'), 'Zelmira Quintanar\n');
+    const rulings = [
+      { sessionId: first, category: 'cat-a', misleading: 'Zelmira Quintanar wrote from zel.q@example.not-a-mailbox.dev.' },
+      { sessionId: second, category: 'cat-a', misleading: 'Quintanar asked for it twice.' },
+      { sessionId: dev, category: 'cat-a', misleading: 'invented note dev a' },
+      { sessionId: first, category: 'cat-b', misleading: 'invented note train b' },
+    ];
+    writeFileSync(join(dir, 'rulings.jsonl'), rulings.map((r) => `${JSON.stringify(r)}\n`).join(''));
+    const run = spawnSync(line.replace(/<id>/g, 'cat-a'), { shell: true, cwd: ROOT, encoding: 'utf8', env: { ...process.env, TRIQUAL_EVALS_DIR: dir } });
+    assert.equal(run.status, 0, run.stderr);
+    assert.ok(!/zelmira|quintanar|zel\.q|not-a-mailbox/i.test(run.stdout), run.stdout);
+    assert.match(run.stdout, /^[A-Z][a-z]+ [A-Z][a-z]+ wrote from [a-z]+\.[a-z]+\d\d@example\.(?:com|org|net)\.\n[A-Z][a-z]+ asked for it twice\.\n$/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('it ends with a report format of at most 20 lines, one per category', () => {
   const tail = flat.slice(flat.lastIndexOf('at most 20 lines'));
   assert.match(tail, /one per category/);
