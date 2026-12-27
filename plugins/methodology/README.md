@@ -477,7 +477,7 @@ directory drops the kept text; the next round keeps again what is still readable
 user or assistant text) is skipped by those commands, not counted as an error, and reported as `empty`.
 
 Before a render reaches a model its credentials are redacted and its personal data is replaced by made-up values. The
-referee's reference quote and the notes that the `improving-evals` skill prints are cleaned the same way; `screen` now cleans the material it sends the same way, `screen` and `run` leave out a case whose prompt or brief files cleaning would change, and only the `eval slices` commands still send text without the replacement. The same text always gives the same result. The
+referee's reference quote and the notes that the `improving-evals` skill prints are cleaned the same way; `screen` now cleans the material it sends the same way, `screen` and `run` leave out a case whose prompt or brief files cleaning would change, but the clone a `run` agent works in is not cleaned (only the repository's `exclude` list keeps a file of the repository out of it), and the `eval slices` commands still send text without the replacement. The same text always gives the same result. The
 replacement is also applied when a kept render is read, so a render kept by an earlier version is cleaned without being
 rewritten. The quote (300 characters) and a note (500) are pieces cut to a length, and of what the cut went through this
 stays: the cut word of a name (its whole words are replaced), an address cut before its `@` or before a point and two
