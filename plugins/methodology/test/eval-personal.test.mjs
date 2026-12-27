@@ -101,7 +101,8 @@ test('applying it twice changes nothing more', () => {
     'who@mail_srv.example.not-a-mailbox.dev', 'who@example.Go\u0301mez',
     '+34.555.550.100', '+3355-55-01-00', '(011) 4555-01-00', '++15555550100', '-555-555-0100', '-(555) 555-0100', '+1 555-555-0100 - 555-555-0102',
     '+1\u2009555\u2009555\u20090100', '+1\u2014555\u2014555\u20140100', '555\u2212123\u22124567',
-    '(555) 555-0100 1-(555) 555-0102', '(555) 555-0100 (2)', '(100) (200) (300)', 'Call 555-555-0100\u2014ask', '555-555-0100\u2013555-555-0102'];
+    '(555) 555-0100 1-(555) 555-0102', '(555) 555-0100 (2)', '(100) (200) (300)', 'Call 555-555-0100\u2014ask', '555-555-0100\u2013555-555-0102',
+    '555-555-0100\u2014555 555-0102', '555-555-0100 555 555-0102', '54-911 5555 0100', '555-555-0100 3 times'];
   for (const text of odd) {
     const first = replacePersonal(text, NAMES);
     assert.notEqual(first, text, text);
@@ -122,6 +123,7 @@ test('replacePersonal stays linear on adversarial input', () => {
     '+34.555.550.100 '.repeat(20_000), '+192.168.100.200 '.repeat(20_000), `+${'1'.repeat(300_000)}`, `-${'12-'.repeat(100_000)}`,
     `${'(22)'.repeat(75_000)}x`, `${'(22) '.repeat(60_000)}(22x`, `(22)${'22.'.repeat(90_000)}22x`, '(555) 555-0100 1-(555) 555-0102 '.repeat(9_000),
     '555-555-0100\u2014'.repeat(23_000), `${'(22)2222x'.repeat(33_000)}`,
+    `555-555-0100${' 12'.repeat(100_000)}.5`, `555 555-0100 12${'-34'.repeat(100_000)}.5`, '555-555-0100 12-34 '.repeat(15_000),
     `a@example.c${'\u0301'.repeat(300_000)}`, `a@${'.b\u0301'.repeat(100_000)}`, '+@example.bb'.repeat(25_000), `${'+'.repeat(300_000)}@example.bb`,
   ];
   for (const s of inputs) replacePersonal(s, NAMES);
@@ -201,6 +203,33 @@ test('with neither sign, a number before a long dash and a word or another numbe
   }
 });
 
+test('with neither sign, every group that one space or one dash joins to the three groups goes with them, so a second number after a space or a long dash is replaced whole', () => {
+  for (const [line, other] of [['555-555-0100\u2014555 555-0102', '444-444-9211\u2014444 444-9213'], ['555-555-0100\u2014555\u2011555\u20110102', '444-444-9211\u2014444\u2011444\u20119213'],
+    ['555\u2013555\u20130100\u2014555\u2013555\u20130102', '444\u2013444\u20139211\u2014444\u2013444\u20139213'], ['555\u2011555\u20110100\u2014555\u2011555\u20110102', '444\u2011444\u20119211\u2014444\u2011444\u20119213'],
+    ['11 5555-0100\u2014555 555-0102', '22 4444-9211\u2014444 444-9213'], ['555 555-0100\u2014555 555-0102', '444 444-9211\u2014444 444-9213'],
+    ['call 555 555-0100\u2013555 555-0102 today', 'call 444 444-9211\u2013444 444-9213 today'], ['54-911-5555 0100\u2014555-555-0102', '43-822-4444 9211\u2014444-444-9213'],
+    // A space apart, the second with a space after its first group; and a range of two numbers before a phone.
+    ['555-555-0100 555 555-0102', '444-444-9211 444 444-9213'], ['555 555-0100 555 555-0102', '444 444-9211 444 444-9213'],
+    ['rooms 1200-1350 555 555-0100', 'rooms 2311-2461 444 444-9211'],
+    // Four groups with a dash only after the first.
+    ['54-911 5555 0100', '43-822 4444 9211'],
+    // A group right before a parenthesis, or before a hyphen and a parenthesis, is the country code of the number that starts there.
+    ['555-555-0100 1-(555) 555-0102', '444-444-9211 2-(444) 444-9213'], ['555-555-0100 1(555) 555-0102', '444-444-9211 2(444) 444-9213']]) {
+    const out = replacePersonal(line);
+    assert.notEqual(out, line, line);
+    assert.equal(shape(out), shape(line), line);
+    assert.equal(replacePersonal(other), out, line);
+  }
+  // A hyphen and a letter right after the last group joined to them say an id: the second number stays, the first is replaced.
+  assert.match(replacePersonal('555-555-0100 555-555-0102-ask'), /^\d{3}-\d{3}-\d{4} 555-555-0102-ask$/);
+  assert.notEqual(replacePersonal('555-555-0100 555-555-0102-ask').slice(0, 12), '555-555-0100');
+  // No group goes with them after a point and a digit, before a letter or when it has five digits or more.
+  for (const [value, rest] of [['555-555-0100 12.5 7', ' 12.5 7'], ['555-555-0100 x5', ' x5'], ['555-555-0100 12x', ' 12x'], ['555-555-0100 16384', ' 16384'], ['555-555-0100 192.168.100.200', ' 192.168.100.200']]) {
+    const out = replacePersonal(value);
+    assert.ok(out.endsWith(rest) && /^\d{3}-\d{3}-\d{4}/.test(out) && !out.startsWith('555-555-0100'), value);
+  }
+});
+
 test('a number that starts an added or a removed line of a diff is replaced, and the sign of the line stays', () => {
   for (const [line, other] of [['++1 555 555 0100', '++2 444 444 9211'], ['++15555550100', '++24444449211'], ['-555-555-0100', '-444-444-9211'], ['-(555) 555-0100', '-(444) 444-9211'],
     ['-11 5555-0100', '-22 4444-9211'], ['@@ -1,2 +1,2 @@\n-555-123-4567\n+555-123-4568\n', '@@ -1,2 +1,2 @@\n-444-012-3456\n+444-012-3457\n']]) {
@@ -266,6 +295,14 @@ test('the limits the README names hold: what is not read as a phone, and what is
     const out = replacePersonal(value);
     assert.notEqual(out, value, value);
     assert.equal(shape(out), shape(value), value);
+  }
+  // With neither sign, what one space or one dash joins after the three groups is rewritten with them: a count, a date, more sizes.
+  for (const [value, other] of [['555-555-0100 3 times', '444-444-9211 4 times'], ['555-555-0100 2026-12-25', '444-444-9211 1915-01-14'], ['555-555-0100 10 20', '444-444-9211 21 31'],
+    ['100-200 300 400 500', '211-311 411 511 611']]) {
+    const out = replacePersonal(value);
+    assert.notEqual(out, value, value);
+    assert.equal(shape(out), shape(value), value);
+    assert.equal(replacePersonal(other), out, value);
   }
 });
 

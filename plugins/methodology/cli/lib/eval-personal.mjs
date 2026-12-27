@@ -45,9 +45,13 @@ const MACHINE = String.raw`${OCTET}(?:\.${OCTET}){3}(?!\d|\.\d)`;
 // `i++` and the middle of an id are no start). A point before a number without a `+` is the middle of a larger number.
 const AFTER_PLUS = String.raw`(?<!\w|[\w+]\+)`;
 const AFTER_DASH = String.raw`(?<![\w.]|[\w.-]-)`;
-// No +: three groups (or four, the first of up to three digits) with a dash among them. A hyphen and a letter or a digit
-// right after them say an id; a longer dash there is prose. `more` is what else may not follow them.
-const three = (more) => String.raw`${AFTER_DASH}(?:\d{1,3}[${SPACE}${DASH}]?)?(?:\d{2,4}[${DASH}]\d{3,4}[${SPACE}${DASH}]|\d{2,4}[${SPACE}]\d{3,4}[${DASH}])\d{3,4}(?!-?\w|\.\d${more})`;
+// No +: three groups (or four, the first of up to three digits) with a dash among them, and every group of up to four
+// digits that one space or one dash joins to them, so no piece of a second number written right after them is left. A
+// hyphen and a letter or a digit right after the three groups, or after the last group joined to them, say an id; any
+// other dash there is prose. A group of up to three digits right before a parenthesis, or before a hyphen and a
+// parenthesis, is not joined: it is the country code of a number with its area code in parentheses.
+const END = String.raw`(?!-?\w|\.\d)`;
+const THREE = String.raw`${AFTER_DASH}(?:\d{1,3}[${SPACE}${DASH}]?)?(?:\d{2,4}[${DASH}]\d{3,4}[${SPACE}${DASH}]|\d{2,4}[${SPACE}]\d{3,4}[${DASH}])\d{3,4}${END}(?:[${SPACE}${DASH}](?:\d{4}|\d{1,3}(?!-?\()))*${END}`;
 const PHONES = [
   // + and 8 digits or more. Every group joined to them by those marks goes with them, so no piece of a second number on
   // the line is left. Not a date, not a machine address and not a first run of 16 digits or more (no phone is that
@@ -56,9 +60,8 @@ const PHONES = [
   // No +: an area code in parentheses and 6 digits or more after it, with every group joined to them, also a group in
   // parentheses (the area code of a second number written right after it).
   String.raw`${AFTER_DASH}(?:\d{1,3}[${SPACE}${DASH}]?)?\(\d{2,5}\)(?![${SPACE}]?${DATE})(?:${gap(`${SPACE}${DASH}()`)}\d){6,}(?!\w|\.\d)`,
-  // No +: the three groups. First the reading that ends before no dash and digit, so that a group of the next number on
-  // the line is not taken for the last one of this; then the one with a longer dash and a second number right after it.
-  three(String.raw`|[${DASH}]\d`), three(''),
+  // No +: the three groups and the groups joined to them.
+  THREE,
 ].join('|');
 const PHONE = new RegExp(PHONES, 'gu');
 const WHOLE_PHONE = new RegExp(`^(?:${PHONES})$`, 'u');
