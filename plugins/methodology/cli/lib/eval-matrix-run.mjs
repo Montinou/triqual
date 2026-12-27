@@ -22,6 +22,7 @@ import {
   agentsJson, claudeArgs, fillPrompt, hasEmptyToken, methodologyPluginDir, modelOk, sandboxNote, subscriptionEntries, writeShim,
 } from './eval-matrix-agent.mjs';
 import { caseRole, loadCases, namesLostBrief } from './eval-matrix-cases.mjs';
+import { changedByCleaning, cleanerOf } from './eval-matrix-clean.mjs';
 import { cloneAt } from './eval-matrix-clone.mjs';
 import { mainCheckout } from './eval-matrix-git.mjs';
 import { gradeRun, gradingEnv } from './eval-matrix-grade.mjs';
@@ -280,13 +281,18 @@ export async function runMatrix({
     if (unknown.length > 0) return usage(`unknown case ${unknown.map(clip).join(', ')}`);
     cases = stored.filter((c) => caseIds.includes(c.id));
   }
+  let clean;
+  try { clean = cleanerOf(evals); } catch (err) { return refuse(err.message); }
   const pluginDir = methodologyPluginDir(home);
   const lost = cases.filter((c) => namesLostBrief(c.prompt, pluginDir)).map((c) => c.id);
   cases = cases.filter((c) => !lost.includes(c.id));
+  const changed = cases.filter((c) => changedByCleaning(c, clean)).map((c) => c.id);
+  cases = cases.filter((c) => !changed.includes(c.id));
   // What was left out, said with whatever the run returns.
   const left = [
     unchecked > 0 && `${unchecked} fair case(s) left out: no passing check`,
     lost.length > 0 && `not run, a brief the prompt names is not there: case ${lost.join(', ')}`,
+    changed.length > 0 && `not run, cleaning would change the prompt or a brief: case ${changed.join(', ')}`,
   ].filter(Boolean);
   if (cases.length === 0) return refuse(left.join('; ') || `no fair case for ${caseRole(role)} in the case store`);
 

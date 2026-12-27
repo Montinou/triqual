@@ -784,3 +784,30 @@ test('a graded row carries how the arm ended and the label its case had; an erro
   const [failed] = readErrors(f.evals);
   assert.deepEqual(['status' in failed, 'fair' in failed], [false, false]);
 });
+
+test('a case cleaning would change is not run, and is reported wherever a lost brief is', async () => {
+  put(join(f.evals, 'review', 'names.txt'), 'Zelmira Quintanar\n');
+  addCase('case-c');
+  put(join(casesDir(f.evals), 'case-c', 'files', 'brief.md'), 'For Zelmira Quintanar.\n');
+  const said = /not run, cleaning would change the prompt or a brief: case case-c/;
+  const flags = { models: S, efforts: 'low' };
+  assert.match((await run({ ...flags, 'dry-run': true })).stderr, said);
+  const only = await run({ ...flags, cases: 'case-c' });
+  assert.equal(only.code, 1);
+  assert.match(only.stderr, said);
+  assert.equal(calls().length, 0);
+  const all = await run(flags);
+  assert.equal(all.code, 0, all.out);
+  assert.match(all.stderr, said);
+  assert.deepEqual(readResults(f.evals).map((x) => x.case).sort(), ['case-a', 'case-b']);
+});
+
+test('a names list that cannot be read refuses the run before any model', async () => {
+  mkdirSync(join(f.evals, 'review', 'names.txt'), { recursive: true });
+  for (const flags of [{}, { 'dry-run': true }]) {
+    const r = await run(flags);
+    assert.equal(r.code, 1);
+    assert.match(r.stderr, /renders: the names list cannot be read/);
+  }
+  assert.equal(calls().length, 0);
+});
