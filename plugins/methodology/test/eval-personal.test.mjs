@@ -237,7 +237,8 @@ test('with neither sign, a group of up to three digits is held back only before 
     ['600-555-010 600-555 012-(home)', '711-666-121 711-666 123-(home)'], ['3 555-010-100 555 010-100(casa)', '4 666-121-211 666 121-211(casa)'],
     ['555\u2013555\u2013010 555\u2013555\u2013010(home)', '666\u2013666\u2013121 666\u2013666\u2013121(home)'],
     // A count or a short number in parentheses is no area code: six digits or more must follow it.
-    ['555-555-0100 555-010 100(2)', '444-444-9211 444-121 211(2)'], ['555-555-010 555-555 012(12)', '444-444-121 444-444 123(12)']]) {
+    ['555-555-0100 555-010 100(2)', '444-444-9211 444-121 211(2)'], ['555-555-010 555-555 012(12)', '444-444-121 444-444 123(12)'],
+    ['555-555-0100 555-010 100(555) 55555', '444-444-9211 444-121 211(555) 55555']]) {
     const out = replacePersonal(line);
     assert.notEqual(out, line, line);
     assert.equal(shape(out), shape(line), line);
@@ -248,7 +249,9 @@ test('with neither sign, a group of up to three digits is held back only before 
 
 test('with neither sign, a country code of three digits glued to an area code in parentheses is not read as the third group of the number before it', () => {
   for (const [line, other] of [['555 555-0100 555(555) 555-0102', '444 444-9211 444(444) 444-9213'], ['555-555-0100 555-(555) 555-0102', '444-444-9211 444-(444) 444-9213'],
-    ['555 555-0100\u2014555(555) 555-0102', '444 444-9211\u2014444(444) 444-9213'], ['11 5555-0100 555(555) 555-0102', '22 4444-9211 444(444) 444-9213']]) {
+    ['555 555-0100\u2014555(555) 555-0102', '444 444-9211\u2014444(444) 444-9213'], ['11 5555-0100 555(555) 555-0102', '22 4444-9211 444(444) 444-9213'],
+    // Six digits after the area code are enough.
+    ['555 555-0100 555(555) 555-010', '444 444-9211 444(444) 444-921']]) {
     const out = replacePersonal(line);
     assert.notEqual(out, line, line);
     assert.equal(shape(out), shape(line), line);
@@ -328,6 +331,14 @@ test('the limits the README names hold: what is not read as a phone, and what is
   // Of a number with a group of one digit between its country code and its area code, joined by spaces, the country code stays.
   assert.match(replacePersonal('54 9 11 5555-0100'), /^54 \d \d{2} \d{4}-\d{4}$/);
   assert.notEqual(replacePersonal('54 9 11 5555-0100').slice(3), '9 11 5555-0100');
+  assert.match(replacePersonal('54 9 (11) 5555-0102'), /^54 \d \(\d{2}\) \d{4}-\d{4}$/);
+  assert.notEqual(replacePersonal('54 9 (11) 5555-0102').slice(3), '9 (11) 5555-0102');
+  // A group that is not joined for standing before an area code in parentheses stays when what starts there is then not
+  // read as a number: a date follows the parenthesis, or the number stays whole by its ending.
+  assert.match(replacePersonal('600-555-010 600-555 012(42) 2026-12-25'), /^\d{3}-\d{3}-\d{3} \d{3}-\d{3} 012\(42\) 2026-12-25$/);
+  assert.notEqual(replacePersonal('600-555-010 600-555 012(42) 2026-12-25').slice(0, 19), '600-555-010 600-555');
+  assert.match(replacePersonal('555-555-0100 555(555) 555-0102x5'), /^\d{3}-\d{3}-\d{4} 555\(555\) 555-0102x5$/);
+  assert.notEqual(replacePersonal('555-555-0100 555(555) 555-0102x5').slice(0, 12), '555-555-0100');
   for (const value of ['+1234567890 rows', '+10 20 30 40 50', '+10.25 20.50 30.75', '(2019) 123 456 789', 'lines 1200-1350 2400', 'order 123-456-789',
     '+2026-13-45', '+2026-00-10', '+999.168.100.200', '(2019) 2026-13-45', '+1 555-555-0100 - 3 items',
     'peer (1024) 192.168.100.200', 'pid (1234) 1790000000000 up', '(100) (200) (300)', 'see (x,-555-123-4567)']) {

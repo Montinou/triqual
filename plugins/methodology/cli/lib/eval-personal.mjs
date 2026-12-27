@@ -49,9 +49,9 @@ const AFTER_DASH = String.raw`(?<![\w.]|[\w.-]-)`;
 // digits that one space or one dash joins to them, so no piece of a second number written right after them is left. A
 // hyphen and a letter or a digit right after the three groups, or after the last group joined to them, say an id; any
 // other dash there is prose. A group of up to three digits right before an area code in parentheses with six digits or
-// more after it, or before a hyphen and one, is not joined: it is the country code of the number that starts there
-// (before any other parenthesis it is joined). The three groups are read without a country code of their own first, so
-// that such a code is not taken as their third group.
+// more after it, or before a hyphen and one, is not joined: it is taken for the country code of a number that starts
+// there, whether or not one is then read (before any other parenthesis it is joined). The three groups are read
+// without a country code of their own first, so that such a code is not taken as their third group.
 const END = String.raw`(?!-?\w|\.\d)`;
 const NOT_CODE = String.raw`(?!-?\(\d{2,5}\)(?:${gap(`${SPACE}${DASH}()`)}\d){6})`;
 const THREE = String.raw`${AFTER_DASH}(?:\d{1,3}[${SPACE}${DASH}]?)??(?:\d{2,4}[${DASH}]\d{3,4}[${SPACE}${DASH}]|\d{2,4}[${SPACE}]\d{3,4}[${DASH}])\d{3,4}${END}(?:[${SPACE}${DASH}](?:\d{4}|\d{1,3}${NOT_CODE}))*${END}`;
