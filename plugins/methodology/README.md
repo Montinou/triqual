@@ -508,29 +508,39 @@ digit after a point. It works by pattern:
   them, and every group of up to four digits that one space or one dash joins to them goes with them: the last group of
   `54-911 5555 0100` is replaced too, and so is, whole, a second such number written after a space or after a dash other
   than the plain hyphen (`555-555-0100 555 555-0102`, `555-555-0100—555 555-0102`). A group of up to three digits right
-  before a parenthesis, or before a hyphen and a parenthesis, is not joined to them: it is read as the country code of a
-  number with its area code in parentheses (`555-555-0100 1-(555) 555-0102`). The plain hyphen (`-`) and a letter or a
-  digit right after the three groups, or after the last group joined to them, say an id; any other dash there is prose,
-  so the number is read (`555-555-0100—ask`). One more `+` can stand right before a number with a `+`, and one hyphen
-  before a number without one, as the sign of an added or a removed line of a diff does, wherever no letter, digit or
-  other such sign comes before it (nor a point before the hyphen): the sign stays (`++1 555 555 0100`, `-555-555-0100`,
-  `(x,-555-123-4567)`). The number keeps its shape and gets other digits, the same ones for every number of that shape,
-  and never ones that start as a date or as a machine address.
-  - Not caught: groups joined only by spaces or only by points without a `+` (`555 555 0100`, `11 5555 0100`,
-    `555.555.0100`); a bare run of digits; a number glued to letters or an underscore, also by a hyphen or a `+`
-    (`phone_555-123-4567`, `tel-555-123-4567`, `fax+15555550100`), or, for a number without a `+`, right after a point
-    or two hyphens and, for one with a `+`, right after two more (`tel.(555) 555-0100`, `--555-123-4567`,
-    `+++1 555 555 0100`); a number without a `+` right after another number with neither sign and a hyphen (of
-    `555-555-0100-(555) 555-0102` the second stays); a number with letters, an underscore or a point and one digit
-    glued after it, as an extension or a decimal has, which stays whole (`+1 555-555-0102x5`, `(555) 555-0102x5`,
+  before an area code in parentheses with 6 digits or more after it, or before a hyphen and one, is not joined to them:
+  it is read as the country code of the number that starts there (`555-555-0100 1-(555) 555-0102`), and the three groups
+  are read without a country code of their own first, so that such a code is not taken as their third group
+  (`555 555-0100 555(555) 555-0102`). Before any other parenthesis the group is joined (`600-555-010 600-555 012(home)`
+  is replaced whole). The plain hyphen (`-`) and a letter or a digit right after the three groups, or after the last
+  group joined to them, say an id; any other dash there is prose, so the number is read (`555-555-0100—ask`). One more
+  `+` can stand right before a number with a `+`, and one hyphen before a number without one, as the sign of an added or
+  a removed line of a diff does, wherever no letter, digit or other such sign comes before it (nor a point before the
+  hyphen): the sign stays (`++1 555 555 0100`, `-555-555-0100`, `(x,-555-123-4567)`). The number keeps its shape and
+  gets other digits, the same ones for every number of that shape, and never ones that start as a date or as a machine
+  address.
+  - Not caught: groups joined only by spaces or only by points without a `+`, also after a country code of one digit and
+    a hyphen (`555 555 0100`, `11 5555 0100`, `555.555.0100`, `1-800 555 0100`); a bare run of digits; a number glued to
+    letters or an underscore, also by a hyphen or a `+` (`phone_555-123-4567`, `tel-555-123-4567`, `fax+15555550100`),
+    or, for a number without a `+`, right after a point or two hyphens and, for one with a `+`, right after two more
+    (`tel.(555) 555-0100`, `--555-123-4567`, `+++1 555 555 0100`); a number without a `+` right after another number
+    with neither sign and a hyphen, or glued to it (of `555-555-0100-(555) 555-0102` and of `555-555-010(555) 555-0102`
+    the second stays); an area code in parentheses after two groups of digits joined by hyphens (`54-9-(11) 5555-0102`);
+    a number with neither sign and a group of one digit between its country code and its area code (`54-9-11-5555-0100`
+    stays whole, and of `54 9 11 5555-0100` the `54` stays); a number with letters, an underscore or a point and one
+    digit glued after it, as an extension or a decimal has, which stays whole (`+1 555-555-0102x5`, `(555) 555-0102x5`,
     `555-555-0100.5`) or keeps its last group (`+54 11 5555-0102x5`); groups of two digits joined only by dashes
-    (`06-12-34-56-78`); a number with a slash (`+49 555/5555-0100`) or with a tab between its groups; after a `+`,
-    a point before one digit or before more than four (`+54.9.11.5555.0100`, `+1.5555550100`), and a space or a
+    (`06-12-34-56-78`); a number with a slash (`+49 555/5555-0100`) or with a tab between its groups; after a `+`, a
+    point before one digit or before more than four (`+54.9.11.5555.0100`, `+1.5555550100`), and a space or a
     parenthesis right after the `+` (`+ 1 555 555 0100`, `+(1) 555 555 0100`); without a `+`, spaces inside the
     parentheses of an area code (`( 555 ) 555-0100`); and, without a `+` or parentheses, three groups with a point or
     more than one mark between two of them (a dash with spaces around it), or with the plain hyphen and a letter or a
     digit right after them or after the last group joined to them, as an id has (`555-555-0100-555-555-0102`, the second
-    number of `555-555-0100 555-555-0102-ask`).
+    number of `555-555-0100 555-555-0102-ask`); of a second number with a space after its first group and such an
+    ending, or with letters, an underscore or a point and one digit glued after it, the last two groups
+    (`555-555-0100 555 555-0102-ask` keeps `555-0102`); and a number with its area code in parentheses whose country
+    code of three digits, glued to the parenthesis, is the third group of what stands before it (of
+    `555-555 555(555) 555-0102` the part from the parenthesis on stays).
   - Left as it is though it starts with a `+`, as an added line of a diff can: a date written year first with hyphens,
     with a month of 01 to 12 and a day of 01 to 31 (`+2026-12-25`); four dotted groups that are each 255 or less (a
     machine address, `+192.168.100.200`); a first run of 16 digits or more; and anything with fewer than 8 digits
@@ -544,8 +554,8 @@ digit after a point. It works by pattern:
     or more after it, also a machine address, a long id or more numbers in parentheses (`(2019) 123 456 789`,
     `(1024) 192.168.100.200`, `(100) (200) (300)`); and three groups of digits where a dash joins two
     (`lines 1200-1350 2400`, an id such as `123-456-789`), with every group of up to four digits that one space or one
-    dash joins to them (`555-555-0100 3 times` loses its `3`, `555-555-0100 2026-12-25` its date, and all of
-    `100-200 300 400 500` is rewritten).
+    dash joins to them (`555-555-0100 3 times` and `555-555-0100 3(a)` lose their `3`, `555-555-0100 2026-12-25` its
+    date, and all of `100-200 300 400 500` is rewritten).
 - **Names.** Each name listed in `<evals>/review/names.txt` becomes a made-up name, whatever its case and accents: in the
   listed order, in reverse or with the surnames first (every rotation), written as one word (`anaRuiz`), or with its words
   apart by white space (also a line break and indentation) and up to three of `, . _ - ' ’ + / *` or `%20`, 40 characters
