@@ -64,6 +64,14 @@ export function testOutputPath(evals, unit) {
   return join(matrixDir(evals), 'test-output', `${sha256(unitKey(unit))}.txt`);
 }
 
+// The status word a final text of an agent ends with: the first of the four whole words at the earliest position, or null.
+const FINAL_STATUS = /(?<![\p{L}\p{N}_])(DONE_WITH_CONCERNS|DONE|BLOCKED|NEEDS_CONTEXT)(?![\p{L}\p{N}_])/u;
+export function finalStatus(text) {
+  if (typeof text !== 'string') return null;
+  const match = FINAL_STATUS.exec(text);
+  return match === null ? null : match[1];
+}
+
 // The last result line of a stream-json text and the distinct models of its assistant messages, in first-seen order.
 // Lines that do not parse are skipped.
 export function parseStream(text) {

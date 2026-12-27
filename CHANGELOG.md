@@ -3,6 +3,13 @@
 What changed in each plugin, newest first. The plugin version in each entry is the one the release sets in its
 `plugin.json`; the plugins table in the [README](README.md) shows what the marketplace carries now.
 
+## methodology 1.23.0
+
+- methodology: `triqual eval matrix harvest` also cuts a case from each finished plan task of the role in each listed repository, read through `triqual tasks`: the task's brief as `task-<n>-brief.md`, the plan's `## Global Constraints` section as `global-constraints.md` when it has one, the test command that names the most hidden tests and the commit's diff. A task whose plan is missing or was changed after the task was finished, or whose commit has the tree or the brief of a case already covering it, is left out (`no-plan`, `plan-changed`, `duplicate`). Its count is a line of its own, `<role>: plan tasks <n>, cases kept <n>; excluded <reason> <n>, …`, and a repository whose ledger cannot be read is named on stderr.
+- methodology: each graded row of `matrix/results.jsonl` carries `status` (the final status word of the agent, or null) and `fair` (the case's label as the run read it), so `report` can count the stops of each combination and name a label that changed after its run.
+- methodology: `triqual eval matrix report` gives the pass rate's 95% Wilson interval over the cases (13 of 13 cases reads 77%-100%) in place of the clustered one, a `stops` column (the rows that ended `BLOCKED` or `NEEDS_CONTEXT` without passing), a `stops by case:` line and the `stopsByCase` key of `--json`, and two notes: one for a label changed after its run and one for the rows written before rows carried a status and a label.
+- methodology: `triqual eval matrix screen` cleans the material it sends a model the way a render is cleaned (credentials redacted, personal data replaced by made-up values). `screen` and `run` leave out a case whose prompt or brief files cleaning would change (`not run, cleaning would change the prompt or a brief: case <ids>`); an unreadable names list stops both. The clone a `run` agent works in is not cleaned: only the repository's `exclude` list keeps a file of the repository out of it.
+
 ## methodology 1.22.5
 
 - methodology: what a model reads of a session (the judges, the referee and its reference quote, `review propose`, and the notes that the `improving-evals` skill prints; `review serve --rule` shows the same text as the judges read) has its personal data replaced by made-up values, after the credentials are redacted. The same text always gives the same result and a second pass changes nothing. The `eval matrix` and `eval slices` commands are not covered yet: they send text to a model without this replacement.

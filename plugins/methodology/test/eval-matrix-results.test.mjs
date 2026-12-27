@@ -10,6 +10,7 @@ import {
   appendError,
   appendResult,
   doneKeys,
+  finalStatus,
   parseStream,
   readErrors,
   readResults,
@@ -127,4 +128,12 @@ test('transcriptPath is a file under <evals>/matrix and tells units apart', () =
 test('OUTCOMES and ERROR_CLASSES hold the contract values', () => {
   assert.deepEqual(OUTCOMES, ['pass', 'tests-failed', 'no-change', 'timeout', 'refusal']);
   assert.deepEqual(ERROR_CLASSES, ['setup', 'serving', 'model-mismatch', 'output-limit']);
+});
+
+test('finalStatus is the status word at the earliest position, as a whole word', () => {
+  assert.equal(finalStatus('Status: DONE_WITH_CONCERNS\nmore'), 'DONE_WITH_CONCERNS');
+  assert.equal(finalStatus('all DONE.'), 'DONE');
+  assert.equal(finalStatus('BLOCKED: not DONE'), 'BLOCKED');
+  assert.equal(finalStatus('NEEDS_CONTEXT'), 'NEEDS_CONTEXT');
+  for (const text of ['UNDONE', 'DONE_X', 'done', '', null, undefined, 7]) assert.equal(finalStatus(text), null, String(text));
 });

@@ -1,8 +1,8 @@
 // `triqual eval matrix report --role <R> [--json]`: the model x effort matrix of one role, read from the results and errors
 // files under <evals>/matrix/ and the case store. Prints one row per role hash, model and effort, then the noise floor, the
-// saturated cases, the finalists and the notes; --json prints the report object instead. Exit codes: 0 done; 2 usage.
-// Prints ids, model names and figures, never transcript text. node: built-ins only. main() is exported for tests and runs
-// only when this file is the entry point.
+// saturated cases, the stops by case, the finalists and the notes; --json prints the report object instead. Exit codes: 0 done;
+// 2 usage. Prints ids, model names and figures, never transcript text. node: built-ins only. main() is exported for tests and
+// runs only when this file is the entry point.
 import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { pathToFileURL } from 'node:url';
@@ -16,8 +16,8 @@ export const SUMMARY = 'the model x effort matrix of one role: pass rates, costs
 const USAGE = [
   'usage:',
   '  triqual eval matrix report --role <role> [--json]',
-  '      Prints one row per role hash, model and effort, then the noise floor, the saturated cases, the finalists and the',
-  '      notes. --json prints the report object instead. Exit 0; 2 on usage.',
+  '      Prints one row per role hash, model and effort, then the noise floor, the saturated cases, the stops by case, the',
+  '      finalists and the notes. --json prints the report object instead. Exit 0; 2 on usage.',
   '',
 ].join('\n');
 
@@ -29,12 +29,12 @@ const fixed = (v, d) => (v === null || v === undefined ? '-' : v.toFixed(d));
 // The table and the lines after it, as text.
 function formatText(report, role) {
   const head = ['roleHash', 'model', 'effort', 'cases', 'pass', 'ci 95%', 'all runs', 'median usd', 'median s', 'p90 s',
-    'cache read', 'timeouts', 'refusals', 'errors', 'by gold model'];
+    'cache read', 'timeouts', 'refusals', 'errors', 'stops', 'by gold model'];
   const body = report.rows.map((r) => [
     r.roleHash, r.model, r.effort, String(r.cases), pct(r.passRate),
     r.ci === null ? '-' : `${pct(r.ci[0])}-${pct(r.ci[1])}`, pct(r.allRunsShare),
     fixed(r.medianUsd, 3), fixed(r.medianSeconds, 0), fixed(r.p90Seconds, 0), pct(r.cacheReadShare),
-    String(r.timeouts), String(r.refusals), String(r.errors),
+    String(r.timeouts), String(r.refusals), String(r.errors), String(r.stops),
     Object.entries(r.byGoldModel).map(([gold, rate]) => `${gold} ${pct(rate)}`).join(', ') || '-',
   ]);
   const grid = [head, ...body];
@@ -48,6 +48,8 @@ function formatText(report, role) {
     ? `${id} (run by ${report.saturatedBy[id]} of ${combinations} combinations)`
     : id));
   lines.push(`saturated: ${saturated.length > 0 ? saturated.join(', ') : 'none'}`);
+  const stops = Object.entries(report.stopsByCase).map(([id, [count, of]]) => `${id} ${count}/${of}`);
+  if (stops.length > 0) lines.push(`stops by case: ${stops.join(', ')}`);
   const finalists = report.finalists.map((f) => `${f.model}/${f.effort}`);
   lines.push(`finalists: ${finalists.length > 0 ? finalists.join(', ') : 'none'}`);
   for (const note of report.notes) lines.push(`note: ${note}`);

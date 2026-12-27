@@ -1,24 +1,28 @@
-// Harvests past role dispatches into replay cases: one directory per dispatch with case.json and the recovered briefs. Every task
-// with tests and source is kept; checking a case is the screen's job. Transcripts are untrusted: which listed repository a
-// dispatch belongs to is decided from its paths alone, git runs only in that repository's `path`, and nothing a transcript holds
-// is run. No test command, no setup, no model. node: built-ins and the eval libraries only.
+// Harvests past role dispatches and finished plan tasks into replay cases: one directory per task with case.json and its briefs.
+// Every task with tests and source is kept; checking a case is the screen's job. Transcripts are untrusted: which listed
+// repository a dispatch belongs to is decided from its paths alone, git runs only in that repository's `path`, and nothing a
+// transcript holds is run. The ledger and the plans of a repository are read as data: of a ledger's commits only a hex name
+// reaches git. No test command, no setup, no model. node: built-ins, the plan reader and the eval libraries only.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, posix, resolve } from 'node:path';
-import { casesDir, loadCases, writeCaseJson } from './eval-matrix-cases.mjs';
-import { TEST_FILE, caseFiles, existsAt, firstParent, resolveRef, textAt } from './eval-matrix-git.mjs';
+import { methodologyPluginDir } from './eval-matrix-agent.mjs';
+import { casesDir, loadCases, namesLostBrief, writeCaseJson } from './eval-matrix-cases.mjs';
+import { TEST_FILE, caseFiles, existsAt, firstParent, resolveOriginal, resolveRef, textAt } from './eval-matrix-git.mjs';
+import { briefOf, commandOf, constraintsOf, promptOf, readLedger as readTriqualLedger } from './eval-matrix-plan-tasks.mjs';
 import { gitEnv, isExcluded } from './eval-matrix-repos.mjs';
 import {
   briefPaths, catReadsOf, commitDirsOf, commitRefsOf, dirsOf, mdPathsOf, rewritePrompt, rewriteWorkPaths, testCommandOf,
 } from './eval-matrix-text.mjs';
 import { ensureDir } from './eval-paths.mjs';
 import { findDispatches, subagentActivity } from './eval-role-transcripts.mjs';
+import { readTasks } from '../../skills/executing-plans/scripts/lib/plan.mjs';
 
 export const REASONS = [
   'no-subagent-transcript', 'brief-lost', 'no-commit', 'unreachable', 'no-tests', 'no-source', 'no-test-command', 'no-setup',
-  'duplicate',
+  'duplicate', 'no-plan', 'plan-changed',
 ];
 
 const GIT_TIMEOUT_MS = 60_000;
@@ -27,8 +31,13 @@ const GIT_MAX_BUFFER = 256 * 1024 * 1024;
 const WINDOW_SLACK_MS = 60_000;
 // A worktree path names its root: <anything>/.claude/worktrees/<name> or <anything>/.worktrees/<name>.
 const WORKTREE_ROOT = /^(.*\/\.(?:claude\/)?worktrees\/[^/]+)(?:\/.*)?$/;
+// A commit as a ledger or a case names it, short or full: nothing else of theirs is handed to git.
+const SHA = /^[0-9a-f]{4,64}$/i;
+// The role of a plan task that names none.
+const DEFAULT_ROLE = 'roles:tdd-implementer';
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const trimSlash = (dir) => posix.normalize(dir).replace(/(.)\/$/, '$1');
+const noneExcluded = () => Object.fromEntries(REASONS.map((reason) => [reason, 0]));
 
 // The id of a dispatch's case: the first 16 hex characters of sha256(`<role>\n<tool_use id>`).
 export function caseId(role, toolUseId) {
@@ -81,14 +90,29 @@ function findOriginal(candidates, refs, window) {
   return { entry: candidates[0], original: null };
 }
 
+// The stdout of a git command in `repo`, or null when it fails.
+function gitOut(repo, args) {
+  const r = spawnSync('git', ['-C', repo, ...args], { encoding: 'utf8', env: gitEnv(), timeout: GIT_TIMEOUT_MS, maxBuffer: GIT_MAX_BUFFER });
+  return r.status === 0 ? r.stdout : null;
+}
+
 // Whether base..original changes a file the replayed role has to write: the grader counts neither tests nor support files, and
 // an excluded path is in no clone.
 function hasSource(repo, base, original, supportFiles, exclude) {
-  const r = spawnSync('git', ['-C', repo, 'diff', '--name-only', '--no-renames', '-z', base, original], {
-    encoding: 'utf8', env: gitEnv(), timeout: GIT_TIMEOUT_MS, maxBuffer: GIT_MAX_BUFFER,
-  });
-  return r.status === 0 && r.stdout.split('\0')
-    .some((p) => p !== '' && !TEST_FILE.test(p) && !supportFiles.includes(p) && !isExcluded(p, exclude));
+  const changed = gitOut(repo, ['diff', '--name-only', '--no-renames', '-z', base, original]) ?? '';
+  return changed.split('\0').some((p) => p !== '' && !TEST_FILE.test(p) && !supportFiles.includes(p) && !isExcluded(p, exclude));
+}
+
+// The hidden tests and support files of base..original that the entry does not exclude, or the reason there is no case. `named`
+// is the text that tells which files the task names.
+function testsOf(entry, base, original, named) {
+  const derived = caseFiles(entry.path, base, original, named);
+  const kept = (p) => !isExcluded(p, entry.exclude);
+  const hiddenTests = derived.hiddenTests.filter(kept);
+  const supportFiles = derived.supportFiles.filter(kept);
+  if (hiddenTests.length === 0) return { reason: 'no-tests' };
+  if (!hasSource(entry.path, base, original, supportFiles, entry.exclude)) return { reason: 'no-source' };
+  return { hiddenTests, supportFiles };
 }
 
 // Whether one of the exclude paths (normalized, relative to a repository) is a run of whole segments of `p`, ignoring case. Any
@@ -138,10 +162,13 @@ function worktreesOf(repo) {
   });
 }
 
+// The directories that are the entry's own checkout: its path, its real path and its registered worktrees.
+const rootsOf = (path) => [path, realOf(path), ...worktreesOf(path)].filter(Boolean);
+
 // Whether a directory is the entry's own checkout: its path, a directory under it, or one of its registered worktrees. A
 // directory that only shares the entry's name is another repository's.
 function holdsOf(path) {
-  const roots = [path, realOf(path), ...worktreesOf(path)].filter(Boolean);
+  const roots = rootsOf(path);
   return (dir) => [dir, realOf(dir)].some((d) => d !== null && roots.some((root) => d === root || d.startsWith(`${root}/`)));
 }
 
@@ -212,12 +239,9 @@ function deriveCase(d, { role, id, entries, plugins }) {
   if (base === null) return { reason: 'unreachable' };
   const briefs = briefPaths(rewritten.prompt).map((p) => textAt(repo, base, p) ?? '');
   const named = [rewritten.prompt, ...rewritten.files.map((f) => f.content), ...briefs].join('\n');
-  const derived = caseFiles(repo, base, original, named);
-  const kept = (p) => !isExcluded(p, entry.exclude);
-  const hiddenTests = derived.hiddenTests.filter(kept);
-  const supportFiles = derived.supportFiles.filter(kept);
-  if (hiddenTests.length === 0) return { reason: 'no-tests' };
-  if (!hasSource(repo, base, original, supportFiles, entry.exclude)) return { reason: 'no-source' };
+  const tests = testsOf(entry, base, original, named);
+  if (tests.reason) return tests;
+  const { hiddenTests, supportFiles } = tests;
   const command = testCommandOf(act.bashes, roots);
   if (command === null) return { reason: 'no-test-command' };
   const doc = {
@@ -237,6 +261,139 @@ function deriveCase(d, { role, id, entries, plugins }) {
     goldModel: act.model,
   };
   return { doc, files: rewritten.files };
+}
+
+// A plan document as { text, mtimeMs, tasks by id }, or null when it cannot be read or the plan reader refuses it.
+function readPlan(file) {
+  try {
+    const { mtimeMs } = statSync(file);
+    const text = readFileSync(file, 'utf8');
+    return { text, mtimeMs, tasks: new Map(readTasks(text).map((task) => [task.id, task])) };
+  } catch {
+    return null;
+  }
+}
+
+// The case of one finished plan task, or the reason it is excluded. `task` is its record in the ledger and `section` the same
+// task in the plan `doc`. The plan must be no newer than the task's last ledger event and the commit's author date, else its
+// text may not be what the commit was written from.
+function derivePlanCase(task, section, doc, { role, id, entry, workDirs }) {
+  if (task.commits.length === 0) return { reason: 'no-commit' };
+  const last = String(task.commits.at(-1));
+  const original = SHA.test(last) ? resolveOriginal(entry.path, [{ sha: last }]) : null;
+  const base = original === null ? null : firstParent(entry.path, original);
+  if (base === null) return { reason: 'unreachable' };
+  const authored = () => Number(gitOut(entry.path, ['show', '-s', '--no-show-signature', '--format=%at', original]));
+  if (!Number.isFinite(task.since) || doc.mtimeMs > task.since || Math.floor(doc.mtimeMs / 1000) > authored()) {
+    return { reason: 'plan-changed' };
+  }
+  const rewrite = (text) => rewriteWorkPaths(text, workDirs);
+  const written = briefOf(doc.text, section);
+  const brief = rewrite(written);
+  const found = constraintsOf(doc.text);
+  const constraints = found === null ? null : rewrite(found);
+  const tests = testsOf(entry, base, original, `${brief}\n${constraints ?? ''}`);
+  if (tests.reason) return tests;
+  // Read from the text before the rewrite: unwrapping drops a command that starts with `cd {{WORK}}/...`.
+  const testCommand = commandOf(written, tests.hiddenTests, workDirs);
+  if (testCommand === null) return { reason: 'no-test-command' };
+  const n = Number(section.id.slice(1));
+  const files = [{ name: `task-${n}-brief.md`, content: brief }];
+  if (constraints !== null) files.push({ name: 'global-constraints.md', content: constraints });
+  return {
+    doc: {
+      v: 1,
+      id,
+      role,
+      dispatchedAt: new Date(task.since).toISOString(),
+      repo: entry.path,
+      repoName: entry.name,
+      base,
+      original,
+      prompt: promptOf({ n, title: rewrite(section.title), constraints }),
+      hiddenTests: tests.hiddenTests,
+      supportFiles: tests.supportFiles,
+      testCommand,
+      originalUsd: null,
+      goldModel: null,
+    },
+    files,
+  };
+}
+
+// The tree of a commit in `repo`, or null when the repository lacks it. Each commit is asked once.
+function treesOf(repo) {
+  const trees = new Map();
+  return (commit) => {
+    if (!trees.has(commit)) {
+      const known = typeof commit === 'string' && SHA.test(commit);
+      trees.set(commit, known ? gitOut(repo, ['rev-parse', '--verify', `${commit}^{tree}`]) : null);
+    }
+    return trees.get(commit);
+  };
+}
+
+// Whether a file the case in `dir` holds is `brief`, both trimmed.
+function holdsBrief(dir, brief) {
+  const files = join(dir, 'files');
+  try {
+    return readdirSync(files).some((name) => readFileSync(join(files, name), 'utf8').trim() === brief.trim());
+  } catch {
+    return false;
+  }
+}
+
+// Writes the cases of the finished plan tasks of every entry's ledger. `stored` are the role's cases found in the store and
+// `covering` those a plan task can duplicate: the ones that can run and, as this run goes, those it writes or keeps.
+function harvestPlanTasks({ role, entries, cases, stored, covering, readLedger, env }) {
+  const plan = { found: 0, kept: 0, excluded: noneExcluded() };
+  const noLedger = [];
+  for (const entry of entries) {
+    const ledger = readLedger(entry.path, env);
+    if (ledger === null) {
+      noLedger.push(entry.name);
+      continue;
+    }
+    const workDirs = rootsOf(entry.path);
+    const treeOf = treesOf(entry.path);
+    for (const { name, tasks } of ledger.plans) {
+      const finished = tasks.filter((task) => task.status === 'done');
+      if (finished.length === 0) continue;
+      const doc = readPlan(join(ledger.plansDir, `${name}.md`));
+      for (const task of finished) {
+        const section = doc?.tasks.get(task.id);
+        if (section !== undefined && (section.role ?? DEFAULT_ROLE) !== `roles:${role}`) continue;
+        plan.found += 1;
+        if (section === undefined) {
+          plan.excluded['no-plan'] += 1;
+          continue;
+        }
+        const id = caseId(role, `${entry.name}:${name}:${task.id}`);
+        const dir = join(cases, id);
+        if (existsSync(dir)) {
+          plan.kept += 1;
+          // Kept, so it covers its task whatever its check: a copy from another checkout would fail the same way.
+          covering.push(...stored.filter((c) => c.dir === dir));
+          continue;
+        }
+        const got = derivePlanCase(task, section, doc, { role, id, entry, workDirs });
+        let { reason } = got;
+        if (reason === undefined) {
+          const tree = treeOf(got.doc.original);
+          const brief = got.files[0].content;
+          if (covering.some((c) => treeOf(c.original) === tree || holdsBrief(c.dir, brief))) reason = 'duplicate';
+        }
+        if (reason !== undefined) {
+          plan.excluded[reason] += 1;
+          continue;
+        }
+        writeCase(dir, got.doc, got.files);
+        covering.push({ original: got.doc.original, dir });
+        plan.kept += 1;
+      }
+    }
+  }
+  return { plan, noLedger };
 }
 
 // Gives a stored case the goldModel it lacks; every other key stays. True when the case was written.
@@ -269,12 +426,15 @@ function writeCase(dir, doc, files) {
   renameSync(tmp, dir);
 }
 
-// Harvests the role's dispatches under the transcripts `root` into the case store of `evals`. `repos` is the loaded replay-repos
-// file; only its entries with a `path` are read, and only `repoName`'s when it is given. A stored case is kept as it is, but for
-// a missing goldModel (`filled`). Of the dispatches of one repository and commit, the earliest is kept. Returns the dispatch
-// count, the kept and filled counts and a count per exclusion reason. `env` gives the home whose plugins the replay can read.
-export function harvest({ role, repoName, root, evals, repos = {}, env = process.env }) {
-  const plugins = join(env.HOME || homedir(), '.claude', 'plugins');
+// Harvests the role's dispatches under the transcripts `root`, then the finished plan tasks of each entry's ledger, into the case
+// store of `evals`. `repos` is the loaded replay-repos file; only its entries with a `path` are read, and only `repoName`'s when
+// it is given. A stored case is kept as it is, but for a missing goldModel (`filled`). Of the dispatches of one repository and
+// commit, the earliest is kept. Returns the dispatch count, the kept and filled counts and a count per exclusion reason; the
+// same three for the plan tasks (`plan`), and the names of the repositories whose ledger was not read (`noLedger`). `env` gives
+// the home whose plugins the replay can read. `readLedger(path, env)` gives { plansDir, plans } of a repository, or null.
+export function harvest({ role, repoName, root, evals, repos = {}, env = process.env, readLedger = readTriqualLedger }) {
+  const home = env.HOME || homedir();
+  const plugins = join(home, '.claude', 'plugins');
   const entries = Object.entries(repos)
     .filter(([name, entry]) => entry.path !== undefined && (repoName === undefined || name === repoName))
     .map(([name, entry]) => ({
@@ -283,11 +443,14 @@ export function harvest({ role, repoName, root, evals, repos = {}, env = process
       holds: holdsOf(trimSlash(entry.path)),
       exclude: (entry.exclude ?? []).map(trimSlash),
     }));
-  const excluded = Object.fromEntries(REASONS.map((reason) => [reason, 0]));
+  const excluded = noneExcluded();
   const dispatches = findDispatches(root, role).sort((a, b) => Date.parse(a.dispatchedAt) - Date.parse(b.dispatchedAt));
   const cases = casesDir(evals);
   ensureDir(cases);
-  const commits = new Set(loadCases(evals, { role }).map((c) => `${c.repoName}\n${c.original}`));
+  const stored = loadCases(evals, { role });
+  const commits = new Set(stored.map((c) => `${c.repoName}\n${c.original}`));
+  const pluginDir = methodologyPluginDir(home);
+  const covering = stored.filter((c) => !namesLostBrief(c.prompt, pluginDir) && (c.check === undefined || c.check === 'pass'));
   let kept = 0;
   let filled = 0;
   for (const d of dispatches) {
@@ -307,7 +470,9 @@ export function harvest({ role, repoName, root, evals, repos = {}, env = process
     }
     commits.add(commit);
     writeCase(dir, got.doc, got.files);
+    covering.push({ original: got.doc.original, dir });
     kept += 1;
   }
-  return { found: dispatches.length, kept, filled, excluded };
+  const planTasks = harvestPlanTasks({ role, entries, cases, stored, covering, readLedger, env });
+  return { found: dispatches.length, kept, filled, excluded, ...planTasks };
 }
