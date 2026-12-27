@@ -11,7 +11,9 @@ import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { casesDir } from '../cli/lib/eval-matrix-cases.mjs';
 import { REASONS, caseId, harvest } from '../cli/lib/eval-matrix-harvest.mjs';
+import { briefOf, constraintsOf, promptOf } from '../cli/lib/eval-matrix-plan-tasks.mjs';
 import { main } from '../cli/eval.mjs';
+import { readTasks } from '../skills/executing-plans/scripts/lib/plan.mjs';
 
 // Invented repositories only, under one temporary directory. No git config or variable of the machine reaches git.
 const root = realpathSync(mkdtempSync(join(tmpdir(), 'matrix-harvest-')));
@@ -65,6 +67,9 @@ const listed = join(root, 'work', 'listed-repo');
 const unlisted = join(root, 'work', 'unlisted-repo');
 const sha = {};
 const repos = () => ({ 'listed-repo': { setup: `touch ${join(root, 'setup-ran')}`, timeoutSeconds: 30, path: listed } });
+const emptyLedger = () => ({ plansDir: join(root, 'no-plans'), plans: [] });
+const planned = join(root, 'work', 'planned-repo');
+const inPlanned = () => ({ 'planned-repo': { setup: 'true', path: planned } });
 
 before(() => {
   init(listed);
@@ -94,6 +99,11 @@ before(() => {
   sha.squashed = feature(listed, 'squashed', 'feat: squashed task', { committedAt: SQUASHED_AT });
   init(unlisted);
   sha.hidden = feature(unlisted, 'hidden', 'feat: hidden');
+  init(planned);
+  sha.one = feature(planned, 'one', 'feat: one');
+  sha.two = feature(planned, 'two', 'feat: two');
+  write(planned, 'test/only.test.mjs', "import test from 'node:test';\ntest('only', () => {});\n");
+  sha.only = commit(planned, 'test: only');
 });
 
 after(() => rmSync(root, { recursive: true, force: true }));
@@ -162,12 +172,13 @@ function logged(fn_) {
 }
 
 // Harvests the dispatches into a fresh store (or `evals`).
-function run(dispatches, { evals = fresh('evals-'), repos: listedRepos = repos(), repoName } = {}) {
-  const opts = { role: ROLE, repoName, root: transcripts(dispatches), evals, repos: listedRepos, env: process.env };
-  const { result: r, log } = logged(() => harvest(opts));
+function run(dispatches, { evals = fresh('evals-'), repos: listedRepos = repos(), repoName, readLedger = emptyLedger } = {}) {
+  const opts = { role: ROLE, repoName, root: transcripts(dispatches), evals, repos: listedRepos, env: process.env, readLedger };
+  const { result, log } = logged(() => harvest(opts));
+  const { plan, noLedger, ...r } = result;
   const dirOf = (id) => join(casesDir(evals), caseId(ROLE, id));
   return {
-    r, log, evals, dirOf,
+    r, plan, noLedger, log, evals, dirOf,
     has: (id) => existsSync(dirOf(id)),
     read: (id) => JSON.parse(readFileSync(join(dirOf(id), 'case.json'), 'utf8')),
     file: (id, name) => readFileSync(join(dirOf(id), 'files', name), 'utf8'),
@@ -443,8 +454,9 @@ test('each excluded dispatch counts once, under its reason', () => {
     dispatch('x9', 'quiet', sha.quiet),
     dispatch('x10', 'quiet', sha.quiet, { at: LATER }),
   ]);
-  assert.deepEqual(REASONS, ['no-subagent-transcript', 'brief-lost', 'no-commit', 'unreachable', 'no-tests', 'no-source', 'no-test-command', 'no-setup', 'duplicate']);
-  assert.deepEqual(r, { found: 10, kept: 1, filled: 0, excluded: Object.fromEntries(REASONS.map((reason) => [reason, 1])) });
+  assert.deepEqual(REASONS, ['no-subagent-transcript', 'brief-lost', 'no-commit', 'unreachable', 'no-tests', 'no-source', 'no-test-command', 'no-setup', 'duplicate', 'no-plan', 'plan-changed']);
+  const each = Object.fromEntries(REASONS.map((reason) => [reason, 1]));
+  assert.deepEqual(r, { found: 10, kept: 1, filled: 0, excluded: { ...each, 'no-plan': 0, 'plan-changed': 0 } });
   assert.deepEqual(readdirSync(casesDir(evals)), [caseId(ROLE, 'x9')]);
 });
 
@@ -683,7 +695,7 @@ test('an existing brief outside the work directories is its transcript copy, a p
 });
 
 // A HOME with the replay-repos file and transcripts, and the eval command run against it.
-async function cli(args, { dispatches = [], reposFile = repos(), env: extra = {} } = {}) {
+async function cli(args, { dispatches = [], reposFile = repos(), env: extra = {}, readLedger = emptyLedger } = {}) {
   const config = fresh('config-');
   mkdirSync(join(config, 'triqual'), { recursive: true });
   writeFileSync(join(config, 'triqual', 'replay-repos.json'), JSON.stringify(reposFile));
@@ -693,7 +705,7 @@ async function cli(args, { dispatches = [], reposFile = repos(), env: extra = {}
   };
   const out = { text: '', write(chunk) { this.text += chunk; return true; } };
   const err = { text: '', write(chunk) { this.text += chunk; return true; } };
-  const code = await main(['matrix', 'harvest', ...args], { env, stdout: out, stderr: err });
+  const code = await main(['matrix', 'harvest', ...args], { env, stdout: out, stderr: err, readLedger });
   return { code, out: out.text, err: err.text };
 }
 
@@ -702,10 +714,11 @@ test('the command prints counts and no transcript text', async () => {
     dispatches: [dispatch('c1', 'bee', sha.bee, { prompt: 'SECRET-BRIEF-MARKER bee.mjs' }), dispatch('c2', 'quiet', sha.quiet, { steps: null })],
   });
   assert.equal(got.code, 0);
-  assert.equal(got.out, 'tdd-implementer: dispatches 2, cases kept 1, goldModel filled 0; excluded no-subagent-transcript 1\n');
+  assert.equal(got.out, 'tdd-implementer: dispatches 2, cases kept 1, goldModel filled 0; excluded no-subagent-transcript 1\n'
+    + 'tdd-implementer: plan tasks 0, cases kept 0\n');
   assert.equal(got.err, '');
   const one = await cli(['--role=complex-implementer', '--repo', 'listed-repo'], { dispatches: [dispatch('c3', 'bee', sha.bee, { role: 'complex-implementer' })] });
-  assert.equal(one.out, 'complex-implementer: dispatches 1, cases kept 1, goldModel filled 0\n');
+  assert.equal(one.out, 'complex-implementer: dispatches 1, cases kept 1, goldModel filled 0\ncomplex-implementer: plan tasks 0, cases kept 0\n');
 });
 
 test('the command refuses bad usage, a bad repos file and an unreadable transcripts root', async () => {
@@ -773,4 +786,140 @@ test('a worktree the repository registers is held, wherever it is and whatever i
   } finally {
     git(listed, ['worktree', 'remove', '--force', wt]);
   }
+});
+
+const section = (n, name, { role = '**Role:** roles:tdd-implementer\n\n', command = `node --test test/${name}.test.mjs` } = {}) =>
+  `### Task ${n}: Add ${name}\n\n${role}Write src/${name}.mjs. Run \`${command}\`.\n\n`;
+const planText = (...tasks) => `# Demo Implementation Plan\n\n## Global Constraints\n\n- Keep it small.\n\n## Phase 1: Demo\n\n${tasks.join('')}`;
+const done = (id, commit, over = {}) => ({ id, status: 'done', since: Date.parse(LATER), commits: [commit], ...over });
+// The reader of a ledger with one plan `demo`, whose document was last modified at `modified`.
+function ledgerOf(text, tasks, { modified = OLD } = {}) {
+  const plansDir = fresh('plans-');
+  const file = join(plansDir, 'demo.md');
+  writeFileSync(file, text);
+  utimesSync(file, new Date(modified), new Date(modified));
+  return () => ({ plansDir, plans: [{ name: 'demo', tasks }] });
+}
+const planRun = (readLedger, opts = {}) => run([], { repos: inPlanned(), readLedger, ...opts });
+const reasons = (over) => ({ ...none(), ...over });
+
+test('harvest writes one case per finished plan task of the role, and a second run keeps them', () => {
+  const text = planText(section(1, 'one'), section(2, 'two', { role: '' }), section(3, 'three', { role: '**Role:** roles:complex-implementer\n\n' }));
+  const tasks = [done('T1', sha.one), done('T2', sha.two), done('T3', sha.two), { id: 'T4', status: 'todo', since: null, commits: [] }];
+  const readLedger = ledgerOf(text, tasks);
+  const first = planRun(readLedger);
+  assert.deepEqual(first.plan, { found: 2, kept: 2, excluded: none() });
+  const id = 'planned-repo:demo:T1';
+  assert.deepEqual(first.read(id), {
+    v: 1, id: caseId(ROLE, id), role: ROLE, dispatchedAt: '2026-11-20T10:00:30.000Z', repo: planned, repoName: 'planned-repo',
+    base: git(planned, ['rev-parse', `${sha.one}^`]).trim(), original: sha.one,
+    prompt: promptOf({ n: 1, title: 'Add one', constraints: constraintsOf(text) }), hiddenTests: ['test/one.test.mjs'],
+    supportFiles: [], testCommand: 'node --test test/one.test.mjs', originalUsd: null, goldModel: null,
+  });
+  assert.equal(first.file(id, 'task-1-brief.md'), briefOf(text, readTasks(text)[0]));
+  assert.equal(first.file(id, 'global-constraints.md'), constraintsOf(text));
+  assert.deepEqual(planRun(readLedger, { evals: first.evals }).plan, { found: 2, kept: 2, excluded: none() });
+  assert.equal(readdirSync(casesDir(first.evals)).length, 2);
+});
+
+test('the repository path is rewritten, a short sha is resolved and a commit of another repository is unreachable', () => {
+  const text = planText(section(1, 'one', { command: `node --test ${planned}/test/one.test.mjs` }), section(2, 'two'), section(3, 'three'))
+    .replace('- Keep it small.', `- Work in ${planned}.`);
+  const r = planRun(ledgerOf(text, [done('T1', sha.one.slice(0, 8)), done('T2', `ext:../other@${sha.two.slice(0, 8)}`), done('T3', sha.one, { commits: [] })]));
+  assert.deepEqual(r.plan, { found: 3, kept: 1, excluded: reasons({ unreachable: 1, 'no-commit': 1 }) });
+  const id = 'planned-repo:demo:T1';
+  assert.equal(r.read(id).original, sha.one);
+  assert.equal(r.read(id).testCommand, 'node --test {{WORK}}/test/one.test.mjs');
+  const brief = r.file(id, 'task-1-brief.md');
+  assert.ok(brief.includes('{{WORK}}/test/one.test.mjs') && !brief.includes(planned));
+  assert.equal(r.file(id, 'global-constraints.md'), '## Global Constraints\n\n- Work in {{WORK}}.\n\n');
+  assert.ok(!r.log.some((line) => line.includes('ext:')));
+});
+
+test('a plan changed after the task, a task the plan lacks and a text with no command are left out', () => {
+  const unnamed = planText(section(1, 'one', { command: 'node --test test/other.test.mjs' }));
+  assert.deepEqual(planRun(ledgerOf(unnamed, [done('T1', sha.one), done('T9', sha.one)])).plan.excluded,
+    reasons({ 'no-test-command': 1, 'no-plan': 1 }));
+  const text = planText(section(1, 'one'));
+  // newer than the task's last ledger event; newer than the commit's author date only; no ledger time at all
+  for (const [modified, over] of [['2026-11-21T00:00:00Z', {}], ['2026-11-20T10:00:10Z', {}], [OLD, { since: null }]]) {
+    assert.deepEqual(planRun(ledgerOf(text, [done('T1', sha.one, over)], { modified })).plan.excluded, reasons({ 'plan-changed': 1 }), modified);
+  }
+  const gone = () => ({ plansDir: fresh('plans-'), plans: [{ name: 'absent', tasks: [done('T1', sha.one)] }] });
+  assert.deepEqual(planRun(gone).plan.excluded, reasons({ 'no-plan': 1 }));
+});
+
+test('a commit of tests alone has no source, and the exclude list of the repository applies to a plan task', () => {
+  const only = ledgerOf(planText(section(1, 'only')), [done('T1', sha.only)]);
+  const excluding = (...paths) => ({ repos: { 'planned-repo': { setup: 'true', path: planned, exclude: paths } } });
+  assert.deepEqual(planRun(only).plan, { found: 1, kept: 0, excluded: reasons({ 'no-source': 1 }) });
+  assert.deepEqual(planRun(only, excluding('test/only.test.mjs')).plan, { found: 1, kept: 0, excluded: reasons({ 'no-tests': 1 }) });
+  const one = ledgerOf(planText(section(1, 'one')), [done('T1', sha.one)]);
+  assert.deepEqual(planRun(one, excluding('src')).plan, { found: 1, kept: 0, excluded: reasons({ 'no-source': 1 }) });
+});
+
+// A case already in the store: the fields given, and its brief files.
+function stored(evals, over, files = {}) {
+  const dir = join(casesDir(evals), 'stored');
+  mkdirSync(join(dir, 'files'), { recursive: true });
+  writeFileSync(join(dir, 'case.json'), JSON.stringify({ v: 1, id: 'stored', role: ROLE, repoName: 'planned-repo', original: GHOST, prompt: 'Add one.', ...over }));
+  for (const [name, body] of Object.entries(files)) writeFileSync(join(dir, 'files', name), body);
+}
+
+test('a task a stored case already covers is a duplicate, unless that case cannot run', () => {
+  const text = planText(section(1, 'one'));
+  const readLedger = ledgerOf(text, [done('T1', sha.one)]);
+  const brief = briefOf(text, readTasks(text)[0]);
+  const outcome = (over, files) => {
+    const evals = fresh('evals-');
+    stored(evals, over, files);
+    return planRun(readLedger, { evals }).plan;
+  };
+  const duplicate = { found: 1, kept: 0, excluded: reasons({ duplicate: 1 }) };
+  const written = { found: 1, kept: 1, excluded: none() };
+  assert.deepEqual(outcome({ original: sha.one }), duplicate);
+  assert.deepEqual(outcome({ original: sha.one, check: 'pass', fair: false }), duplicate);
+  assert.deepEqual(outcome({}, { 'brief.md': `\n${brief}\n` }), duplicate);
+  assert.deepEqual(outcome({ original: sha.one, check: 'fails-at-original', fair: false }), written);
+  assert.deepEqual(outcome({ original: sha.one, prompt: 'Read /nowhere/briefs/task.md' }), written);
+});
+
+test('a commit already written in this run, from a dispatch or from another checkout, is written once', () => {
+  const copy = join(fresh('copy-'), 'planned-copy');
+  git(root, ['clone', '-q', planned, copy]);
+  const readLedger = ledgerOf(planText(section(1, 'one'), section(2, 'two')), [done('T1', sha.one), done('T2', sha.two)]);
+  const both = { ...inPlanned(), 'planned-copy': { setup: 'true', path: copy } };
+  const r = run([dispatch('p1', 'one', sha.one, { cwd: planned })], { repos: both, readLedger });
+  assert.deepEqual(r.plan, { found: 4, kept: 1, excluded: reasons({ duplicate: 3 }) });
+});
+
+test('a plan-task case kept by id that cannot run still stops its copy from another checkout', () => {
+  const copy = join(fresh('copy-'), 'planned-copy');
+  git(root, ['clone', '-q', planned, copy]);
+  const readLedger = ledgerOf(planText(section(1, 'one')), [done('T1', sha.one)]);
+  const first = planRun(readLedger);
+  const file = join(casesDir(first.evals), caseId(ROLE, 'planned-repo:demo:T1'), 'case.json');
+  writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), check: 'fails-at-original', fair: false }));
+  const both = { ...inPlanned(), 'planned-copy': { setup: 'true', path: copy } };
+  assert.deepEqual(run([], { repos: both, readLedger, evals: first.evals }).plan, { found: 2, kept: 1, excluded: reasons({ duplicate: 1 }) });
+});
+
+test('a repository without a ledger adds no task and is named', () => {
+  const seen = [];
+  const r = run([dispatch('n1', 'bee', sha.bee)], { readLedger: (path, env) => { seen.push([path, env === process.env]); return null; } });
+  assert.deepEqual(seen, [[listed, true]]);
+  assert.deepEqual(r.plan, { found: 0, kept: 0, excluded: none() });
+  assert.deepEqual(r.noLedger, ['listed-repo']);
+  assert.deepEqual(r.r, { found: 1, kept: 1, filled: 0, excluded: none() });
+});
+
+test('the command prints the plan-task line, and names a repository with no ledger', async () => {
+  const without = await cli(['--role', ROLE], { readLedger: () => null });
+  assert.equal(without.code, 0);
+  assert.equal(without.out.split('\n')[1], 'tdd-implementer: plan tasks 0, cases kept 0');
+  assert.equal(without.err, 'no task ledger for listed-repo: its plan tasks were not read\n');
+  const readLedger = ledgerOf(planText(section(1, 'one')), [done('T1', sha.one), done('T9', sha.one)]);
+  const some = await cli(['--role', ROLE], { reposFile: inPlanned(), readLedger });
+  assert.equal(some.out.split('\n')[1], 'tdd-implementer: plan tasks 2, cases kept 1; excluded no-plan 1');
+  assert.match((await cli(['--help'])).out, /finished plan tasks/);
 });

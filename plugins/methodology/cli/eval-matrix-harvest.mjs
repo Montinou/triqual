@@ -1,5 +1,6 @@
-// `triqual eval matrix harvest --role <R> [--repo <name>]`: harvests past dispatches of a role into replay cases
-// (cli/lib/eval-matrix-harvest.mjs) under <evals dir>/replay/cases/<id>/. Prints counts only, never transcript or case text.
+// `triqual eval matrix harvest --role <R> [--repo <name>]`: harvests past dispatches and finished plan tasks of a role into replay
+// cases (cli/lib/eval-matrix-harvest.mjs) under <evals dir>/replay/cases/<id>/. Prints counts and repository names, never
+// transcript, plan or case text.
 // Exit codes: 0 done (or --help); 1 the transcripts root is unreadable or the harvest failed; 2 usage (no or unknown role,
 // unknown or valueless flag, a --repo the replay-repos file does not give a path for, an invalid replay-repos file).
 // node: built-ins and the eval libraries only. main() is exported for tests and runs only when this file is the entry point.
@@ -7,6 +8,7 @@ import { realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { REASONS, harvest } from './lib/eval-matrix-harvest.mjs';
+import { readLedger as readTriqualLedger } from './lib/eval-matrix-plan-tasks.mjs';
 import { loadReplayRepos, replayReposPath } from './lib/eval-matrix-repos.mjs';
 import { evalsDir, transcriptsRoot } from './lib/eval-paths.mjs';
 
@@ -20,8 +22,11 @@ const USAGE = [
   '  triqual eval matrix harvest --role <R> [--repo <name>]',
   `      Reads the past dispatches of role <R> (${ROLES.join(' or ')}) from the Claude Code transcripts and writes one replay case per`,
   '      task with tests and source to <evals dir>/replay/cases/<id>/ (case.json and the recovered briefs). A stored case is never',
-  '      rewritten; only a missing goldModel is filled. No test command, setup or model runs. Prints counts only:',
-  '      `<role>: dispatches <n>, cases kept <n>, goldModel filled <n>; excluded <reason> <n>, ...`.',
+  '      rewritten; only a missing goldModel is filled. No test command, setup or model runs.',
+  '      It also reads the finished plan tasks of each listed repository (`triqual tasks export`) and writes one case per',
+  '      task of the role. Prints counts only, and names a repository whose task ledger was not read:',
+  '      `<role>: dispatches <n>, cases kept <n>, goldModel filled <n>; excluded <reason> <n>, ...`',
+  '      `<role>: plan tasks <n>, cases kept <n>; excluded <reason> <n>, ...`.',
   '      Only repositories of ~/.config/triqual/replay-repos.json (or $XDG_CONFIG_HOME/triqual/) with a "path" are read:',
   '      { "<name>": { "setup": "<shell command>", "path": "<absolute path>", "exclude": ["<relative path>"] } }.',
   '      An "exclude" path is literal: `*`, `?`, `[`, `\\` and `.` are refused at load, and a mistyped or case-mismatched one',
@@ -46,13 +51,18 @@ function parseArgs(argv) {
   return { opts };
 }
 
-function textLine(role, { found, kept, filled, excluded }) {
+// `; excluded <reason> <n>, ...` for the reasons with a count, or nothing.
+function excludedTail(excluded) {
   const reasons = REASONS.filter((reason) => excluded[reason] > 0).map((reason) => `${reason} ${excluded[reason]}`);
-  const tail = reasons.length > 0 ? `; excluded ${reasons.join(', ')}` : '';
-  return `${role}: dispatches ${found}, cases kept ${kept}, goldModel filled ${filled}${tail}\n`;
+  return reasons.length > 0 ? `; excluded ${reasons.join(', ')}` : '';
 }
 
-export async function main(argv, { env = process.env, stdout = process.stdout, stderr = process.stderr } = {}) {
+function textLines(role, { found, kept, filled, excluded, plan }) {
+  return `${role}: dispatches ${found}, cases kept ${kept}, goldModel filled ${filled}${excludedTail(excluded)}\n`
+    + `${role}: plan tasks ${plan.found}, cases kept ${plan.kept}${excludedTail(plan.excluded)}\n`;
+}
+
+export async function main(argv, { env = process.env, stdout = process.stdout, stderr = process.stderr, readLedger = readTriqualLedger } = {}) {
   const usage = (m) => { stderr.write(`triqual eval matrix harvest: ${m}\n${USAGE}`); return 2; };
   if (argv.includes('--help') || argv.includes('-h')) { stdout.write(USAGE); return 0; }
   const { opts, error } = parseArgs(argv);
@@ -76,12 +86,13 @@ export async function main(argv, { env = process.env, stdout = process.stdout, s
 
   let result;
   try {
-    result = harvest({ role: opts.role, repoName: opts.repo, root, evals: evalsDir(env, home), repos, env });
+    result = harvest({ role: opts.role, repoName: opts.repo, root, evals: evalsDir(env, home), repos, env, readLedger });
   } catch (err) {
     stderr.write(`triqual eval matrix harvest: harvest failed: ${err?.code ?? 'error'}\n`);
     return 1;
   }
-  stdout.write(textLine(opts.role, result));
+  stdout.write(textLines(opts.role, result));
+  for (const name of result.noLedger) stderr.write(`no task ledger for ${name}: its plan tasks were not read\n`);
   return 0;
 }
 
