@@ -1,13 +1,15 @@
 // The report of the model x effort matrix for one role: one row per role hash, model and effort with the pass rate over the
-// cases (clustered by case), the cost and time figures, the saturated cases and the finalists that run 1 picks. Where coverage
-// is uneven, a unit with no result is left out of the count and never counted as failed. Pure: the rows, errors and cases are
-// given. Groups by the row's model and effort, never by modelsSeen. node: built-ins only.
-import { quantile } from './eval-stats.mjs';
-import { bootstrapMean } from './eval-matrix-stats.mjs';
+// cases (clustered by case), the cost and time figures, the stops, the saturated cases and the finalists that run 1 picks.
+// Where coverage is uneven, a unit with no result is left out of the count and never counted as failed. Pure: the rows, errors
+// and cases are given. Groups by the row's model and effort, never by modelsSeen. node: built-ins only.
+import { quantile, wilson } from './eval-stats.mjs';
 import { withoutUnfair } from './eval-matrix-cases.mjs';
 
 // The effort levels, lowest first.
 export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+
+// The two-sided 95% value of the standard normal.
+const Z95 = 1.959963984540054;
 
 const bare = (role) => String(role ?? '').replace(/^roles:/, '');
 const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
@@ -19,6 +21,8 @@ const p90 = (values) => quantile(sortedFinite(values), 0.9);
 const keyOf = (r) => JSON.stringify([r.roleHash, r.model, r.effort]);
 const nameOf = (g) => `${g.model}/${g.effort}@${g.roleHash}`;
 const passed = (r) => r.outcome === 'pass';
+// An agent that stopped to ask instead of finishing, and did not pass anyway. Rows written before the status key have none.
+const stopped = (r) => (r.status === 'BLOCKED' || r.status === 'NEEDS_CONTEXT') && !passed(r);
 const caseSet = (rs) => new Set(rs.map((r) => r.case));
 // The case ids every set of a non-empty list holds.
 const shared = (sets) => sets.reduce((all, set) => new Set([...all].filter((id) => set.has(id))));
@@ -77,6 +81,33 @@ function coverageNote(groups, hash) {
   return `Run 1 coverage is incomplete (cases with a result): ${short.join(', ')}. Finalists are compared only on shared cases.`;
 }
 
+// Per case with a stop, [stops, rows] over every combination, ids sorted.
+function stopsByCaseOf(rows) {
+  const out = [];
+  for (const id of [...caseSet(rows)].sort()) {
+    const mine = rows.filter((r) => r.case === id);
+    const stops = mine.filter(stopped).length;
+    if (stops > 0) out.push([id, [stops, mine.length]]);
+  }
+  return Object.fromEntries(out);
+}
+
+// The notes about the label and status the rows were written with: the cases of the store whose label is no longer a row's,
+// and the count of the rows that carry no status.
+function stampNotes(rows, cases) {
+  const labels = new Map(cases.map((c) => [c.id, typeof c.fair === 'boolean' ? c.fair : null]));
+  const changed = caseSet(rows.filter((r) => Object.hasOwn(r, 'fair') && labels.has(r.case) && r.fair !== labels.get(r.case)));
+  const unstamped = rows.filter((r) => !Object.hasOwn(r, 'status')).length;
+  const notes = [];
+  if (changed.size > 0) {
+    notes.push(`Label changed after the run for case(s) ${[...changed].sort().join(', ')}: their rows were written under another label.`);
+  }
+  if (unstamped > 0) {
+    notes.push(`${unstamped} row(s) were written before rows carried a status and a label: their stops and label changes are not shown.`);
+  }
+  return notes;
+}
+
 // One row of the table for one combination; with no result rows its rates and figures are null.
 function rowOf(group, goldOf) {
   const byCase = new Map();
@@ -106,7 +137,7 @@ function rowOf(group, goldOf) {
     effort: group.effort,
     cases: byCase.size,
     passRate: values.length > 0 ? mean(values) : null,
-    ci: bootstrapMean(values),
+    ci: values.length > 0 ? wilson(values.reduce((sum, v) => sum + v, 0), values.length, Z95) : null,
     allRunsShare: values.length > 0 ? values.filter((v) => v === 1).length / values.length : null,
     medianUsd: median(all.map((r) => r.usd)),
     medianSeconds: median(all.map((r) => r.seconds)),
@@ -115,14 +146,14 @@ function rowOf(group, goldOf) {
     timeouts: all.filter((r) => r.outcome === 'timeout').length,
     refusals: all.filter((r) => r.outcome === 'refusal').length,
     errors: group.errors,
+    stops: all.filter(stopped).length,
     byGoldModel: Object.fromEntries([...byGold].map(([gold, vs]) => [gold, mean(vs)])),
   };
 }
 
 export function matrixReport({ rows, errors, cases, role }) {
-  const { kept: [mine, failures], note: unfair } = withoutUnfair(
-    cases, rows.filter((r) => bare(r.role) === role), errors.filter((e) => bare(e.role) === role),
-  );
+  const all = rows.filter((r) => bare(r.role) === role);
+  const { kept: [mine, failures], note: unfair } = withoutUnfair(cases, all, errors.filter((e) => bare(e.role) === role));
   // A result whose model check failed did not run the arm's model: it is an error of its combination, not a result.
   const valid = mine.filter((r) => r.modelOk !== false);
   const kase = new Map(cases.map((c) => [c.id, c]));
@@ -164,6 +195,7 @@ export function matrixReport({ rows, errors, cases, role }) {
   if (role === 'complex-implementer') {
     notes.push('complex-implementer is scored on the tdd-implementer cases, which are easier than its real dispatches, so its pass rates read high.');
   }
+  notes.push(...stampNotes(all, cases));
   return {
     rows: sorted.map((g) => rowOf(g, goldOf)),
     noiseFloor,
@@ -171,6 +203,7 @@ export function matrixReport({ rows, errors, cases, role }) {
     saturated: ranBy.map(([id]) => id),
     ...(partial && { saturatedBy: Object.fromEntries(ranBy) }),
     finalists: finalistsOf(valid, hash),
+    stopsByCase: stopsByCaseOf(valid),
     notes,
   };
 }

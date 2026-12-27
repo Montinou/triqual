@@ -114,7 +114,7 @@ test('one row per role hash, model and effort with every column', () => {
   const r = matrixReport({ rows: threeCaseRows(), errors: [], cases: CASES3, role: 'tdd-implementer' });
   assert.deepEqual(Object.keys(r.rows[0]), [
     'roleHash', 'model', 'effort', 'cases', 'passRate', 'ci', 'allRunsShare', 'medianUsd', 'medianSeconds', 'p90Seconds',
-    'cacheReadShare', 'timeouts', 'refusals', 'errors', 'byGoldModel']);
+    'cacheReadShare', 'timeouts', 'refusals', 'errors', 'stops', 'byGoldModel']);
   assert.equal(r.rows.length, 1);
 });
 
@@ -262,7 +262,7 @@ test('a combination with only errors, or only rows of another model, has a row w
   assert.deepEqual(r.rows.map((x) => `${x.model}/${x.effort}`), [`${OPUS}/low`, `${SONNET}/high`, `${SONNET}/max`]);
   assert.deepEqual(r.rows[2], {
     roleHash: 'h2', model: SONNET, effort: 'max', cases: 0, passRate: null, ci: null, allRunsShare: null, medianUsd: null,
-    medianSeconds: null, p90Seconds: null, cacheReadShare: null, timeouts: 0, refusals: 0, errors: 2, byGoldModel: {},
+    medianSeconds: null, p90Seconds: null, cacheReadShare: null, timeouts: 0, refusals: 0, errors: 2, stops: 0, byGoldModel: {},
   });
   assert.equal(r.rows[1].errors, 1);
   assert.equal(r.rows[1].passRate, null);
@@ -287,7 +287,7 @@ test('the CLI names the noise floor combination, the errors-only row and how man
   assert.equal(code, 0);
   assert.match(out, /\nnoise floor: 1\.000 \(1\/sqrt\(cases x runs\)\), of claude-sonnet-5-6\/low@h2, the combination with the fewest units\n/);
   assert.match(out, /\nsaturated: c1, c2 \(run by 1 of 2 combinations\)\n/);
-  assert.match(out, /h2\s+claude-sonnet-5-6\s+max\s+0\s+-\s+-\s+-\s+-\s+-\s+-\s+-\s+0\s+0\s+1\s+-\n/);
+  assert.match(out, /h2\s+claude-sonnet-5-6\s+max\s+0\s+-\s+-\s+-\s+-\s+-\s+-\s+-\s+0\s+0\s+1\s+0\s+-\n/);
 }));
 
 test('with even coverage the noise floor and saturated lines name no combination', () => withStore(async ({ evals, env }) => {
@@ -296,7 +296,7 @@ test('with even coverage the noise floor and saturated lines name no combination
   assert.match(text.out, /\nnoise floor: 0\.707 \(1\/sqrt\(cases x runs\)\)\nsaturated: c1, c2\n/);
   assert.doesNotMatch(text.out, /incomplete/);
   const report = JSON.parse((await runCli(['--role', 'tdd-implementer', '--json'], env)).out);
-  assert.deepEqual(Object.keys(report), ['rows', 'noiseFloor', 'saturated', 'finalists', 'notes']);
+  assert.deepEqual(Object.keys(report), ['rows', 'noiseFloor', 'saturated', 'finalists', 'stopsByCase', 'notes']);
 }));
 
 test('the notes say run 1 picks and does not rank, and for complex-implementer that the cases are easier', () => {
@@ -375,4 +375,49 @@ test('the rows of a case marked fair: false are left out with a note, the rows o
   assert.deepEqual([r.rows[0].cases, r.rows[0].passRate, r.rows[0].errors], [2, 1, 0]);
   assert.deepEqual(r.saturated, ['c1', 'c3']);
   assert.ok(r.notes.includes('2 row(s) of 1 case(s) marked fair: false are left out'), r.notes.join('; '));
+});
+
+test('ci is the 95% Wilson interval over the cases', () => {
+  const ci = (n, passes) => finalistsOfRows(combo(OPUS, 'low', names(n), passing(passes))).rows[0].ci.map((v) => Number(v.toFixed(3)));
+  assert.deepEqual(ci(13, 13), [0.772, 1]);
+  assert.deepEqual(ci(13, 12), [0.667, 0.986]);
+  assert.deepEqual(ci(2, 0), [0, 0.658]);
+});
+
+test('a stop is a blocked or needs-context row that did not pass', () => {
+  const rows = [
+    row({ case: 'c1', outcome: 'no-change', status: 'BLOCKED', fair: true }),
+    row({ case: 'c2', outcome: 'tests-failed', status: 'NEEDS_CONTEXT', fair: true }),
+    row({ case: 'c3', outcome: 'pass', status: 'BLOCKED', fair: true }),
+    row({ case: 'c4', outcome: 'tests-failed', status: 'DONE', fair: true }),
+    row({ case: 'c1', run: 2, outcome: 'pass', status: 'DONE', fair: true }),
+  ];
+  const r = finalistsOfRows(rows);
+  assert.equal(r.rows[0].stops, 2);
+  assert.deepEqual(r.stopsByCase, { c1: [1, 2], c2: [1, 1] });
+});
+
+test('a label that changed after the run is named, also when its rows left the table; rows without the keys are counted', () => {
+  const store = [{ id: 'c1', fair: false }, { id: 'c2', fair: true }, { id: 'c3' }].map((c) => ({ ...c, role: 'tdd-implementer' }));
+  const rows = [
+    row({ case: 'c1', status: 'DONE', fair: true }), row({ case: 'c2', status: 'DONE', fair: true }),
+    row({ case: 'c3', status: 'DONE', fair: true }), row({ case: 'c2', run: 2 }), row({ case: 'gone', status: 'DONE', fair: true }),
+  ];
+  const { notes } = matrixReport({ rows, errors: [], cases: store, role: 'tdd-implementer' });
+  assert.ok(notes.includes('Label changed after the run for case(s) c1, c3: their rows were written under another label.'), notes.join('; '));
+  assert.ok(notes.includes('1 row(s) were written before rows carried a status and a label: their stops and label changes are not shown.'));
+});
+
+test('the command prints the interval, the stops column and the stops by case', async () => {
+  await withStore(async ({ evals, env }) => {
+    writeCases(evals, cases(...names(13).map((id) => [id, OPUS])));
+    for (const id of names(13)) appendResult(evals, row({ case: id, status: 'DONE', fair: true }));
+    const clean = await runCli(['--role', 'tdd-implementer'], env);
+    assert.match(clean.out, /77%-100%/);
+    assert.match(clean.out, /errors\s+stops\s+by gold model\n/);
+    assert.doesNotMatch(clean.out, /stops by case/);
+    appendResult(evals, row({ case: 'c1', run: 2, outcome: 'no-change', status: 'BLOCKED', fair: true }));
+    const stopped = await runCli(['--role', 'tdd-implementer'], env);
+    assert.match(stopped.out, /\nsaturated: [^\n]*\nstops by case: c1 1\/2\n/);
+  });
 });
