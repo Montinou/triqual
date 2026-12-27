@@ -7,6 +7,7 @@ import { dirname, join } from 'node:path';
 import { main as evalMain } from '../cli/eval.mjs';
 import { main } from '../cli/eval-matrix-screen.mjs';
 import { casesDir } from '../cli/lib/eval-matrix-cases.mjs';
+import { cleanerOf } from '../cli/lib/eval-matrix-clean.mjs';
 import { gitEnv, replayReposPath } from '../cli/lib/eval-matrix-repos.mjs';
 import { SCREEN_MODEL } from '../cli/lib/eval-matrix-screen.mjs';
 
@@ -341,5 +342,50 @@ test('an empty subscription token is refused before anything runs', async () => 
   const r = await screen(fx);
   assert.equal(r.code, 1);
   assert.match(r.err, /empty token/);
+  assert.deepEqual([r.wraps.length, r.calls.length], [0, 0]);
+});
+
+const listNames = (fx) => write(join(fx.evals, 'review', 'names.txt'), 'Zelmira Quintanar\n');
+
+test('what the model reads is cleaned as one text, and quotes are matched against it', async () => {
+  git('checkout', '-q', '-b', 'named', original);
+  // The hidden test holds the surname alone, in a part without the full name: only cleaning the material as one text replaces it there.
+  const named = commit({
+    'src/b.mjs': '// kept by Zelmira Quintanar\nexport const mul = (a, b) => a * b;\n',
+    'test/b.test.mjs': `${HIDDEN}// asked by Quintanar\n`,
+  });
+  git('checkout', '-q', 'main');
+  const fx = fixture({ cases: [{ original: named, check: 'pass' }] });
+  listNames(fx);
+  const quote = cleanerOf(fx.evals)('// kept by Zelmira Quintanar');
+  const r = await screen(fx, { replies: [answer('unfair', [quote])] });
+  assert.doesNotMatch(r.calls[0].input, /Zelmira|Quintanar/);
+  assert.equal(fx.read().fair, false);
+});
+
+test('a case cleaning would change is failed, neither checked nor asked', async () => {
+  const fx = fixture();
+  listNames(fx);
+  write(join(dirname(fx.file('case-1')), 'files', 'brief.md'), 'For Zelmira Quintanar.\n');
+  const stored = readFileSync(fx.file('case-1'), 'utf8');
+  const r = await screen(fx);
+  assert.equal(r.out, 'checked 0\nfailed 1: case-1\nfair 0\nunfair 0\nunknown 0\n');
+  assert.equal(readFileSync(fx.file('case-1'), 'utf8'), stored);
+  assert.deepEqual([r.wraps.length, r.calls.length], [0, 0]);
+});
+
+test('a case cleaning leaves alone is sent as without a names list', async () => {
+  const plain = await screen(fixture({ cases: [{ check: 'pass' }] }));
+  const fx = fixture({ cases: [{ check: 'pass' }] });
+  listNames(fx);
+  assert.equal((await screen(fx)).calls[0].input, plain.calls[0].input);
+});
+
+test('a names list that cannot be read stops the screen before any check or model', async () => {
+  const fx = fixture();
+  mkdirSync(join(fx.evals, 'review', 'names.txt'), { recursive: true });
+  const r = await screen(fx);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /triqual eval matrix screen: renders: the names list cannot be read/);
   assert.deepEqual([r.wraps.length, r.calls.length], [0, 0]);
 });

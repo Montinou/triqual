@@ -9,6 +9,7 @@ import { askModel } from './eval-ask.mjs';
 import { childEnv, withChain } from './eval-auth.mjs';
 import { hasEmptyToken, methodologyPluginDir, subscriptionEntries } from './eval-matrix-agent.mjs';
 import { loadCases, namesLostBrief, writeCaseJson } from './eval-matrix-cases.mjs';
+import { changedByCleaning, cleanerOf } from './eval-matrix-clean.mjs';
 import { existsAt } from './eval-matrix-git.mjs';
 import { validateCase } from './eval-matrix-grade.mjs';
 import { gitEnv, isExcluded, runShell, sourceRepo } from './eval-matrix-repos.mjs';
@@ -130,10 +131,11 @@ function caseParts(kase, { repo, entry }) {
   ];
 }
 
-// true (fair), false (unfair) or null (`fair` stays unset). `unfair` needs a quote, and every quote must be in the case.
-function fairness({ verdict, quotes }, parts) {
+// true (fair), false (unfair) or null (`fair` stays unset). `unfair` needs a quote, and every quote must be in the material the
+// model read (cleaned, as sent).
+function fairness({ verdict, quotes }, material) {
   if (verdict === 'fair') return true;
-  const found = (q) => typeof q === 'string' && q.trim() !== '' && parts.some((p) => p.text.includes(q));
+  const found = (q) => typeof q === 'string' && q.trim() !== '' && material.includes(q);
   return verdict === 'unfair' && Array.isArray(quotes) && quotes.length > 0 && quotes.every(found) ? false : null;
 }
 
@@ -145,11 +147,15 @@ export async function screenCases({ role, evals, repos, env, home, chain, spawn,
   const entries = subscriptionEntries(chain);
   if (entries.length === 0) throw new Error('the credential chain has no subscription entry (a paid entry is never used)');
   if (hasEmptyToken(entries, env.HOME || home)) throw new Error('a credential entry has an empty token');
+  // What the model reads is cleaned as one text; a names list that cannot be read throws here, before any case is loaded.
+  const clean = cleanerOf(evals);
   const out = { checked: [], failed: [], fair: [], unfair: [], unknown: [] };
-  // A case whose brief is not there cannot be run: it is neither checked nor asked, and stays as it was.
+  // A case whose brief is not there, or that cleaning would change, cannot be sent as it is: it is neither checked nor asked,
+  // and stays as it was. A case file that cannot be read throws (the read error stops the screen).
   const pluginDir = methodologyPluginDir(env.HOME || home);
   const cases = loadCases(evals, { role }).filter((kase) => {
-    if (!namesLostBrief(kase.prompt, pluginDir)) return true;
+    const changed = changedByCleaning(kase, clean);
+    if (!changed && !namesLostBrief(kase.prompt, pluginDir)) return true;
     out.failed.push(kase.id);
     return false;
   });
@@ -192,13 +198,14 @@ export async function screenCases({ role, evals, repos, env, home, chain, spawn,
       const source = sourceOf(kase, repos);
       parts = source && caseParts(kase, source);
     } catch { /* counted as failed */ }
-    const input = parts && `${INSTRUCTIONS}\n\n${parts.map((p) => `## ${p.title}\n\n${p.text}`).join('\n\n')}\n`;
+    const material = parts && clean(parts.map((p) => `## ${p.title}\n\n${p.text}`).join('\n\n'));
+    const input = material && `${INSTRUCTIONS}\n\n${material}\n`;
     const answer = input && (await asker.run(input)).result.answer;
     if (!answer) {
       out.failed.push(kase.id);
       continue;
     }
-    const fair = fairness(answer, parts);
+    const fair = fairness(answer, material);
     if (fair === null) out.unknown.push(kase.id);
     else {
       store(kase, { fair, fairWhy: String(answer.why ?? '') });
