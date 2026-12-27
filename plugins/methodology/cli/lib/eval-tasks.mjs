@@ -14,8 +14,8 @@ const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
 const asArray = (v) => (Array.isArray(v) ? v : []);
 // A subagent the orchestrator names after its task: `T<N> <role>`.
 const TASK_DESCRIPTION = /^T(\d+) (\S+)$/;
-const TASKS_TIMEOUT_MS = 10_000;
-const TASKS_BUFFER = 64 * 1024 * 1024;
+export const TASKS_TIMEOUT_MS = 10_000;
+export const TASKS_BUFFER = 64 * 1024 * 1024;
 const HOUR_MS = 3_600_000;
 const BLOCKING = ['critical', 'important'];
 
