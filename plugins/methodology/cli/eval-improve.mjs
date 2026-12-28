@@ -9,7 +9,7 @@
 // round; a session that became excluded loses its kept render; one session's failure fails the step, not the others); (4) `review propose --accept`; (5) `check`, then `judge` over the sample for each judge category;
 // (6) `referee`; (7) score every category (appended to <evals>/scores.jsonl as `eval score` does) and validate every judge
 // category; (8) the failure rates. A session with nothing to judge is skipped by steps 4 to 6 (not an error, not left). It
-// writes <evals>/rounds/<YYYY-MM-DDTHHMMSSZ>.json (0600) and prints at most 30 lines: the
+// writes <evals>/rounds/<YYYY-MM-DDTHHMMSSZ>.json (0600), with the cost of the calls the round wrote, and prints at most 30 lines: the
 // counts, one line per category, the judge categories to revise and the report's path; never transcript text. Exit
 // codes: 0 done; 1 no sample, or the store or the taxonomy is unusable; 2 usage; 3 any step after the first returned
 // non-zero or threw (the report's `failed` names each, so a failed round reads differently from an idle one).
@@ -73,7 +73,10 @@ const USAGE = [
   '      readable transcript nor a kept render: each counts once), proposed, judged, refereed,',
   '      limits, errors, failed (the name of each step that returned non-zero or threw), paidOnly (a step found every',
   '      credential entry paid), scores, rates ({ month, version }) and revise (the judge categories with at least 3',
-  '      ruled disagreements between the judge and the label over the train and dev sessions). Prints at most 30',
+  '      ruled disagreements between the judge and the label over the train and dev sessions) and cost (one entry per',
+  '      model and credential entry, with calls, input, cacheWrite, cacheRead, output and usd, over the judgment, ruling',
+  '      and reference rows written since the round started; on a subscription entry usd is the API-price equivalent,',
+  '      not a charge). Prints at most 30',
   '      lines: counts, a renders line (kept and empty, when either is not 0), one line per category, the categories to',
   '      revise and the report\'s path. Exit 0 done; 1 no',
   '      sample or an unusable store; 3 any step after the first returned non-zero or threw (a limit, an error, an',
@@ -108,6 +111,22 @@ const count = (line, word) => Number(new RegExp(`(?:^|[ ;])${word} (\\d+)`).exec
 
 // The ISO timestamp as the report's file name: 2026-11-16T120000Z.
 const stamp = (iso) => `${iso.slice(0, 10)}T${iso.slice(11, 19).replace(/:/g, '')}Z`;
+
+// The calls of the rows with `usage` stamped at or after `since`, one entry per model and credential entry, sorted by
+// both. A call with no price adds 0 to `usd`.
+function costOf(rows, since) {
+  const groups = new Map();
+  for (const r of rows) {
+    if (!r.usage || !(Date.parse(r.at) >= since)) continue;
+    const key = `${r.model}\0${r.auth}`;
+    const group = groups.get(key) ?? { model: r.model, auth: r.auth, calls: 0, input: 0, cacheWrite: 0, cacheRead: 0, output: 0, usd: 0 };
+    group.calls += 1;
+    for (const part of ['input', 'cacheWrite', 'cacheRead', 'output']) group[part] += r.usage[part];
+    group.usd += r.usd ?? 0;
+    groups.set(key, group);
+  }
+  return [...groups.keys()].sort().map((key) => groups.get(key));
+}
 
 function writeReport(file, report) {
   ensureDir(dirname(file));
@@ -154,6 +173,8 @@ export async function main(argv, {
     try { s.code = await fn(args, deps); } catch (err) { s.code = 1; s.err += `${name}: ${err?.code ?? 'failed'}\n`; }
     return s;
   };
+
+  const since = new Date(clock()).getTime(); // the round's start: the rows stamped from here on are its cost
 
   // (1) the sessions store
   let stored;
@@ -239,8 +260,10 @@ export async function main(argv, {
   const revisionRows = readJsonl(join(evals, 'revisions.jsonl')).rows;
   const scores = [];
   const verdicts = new Map();
+  const judgmentRows = [];
   for (const { category, current } of evaluated) {
     const judgments = readJsonl(join(evals, 'judgments', `${category.id}.jsonl`)).rows;
+    judgmentRows.push(judgments);
     verdicts.set(category.id, verdictsOf(judgments, category.id, current));
     const scored = scoreCategory({ category, sample, labels, labelCategories, judgments, rulings, version: current, scores: scoreRows, revisions: revisionRows });
     scores.push(scored);
@@ -262,8 +285,11 @@ export async function main(argv, {
   const rates = { month: tables.month, version: tables.version };
 
   const revise = reviseList({ categories, sample, labelCategories, rulings, verdicts });
+  const cost = costOf([
+    ...judgmentRows.flat(), ...readJsonl(join(evals, 'rulings.jsonl')).rows, ...readJsonl(join(evals, 'review', 'reference.jsonl')).rows,
+  ], since);
   const file = join(evals, 'rounds', `${stamp(at)}.json`);
-  writeReport(file, { at, pluginVersion, added, kept, empty, gone, proposed, judged, refereed, limits, errors, failed, paidOnly, scores, rates, revise });
+  writeReport(file, { at, pluginVersion, added, kept, empty, gone, proposed, judged, refereed, limits, errors, failed, paidOnly, scores, rates, revise, cost });
 
   // The summary: the lines around the categories are fixed, the category lines take what is left of MAX_LINES.
   const head = [`added ${added}, proposed ${proposed}, judged ${judged}, refereed ${refereed}, errors ${errors}, limits ${limits}, gone ${gone}`];

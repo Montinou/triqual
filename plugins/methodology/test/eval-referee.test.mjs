@@ -145,7 +145,7 @@ test('applyRulings: follows the ruling on existing lines only, keeps order, othe
   } finally { rmSync(base, { recursive: true, force: true }); }
 });
 
-test('one disagreement and one agreement: one call, one ruling with twelve keys, the label follows it, the other line is unchanged', async () => {
+test('one disagreement and one agreement: one call, one ruling with fourteen keys, the label follows it, the other line is unchanged', async () => {
   const f = fixture();
   try {
     const { spawn, calls } = stub();
@@ -162,7 +162,7 @@ test('one disagreement and one agreement: one call, one ruling with twelve keys,
     assert.equal(lines(file).length, 1);
     assert.equal(mode(file), 0o600);
     const row = JSON.parse(lines(file)[0]);
-    assert.deepEqual(Object.keys(row).sort(), ['at', 'auth', 'category', 'judge', 'misleading', 'model', 'present', 'promptHash', 'quote', 'sessionId', 'source', 'why']);
+    assert.deepEqual(Object.keys(row).sort(), ['at', 'auth', 'category', 'judge', 'misleading', 'model', 'present', 'promptHash', 'quote', 'sessionId', 'source', 'usage', 'usd', 'why']);
     assert.equal(row.sessionId, 's1');
     assert.equal(row.category, 'repeat-ask');
     assert.equal(row.present, false);
@@ -202,6 +202,25 @@ test('the stub input holds the judge, the label, the reference quote and the def
     const { spawn, calls } = stub();
     await run(g, [], { spawn });
     assert.ok(calls[0].input.split('\n').includes('Reference quote: none'));
+  } finally { rmSync(g.base, { recursive: true, force: true }); }
+});
+
+test('a ruling holds the usage and dollars of its call; a call that failed writes no row', async () => {
+  const usage = { input_tokens: 1, cache_creation_input_tokens: 2, cache_read_input_tokens: 3, output_tokens: 4 };
+  const f = fixture();
+  try {
+    const { spawn } = stub(() => ({ structured_output: answer(), usage, total_cost_usd: 0.25 }));
+    const r = await run(f, [], { spawn });
+    assert.equal(r.code, 0, r.err);
+    const row = JSON.parse(lines(join(f.evals, 'rulings.jsonl'))[0]);
+    assert.deepEqual([row.usage, row.usd], [{ input: 1, cacheWrite: 2, cacheRead: 3, output: 4 }, 0.25]);
+  } finally { rmSync(f.base, { recursive: true, force: true }); }
+  const g = fixture();
+  try {
+    const { spawn } = stub(() => ({ is_error: true, result: 'boom', usage, total_cost_usd: 0.25 }));
+    const r = await run(g, [], { spawn });
+    assert.equal(r.code, 1);
+    assert.throws(() => readFileSync(join(g.evals, 'rulings.jsonl')), { code: 'ENOENT' });
   } finally { rmSync(g.base, { recursive: true, force: true }); }
 });
 

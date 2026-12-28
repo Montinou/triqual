@@ -1,5 +1,5 @@
 // `triqual eval judge --category <id> --sessions <file>`: runs the category's judge over the listed sessions and appends
-// { sessionId, category, result, promptHash, model, auth, at } to <evals>/judgments/<category>.jsonl, once per
+// { sessionId, category, result, promptHash, model, auth, usage, usd, at } to <evals>/judgments/<category>.jsonl, once per
 // (sessionId, promptHash). <file> is JSONL with `sessionId`, or one id per line. A session under a judgeExclude pattern
 // of the taxonomy is recorded undecided/excluded and never spawned (the exclusion comes before any credential entry is
 // chosen). A usage-limit or API-error outcome writes no line, so a later run judges that session. The sessions run one
@@ -36,7 +36,7 @@ const USAGE = [
   '  triqual eval judge --category <id> --sessions <file> [--paid]',
   '      Judges each session of <file> (JSONL with sessionId, or one id per line) with the judge prompt of the',
   '      category (plugins/methodology/evals/judges/<id>.md, front matter model: <full model id>) and appends',
-  '      { sessionId, category, result, promptHash, model, auth, at } to <evals>/judgments/<id>.jsonl, once per',
+  '      { sessionId, category, result, promptHash, model, auth, usage, usd, at } to <evals>/judgments/<id>.jsonl, once per',
   '      session and prompt hash. A session under a judgeExclude pattern of the taxonomy (<evals>/taxonomy.json) is',
   '      recorded undecided/excluded and never sent to a model. Transcript text is redacted for secrets before it is',
   '      sent. The model credentials come from the chain in TRIQUAL_EVAL_AUTH_FILE,',
@@ -143,7 +143,8 @@ export async function main(argv, {
     if (readJsonl(file).rows.some((r) => r.sessionId === id && r.promptHash === prompt.hash)) { done.add(keyOf(id)); return false; }
     appendLine(file, {
       sessionId: id, category: opts.category, result: fields.result, ...(fields.reason === undefined ? {} : { reason: fields.reason }),
-      promptHash: prompt.hash, model: prompt.model, ...(fields.auth === undefined ? {} : { auth: fields.auth }), at: new Date(now()).toISOString(),
+      promptHash: prompt.hash, model: prompt.model, ...(fields.auth === undefined ? {} : { auth: fields.auth }),
+      ...(fields.usage === undefined ? {} : { usage: fields.usage, usd: fields.usd }), at: new Date(now()).toISOString(),
     });
     done.add(keyOf(id));
     return true;
@@ -197,7 +198,7 @@ export async function main(argv, {
       stderr.write(`triqual eval judge: ${id}: ${redactSecrets(out.error).text}\n`);
       continue;
     }
-    const fields = { result: out.result, ...(out.result === 'undecided' ? { reason: out.reason } : {}), auth: entry.name };
+    const fields = { result: out.result, ...(out.result === 'undecided' ? { reason: out.reason } : {}), auth: entry.name, usage: out.usage, usd: out.usd };
     if (record(id, fields)) { judged += 1; byEntry.set(entry.name, (byEntry.get(entry.name) ?? 0) + 1); }
   }
 

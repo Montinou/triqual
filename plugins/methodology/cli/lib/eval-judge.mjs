@@ -137,7 +137,27 @@ function parseResult(stdout) {
   return v !== null && typeof v === 'object' && !Array.isArray(v) ? v : null;
 }
 
-// One judge call. { result: "pass"|"fail"|"undecided", reason? } | { limit: true } | { error: string }.
+// The four token counts of a result's `usage`; a count that is missing, or no usage, is 0.
+export function tokenCounts(usage) {
+  const n = (v) => (Number.isInteger(v) ? v : 0);
+  return {
+    input: n(usage?.input_tokens), cacheWrite: n(usage?.cache_creation_input_tokens),
+    cacheRead: n(usage?.cache_read_input_tokens), output: n(usage?.output_tokens),
+  };
+}
+
+// What a call used and what it cost; `usd` is null when the result states no dollars.
+export function callCost(result) {
+  return { usage: tokenCounts(result?.usage), usd: typeof result?.total_cost_usd === 'number' ? result.total_cost_usd : null };
+}
+
+// The child environment of a one-shot call: no prompt cache is written for a prompt that is sent once. Without `env`
+// the child inherits the process environment, as a spawn with none does.
+export function uncachedEnv(env) {
+  return { ...(env ?? process.env), DISABLE_PROMPT_CACHING: '1' };
+}
+
+// One judge call. { result: "pass"|"fail"|"undecided", reason?, usage, usd } | { limit: true } | { error: string }.
 // `session` is the transcript file; `render`, when given, is the text to judge in its place (the caller's kept render).
 // `spawn(bin, args, { input, env, cwd })` resolves { code, stdout, stderr }; stdout alone is parsed.
 export async function judgeSession({ category, prompt, session, render, spawn = spawnCapture, env, cwd, bin = 'claude' }) {
@@ -148,15 +168,15 @@ export async function judgeSession({ category, prompt, session, render, spawn = 
   const args = ['-p', '--no-session-persistence', '--model', prompt.model, '--output-format', 'json', '--json-schema', SCHEMA,
     '--setting-sources', 'project', '--strict-mcp-config', '--tools', '', ...(prompt.effort ? ['--effort', prompt.effort] : [])];
   let out;
-  try { out = await spawn(bin, args, { input, env, cwd }); } catch { return { error: 'the judge could not be started' }; }
+  try { out = await spawn(bin, args, { input, env: uncachedEnv(env), cwd }); } catch { return { error: 'the judge could not be started' }; }
   const result = parseResult(String(out?.stdout ?? ''));
   if (result === null) return { error: out?.spawnError ? 'the judge could not be started' : 'unparseable output' };
   if (isLimit(result)) return { limit: true };
   if (result.is_error === true) return { error: String(result.result ?? '').slice(0, ERROR_CHARS) };
   const so = result.structured_output;
   if (so !== null && typeof so === 'object' && typeof so.critique === 'string') {
-    if (so.result === 'pass' || so.result === 'fail') return { result: so.result, reason: so.critique };
-    if (so.result === 'unknown') return { result: 'undecided', reason: 'unknown' };
+    if (so.result === 'pass' || so.result === 'fail') return { result: so.result, reason: so.critique, ...callCost(result) };
+    if (so.result === 'unknown') return { result: 'undecided', reason: 'unknown', ...callCost(result) };
   }
-  return { result: 'undecided', reason: 'no valid structured output' };
+  return { result: 'undecided', reason: 'no valid structured output', ...callCost(result) };
 }

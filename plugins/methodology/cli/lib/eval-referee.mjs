@@ -168,7 +168,7 @@ export async function runReferee({ evals, sessions, categories, prompt, chain, s
       const written = record({
         sessionId: session.sessionId, category: c.id, present: fields.present, source: 'referee', judge, quote: fields.quote,
         why: fields.why, misleading: fields.misleading, promptHash: prompt.hash, model: prompt.model, auth: outcome.entry.name,
-        at: new Date(now()).toISOString(),
+        usage: outcome.result.usage, usd: outcome.result.usd, at: new Date(now()).toISOString(),
       });
       if (!written) continue;
       byEntry[outcome.entry.name] = (byEntry[outcome.entry.name] ?? 0) + 1;

@@ -5,7 +5,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { main } from '../cli/eval-judge.mjs';
-import { RENDER_CAP, loadJudgePrompt, judgeSession, redactSecrets, renderForJudge } from '../cli/lib/eval-judge.mjs';
+import { RENDER_CAP, loadJudgePrompt, judgeSession, redactSecrets, renderForJudge, tokenCounts, uncachedEnv } from '../cli/lib/eval-judge.mjs';
 import { keepRenders } from '../cli/lib/eval-renders.mjs';
 import { readJsonl } from '../cli/lib/eval-store.mjs';
 
@@ -160,7 +160,7 @@ const base = (over = {}) => ({ category: 'stalls', prompt: { model: MODEL, body:
 test('the judge argv carries --setting-sources project, --strict-mcp-config and --tools "" and the stdin is prompt plus transcript', async () => {
   const calls = [];
   const out = await judgeSession({ ...base(), spawn: spawnReturning(resultJson(), { calls }) });
-  assert.deepEqual(out, { result: 'pass', reason: 'ok' });
+  assert.deepEqual(out, { result: 'pass', reason: 'ok', usage: { input: 0, cacheWrite: 0, cacheRead: 0, output: 0 }, usd: null });
   const { args, opts, bin } = calls[0];
   assert.equal(bin, 'claude');
   const i = (flag) => args.indexOf(flag);
@@ -220,10 +220,46 @@ test('judgeSession: limit and error outcomes; a warning on stderr does not break
   const err = JSON.stringify({ type: 'result', is_error: true, result: `Overloaded ${'z'.repeat(400)}`, api_error_status: 529 });
   const out = await judgeSession({ ...base(), spawn: spawnReturning(err) });
   assert.equal(out.error.length, 200);
-  assert.deepEqual(await judgeSession({ ...base(), spawn: spawnReturning(resultJson({ structured_output: { critique: 'c', result: 'fail' } }), { stderr: 'connectors warning: something' }) }), { result: 'fail', reason: 'c' });
+  assert.deepEqual(await judgeSession({ ...base(), spawn: spawnReturning(resultJson({ structured_output: { critique: 'c', result: 'fail' } }), { stderr: 'connectors warning: something' }) }), { result: 'fail', reason: 'c', usage: { input: 0, cacheWrite: 0, cacheRead: 0, output: 0 }, usd: null });
   // an array of messages (verbose) is read for its result object
   const arr = JSON.stringify([{ type: 'system' }, JSON.parse(resultJson())]);
   assert.equal((await judgeSession({ ...base(), spawn: spawnReturning(arr) })).result, 'pass');
+});
+
+// ---- usage and cost ----
+
+const REPLY_USAGE = { input_tokens: 1, cache_creation_input_tokens: 2, cache_read_input_tokens: 3, output_tokens: 4 };
+const COUNTS = { input: 1, cacheWrite: 2, cacheRead: 3, output: 4 };
+const ZEROS = { input: 0, cacheWrite: 0, cacheRead: 0, output: 0 };
+
+test('tokenCounts: the four counts, and 0 for each one missing', () => {
+  assert.deepEqual(tokenCounts({ input_tokens: 1, cache_creation_input_tokens: 2, cache_read_input_tokens: 3, output_tokens: 4 }), { input: 1, cacheWrite: 2, cacheRead: 3, output: 4 });
+  for (const u of [undefined, null, {}]) assert.deepEqual(tokenCounts(u), { input: 0, cacheWrite: 0, cacheRead: 0, output: 0 });
+});
+
+test('uncachedEnv turns prompt caching off, and inherits the process environment when the caller passes none', () => {
+  const inherited = uncachedEnv(undefined);
+  assert.equal(inherited.PATH, process.env.PATH);
+  assert.equal(inherited.DISABLE_PROMPT_CACHING, '1');
+  assert.notEqual(inherited, process.env);
+});
+
+test('judgeSession returns the usage and dollars of the call, an undecided one included', async () => {
+  const paid = { usage: REPLY_USAGE, total_cost_usd: 0.25 };
+  assert.deepEqual(await judgeSession({ ...base(), spawn: spawnReturning(resultJson(paid)) }), { result: 'pass', reason: 'ok', usage: COUNTS, usd: 0.25 });
+  const undecided = await judgeSession({ ...base(), spawn: spawnReturning(resultJson({ ...paid, structured_output: { critique: 'c', result: 'unknown' } })) });
+  assert.deepEqual(undecided, { result: 'undecided', reason: 'unknown', usage: COUNTS, usd: 0.25 });
+  const invalid = await judgeSession({ ...base(), spawn: spawnReturning(resultJson({ ...paid, structured_output: undefined })) });
+  assert.deepEqual(invalid, { result: 'undecided', reason: 'no valid structured output', usage: COUNTS, usd: 0.25 });
+  assert.deepEqual(await judgeSession({ ...base(), spawn: spawnReturning(resultJson()) }), { result: 'pass', reason: 'ok', usage: ZEROS, usd: null });
+});
+
+test('judgeSession runs the child with prompt caching off and leaves the caller environment alone', async () => {
+  const calls = [];
+  const env = { PATH: '/bin' };
+  await judgeSession({ ...base({ env }), spawn: spawnReturning(resultJson(), { calls }) });
+  assert.deepEqual(calls[0].opts.env, { PATH: '/bin', DISABLE_PROMPT_CACHING: '1' });
+  assert.deepEqual(env, { PATH: '/bin' });
 });
 
 // ---- the CLI, with a fake claude binary ----
@@ -291,10 +327,10 @@ function fixture({ dir = tmp(), exclude = [], sessions = ['s1', 's2'], projects 
   if (chain) writeFileSync(env.TRIQUAL_EVAL_AUTH_FILE, JSON.stringify({ chain }));
   return { dir, evals, env, judges, log, sessionsFile, judgments: join(evals, 'judgments', 'stalls.jsonl') };
 }
-async function run(e, argv) {
+async function run(e, argv, over = {}) {
   let out = '';
   let err = '';
-  const code = await main(argv, { env: e.env, judgesDir: e.judges, stdout: { write: (s) => { out += s; } }, stderr: { write: (s) => { err += s; } }, platform: 'linux' });
+  const code = await main(argv, { ...over, env: e.env, judgesDir: e.judges, stdout: { write: (s) => { out += s; } }, stderr: { write: (s) => { err += s; } }, platform: 'linux' });
   return { code, out, err, lines: out.trim().split('\n') };
 }
 const calls = (e) => readJsonl(e.log).rows;
@@ -324,6 +360,17 @@ test('pass and fail are recorded once per prompt hash', async () => {
   writeFileSync(join(e.judges, 'stalls.md'), `---\nmodel: ${MODEL}\n---\nAnother wording.\n`);
   await run(e, ['--category', 'stalls', '--sessions', e.sessionsFile]);
   assert.equal(lines(e).length, 4);
+});
+
+test('a judgment row holds the usage and dollars of its call; an excluded row has neither', async () => {
+  const e = fixture({ exclude: ['/home/x/Client'], projects: { s1: '/home/x/Client/app', s2: '/home/x/proj' } });
+  const r = await run(e, ['--category', 'stalls', '--sessions', e.sessionsFile], { spawn: spawnReturning(resultJson({ usage: REPLY_USAGE, total_cost_usd: 0.25 })) });
+  assert.equal(r.code, 0, r.err);
+  const [a, b] = lines(e);
+  assert.equal(a.reason, 'excluded');
+  assert.equal(Object.hasOwn(a, 'usage'), false);
+  assert.equal(Object.hasOwn(a, 'usd'), false);
+  assert.deepEqual([b.sessionId, b.usage, b.usd], ['s2', COUNTS, 0.25]);
 });
 
 test('unknown is stored as undecided with reason unknown', async () => {

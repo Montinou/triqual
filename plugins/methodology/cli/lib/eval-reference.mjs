@@ -98,7 +98,8 @@ export async function proposeReference({ evals, sessions, prompt, chain, spawn, 
     if (row === null) { errors += 1; continue; }
     const written = record({
       sessionId: s.sessionId, label: row.label, reason: row.reason, categories: row.categories,
-      promptHash: prompt.hash, model: prompt.model, auth: outcome.entry.name, at: new Date(now()).toISOString(),
+      promptHash: prompt.hash, model: prompt.model, auth: outcome.entry.name, usage: outcome.result.usage, usd: outcome.result.usd,
+      at: new Date(now()).toISOString(),
     });
     if (!written) continue;
     byEntry[outcome.entry.name] = (byEntry[outcome.entry.name] ?? 0) + 1;
