@@ -405,7 +405,7 @@ test('a fair answer is logged once, with the question hash, the entry name and n
   assert.deepEqual(Object.keys(row), ['v', 'at', 'role', 'case', 'model', 'verdict', 'question', 'compare', 'usage', 'usd', 'auth']);
   assert.deepEqual(row, {
     v: 1, at, role: 'tdd-implementer', case: 'case-1', model: SCREEN_MODEL, verdict: 'fair', question: sha256(r.calls[0].input),
-    compare: false, usage: null, usd: null, auth: 'pro',
+    compare: false, usage: { input: 0, cacheWrite: 0, cacheRead: 0, output: 0 }, usd: null, auth: 'pro',
   });
   assert.equal(statSync(screenLog(fx)).mode & 0o777, 0o600);
   assert.doesNotMatch(text, /TRACKED-BRIEF-LINE|A_AT_BASE|WHY-SENTINEL/);
