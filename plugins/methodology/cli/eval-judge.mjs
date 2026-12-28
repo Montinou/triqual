@@ -9,7 +9,7 @@
 // (lib/eval-renders.mjs, never written here), else the rendering of its transcript. A session whose transcript is gone with
 // no kept render is counted gone: no model call, no line, not an error, not left.
 // The last stdout line is `judged <n>: <entry> <k>[, ...]; errors <e>; left <m>; empty <k>; gone <g>`. It prints counts, ids and entry
-// names, never transcript text or a secret. A chain entry marked paid is used only with --paid. Exit codes: 0 every session got a line, had nothing to judge or is gone; 1 some were left (an error, a
+// names, never transcript text or a secret. A chain entry marked paid is not used (--paid is refused). Exit codes: 0 every session got a line, had nothing to judge or is gone; 1 some were left (an error, a
 // credential problem, every entry limited); 2 usage (a code category included).
 // node: built-ins only. main() is exported for tests and runs only when this file is the entry point.
 import { appendFileSync, chmodSync, openSync, closeSync, readFileSync, realpathSync } from 'node:fs';
@@ -17,6 +17,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { AuthError, ChainExhausted, LIMIT_NOTE, PAID_NOTE, authPath, childEnv, loadChain, usableChain, withChain } from './lib/eval-auth.mjs';
+import { PAID_REFUSED } from './lib/eval-ask.mjs';
 import { ensureDir, evalsDir, transcriptsRoot } from './lib/eval-paths.mjs';
 import { sessionRender, transcriptReadable } from './lib/eval-renders.mjs';
 import { JudgePromptError, judgeSession, loadJudgePrompt, redactSecrets, spawnCapture } from './lib/eval-judge.mjs';
@@ -42,8 +43,8 @@ const USAGE = [
   '      sent. The model credentials come from the chain in TRIQUAL_EVAL_AUTH_FILE,',
   '      else ~/.config/triqual/eval-auth.json (no file: the ambient login). A usage limit or an API error writes no',
   '      line; the session is judged by a later run. Only category checks of kind "judge" are accepted.',
-  '      A chain entry marked "paid": true in that file is used only with --paid (it spends money); without it, those',
-  '      entries are left out.',
+  '      A chain entry marked "paid": true in that file (it spends money) is left out;',
+  '      --paid is refused in this version.',
   '      A session whose transcript (or kept render, <evals>/review/renders/<id>.txt) holds no user or assistant text is',
   '      skipped: no model call, not an error, not left. A kept render is judged in place of a deleted transcript; a',
   '      session with neither is gone: no model call, not an error, not left.',
@@ -97,6 +98,7 @@ export async function main(argv, {
   if (argv.includes('--help') || argv.includes('-h')) { stdout.write(USAGE); return 0; }
   const { opts, error } = parseArgs(argv);
   if (error) return usage(error);
+  if (opts.paid) return usage(PAID_REFUSED);
   if (!opts.category || !opts.sessions) return usage('--category and --sessions are both needed');
   if (!CATEGORY.test(opts.category)) return usage('--category is not a category id');
 
@@ -154,7 +156,7 @@ export async function main(argv, {
   let excluded = 0;
   let errors = 0;
   let judged = 0;
-  const usable = usableChain(chain, { paid: opts.paid === true });
+  const usable = usableChain(chain);
   const paidOnly = chain.length > 0 && usable.length === 0;
   const fileOf = (id) => join(root, store.get(id).projectDir, `${id}.jsonl`);
   const chainRun = withChain(usable, async ({ id, text }, entry) => judgeSession({

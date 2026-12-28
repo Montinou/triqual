@@ -180,22 +180,28 @@ test('a stub that returns a limit on every call gives exit 3, limits true, and a
   assert.equal(rep.proposed, 0);
 });
 
-test('without --paid no call carries the paid entry variable; with --paid the paid entry is used', async () => {
-  const limitedSub = (env) => env.CLAUDE_CODE_OAUTH_TOKEN === 'pro-tok';
+test('no call carries the paid entry variable', async () => {
   const f = fixture();
-  const s = stub({ limited: limitedSub });
+  const s = stub({ limited: (env) => env.CLAUDE_CODE_OAUTH_TOKEN === 'pro-tok' });
   const r = await run(f, [], s.spawn);
   assert.equal(r.code, 3, r.err);
   assert.ok(s.calls.length > 0);
   assert.ok(s.calls.every((c) => c.env.ANTHROPIC_API_KEY === undefined));
   assert.equal(reportOf(f).limits, true);
+});
 
-  const g = fixture();
-  const p = stub({ limited: limitedSub });
-  const paid = await run(g, ['--paid'], p.spawn);
-  assert.equal(paid.code, 0, paid.err);
-  assert.ok(p.calls.some((c) => c.env.ANTHROPIC_API_KEY === 'api-tok'));
-  assert.equal(reportOf(g).judged, 3);
+test('--paid exits 2 with the refusal, makes no call and writes no report; --help keeps it and says it is refused', async () => {
+  const f = fixture();
+  const s = stub();
+  const r = await run(f, ['--paid'], s.spawn);
+  assert.equal(r.code, 2);
+  assert.ok(r.err.includes('--paid is not available here: the cost of a call through the CLI cannot be capped'), r.err);
+  assert.equal(s.calls.length, 0);
+  assert.deepEqual(reports(f), []);
+  const help = await run(f, ['--paid', '--help'], s.spawn);
+  assert.equal(help.code, 0);
+  assert.match(help.out, /triqual eval improve \[--more <k>\] \[--paid\]/);
+  assert.match(help.out, /--paid is refused in this version/);
 });
 
 test('a chain of paid entries only, without --paid: no call, limits false, the note in the summary, exit 3', async () => {
@@ -210,6 +216,16 @@ test('a chain of paid entries only, without --paid: no call, limits false, the n
   assert.equal(rep.paidOnly, true);
   assert.ok(rep.failed.includes('review propose'), rep.failed.join());
   assert.ok(r.out.includes(`steps that returned non-zero: ${rep.failed.join(', ')}`), r.out);
+});
+
+test('paidOnly is true when only the proposal step meets the chain of paid entries (no judge category)', async () => {
+  const f = fixture({ chain: [{ name: 'only-paid', env: { ANTHROPIC_API_KEY: 'api-tok' }, paid: true }] });
+  writeFileSync(join(f.evals, 'taxonomy.json'), JSON.stringify({ ...TAXONOMY, categories: TAXONOMY.categories.filter((c) => c.check === 'code') }));
+  const s = stub();
+  const r = await run(f, [], s.spawn);
+  assert.equal(r.code, 3, r.err);
+  assert.equal(s.calls.length, 0);
+  assert.equal(reportOf(f).paidOnly, true);
 });
 
 // ---- the round's cost ----
@@ -228,7 +244,8 @@ const sumRows = (rows) => {
 };
 
 test("cost sums the calls this round wrote, one entry per model and auth, sorted, a missing price as 0", async () => {
-  const f = fixture();
+  // Two entries that are not paid, so the round moves to the second one.
+  const f = fixture({ chain: [{ name: 'pro', env: { CLAUDE_CODE_OAUTH_TOKEN: 'pro-tok' } }, { name: 'api', env: { ANTHROPIC_API_KEY: 'api-tok' }, paid: false }] });
   writeFileSync(f.referee, '---\nmodel: claude-sonnet-5-5\n---\nRule on the disagreement.\n');
   const files = ['judgments/stalls.jsonl', 'rulings.jsonl', 'review/reference.jsonl'].map((p) => join(f.evals, ...p.split('/')));
   mkdirSync(join(f.evals, 'judgments'), { recursive: true });
@@ -238,7 +255,7 @@ test("cost sums the calls this round wrote, one entry per model and auth, sorted
   for (const file of files) writeFileSync(file, `${JSON.stringify(older)}\n${JSON.stringify(uncounted)}\n`);
 
   // Each kind of call has its own counts; a ruling carries no price. The clock moves with every call, and the first
-  // entry is limited after the three reference calls, so the judge and the referee answer on the paid one.
+  // entry is limited after the three reference calls, so the judge and the referee answer on the second one.
   const inner = stub();
   let onPro = 0;
   const spawn = async (bin, args, opts) => {
@@ -251,7 +268,7 @@ test("cost sums the calls this round wrote, one entry per model and auth, sorted
     if (kind !== 'referee') reply.total_cost_usd = n / 4;
     return { ...out, stdout: JSON.stringify(reply) };
   };
-  const r = await run(f, ['--paid'], spawn);
+  const r = await run(f, [], spawn);
   assert.equal(r.code, 0, r.err);
   const written = files.flatMap((file) => readFileSync(file, 'utf8').trim().split('\n').map((l) => JSON.parse(l)))
     .filter((row) => row.sessionId !== 'zz' && row.sessionId !== 'zy');
@@ -262,7 +279,7 @@ test("cost sums the calls this round wrote, one entry per model and auth, sorted
   ]);
 
   // A round that makes no call costs nothing: every stored row is older than its start.
-  const again = await run(f, ['--paid', '--more', '0'], spawn);
+  const again = await run(f, ['--more', '0'], spawn);
   assert.equal(again.code, 0, again.err);
   assert.deepEqual(reportOf(f).cost, []);
 });

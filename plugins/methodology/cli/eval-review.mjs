@@ -15,10 +15,10 @@
 // `serve --rule [--port <p>]` serves instead the owner's rulings on the judge test sessions (lib/eval-serve-rule.mjs): one
 // unruled test session at a time, each judge category answered present, absent or cannot tell; POST /rule appends one owner
 // row per category to <evals>/rulings.jsonl. It needs a sample, prints `Review page: <url>`, and runs until SIGINT or SIGTERM.
-// `propose [--accept] [--paid]` has a model read each sample session (lib/eval-reference.mjs: the redacted rendering, never the
+// `propose [--accept]` has a model read each sample session (lib/eval-reference.mjs: the redacted rendering, never the
 // raw transcript, and never a session under the taxonomy's judgeExclude) and append its proposed label and categories to
 // <evals>/review/reference.jsonl, once per session. --accept then copies the proposals into the label files for the
-// sessions that have no human line. A chain entry marked paid is used only with --paid. A session with nothing to judge
+// sessions that have no human line. A chain entry marked paid is never used here (--paid is refused). A session with nothing to judge
 // (its kept render, else its transcript, holds no user or assistant text) is skipped: no model call, not an error, not left;
 // so is a session that is gone (no readable transcript and no kept render), counted apart.
 // The last stdout line is `proposed <n>: <entry> <k>[, ...]; errors <e>; left <m>; empty <k>; gone <g>`; the exit is 0 when
@@ -29,8 +29,8 @@ import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { AuthError, LIMIT_NOTE, PAID_NOTE, authPath, loadChain, usableChain } from './lib/eval-auth.mjs';
-import { sampleSessions } from './lib/eval-ask.mjs';
+import { AuthError, LIMIT_NOTE, authPath, loadChain, usableChain } from './lib/eval-auth.mjs';
+import { NEVER_PAID_NOTE, PAID_REFUSED, sampleSessions } from './lib/eval-ask.mjs';
 import { JudgePromptError, renderForJudge, spawnCapture } from './lib/eval-judge.mjs';
 import { ensureDir, evalsDir, transcriptsRoot } from './lib/eval-paths.mjs';
 import { acceptReference, loadReferencePrompt, proposeReference } from './lib/eval-reference.mjs';
@@ -81,12 +81,12 @@ const USAGE = [
   '      pattern, with text to judge), each judge category of the taxonomy answered present, absent or cannot tell. Appends one',
   '      { sessionId, category, present, source: "owner", at } row per category to <evals>/rulings.jsonl once per session.',
   '      Needs a sample; same guards as serve; prints the URL; runs until SIGINT.',
-  '  triqual eval review propose [--accept] [--paid]',
+  '  triqual eval review propose [--accept]',
   '      A model reads each session of the sample (the redacted rendering; never a session under a judgeExclude',
   '      pattern of <evals>/taxonomy.json) and proposes the good/bad label and the failure categories present,',
   '      appended once per session to <evals>/review/reference.jsonl. The credentials come from the chain in',
-  '      TRIQUAL_EVAL_AUTH_FILE, else ~/.config/triqual/eval-auth.json; an entry marked "paid": true is used only',
-  '      with --paid. --accept then adds a label (review/labels.jsonl) and a category line (label-categories.jsonl)',
+  '      TRIQUAL_EVAL_AUTH_FILE, else ~/.config/triqual/eval-auth.json; an entry marked "paid": true is never used here.',
+  '      --accept then adds a label (review/labels.jsonl) and a category line (label-categories.jsonl)',
   '      for each proposed session that has none there; existing lines are never changed. Needs a sample. A session whose',
   '      text (its kept render in <evals>/review/renders/<id>.txt, else its transcript) is empty is skipped: no model',
   '      call, not an error, not left; a kept render is read in place of a deleted transcript, and a session with neither',
@@ -220,6 +220,7 @@ export async function main(argv, {
   if (sub === 'propose') {
     const { opts, error } = parse(rest, { accept: 'bool', paid: 'bool' });
     if (error) return usage(error);
+    if (opts.paid) return usage(PAID_REFUSED);
     const fail = (m) => { stderr.write(`triqual eval review: ${m}\n`); return 1; };
     const evals = evalsDir(env, home);
     if (readJsonl(sampleFile).rows.every((r) => typeof r.sessionId !== 'string')) return fail(`no sample at ${sampleFile}; run "triqual eval review sample" first`);
@@ -232,7 +233,7 @@ export async function main(argv, {
       taxonomy = loadTaxonomy(join(evals, 'taxonomy.json'), { examples: false });
       prompt = loadReferencePrompt(referencePrompt, taxonomy);
       const loaded = loadChain(authPath(env, home));
-      chain = usableChain(loaded, { paid: opts.paid === true });
+      chain = usableChain(loaded);
       paidOnly = loaded.length > 0 && chain.length === 0;
     } catch (err) {
       if (err instanceof TaxonomyError || err instanceof JudgePromptError || err instanceof AuthError) return fail(err.message);
@@ -243,7 +244,7 @@ export async function main(argv, {
     const cwd = join(evals, 'judge-cwd');
     ensureDir(cwd);
     const result = await proposeReference({ evals, sessions, prompt, chain, spawn, env, home, cwd, bin: env.TRIQUAL_CLAUDE_BIN || 'claude', now: clock });
-    if (result.stop === 'limit') stderr.write(`triqual eval review: ${paidOnly ? PAID_NOTE : LIMIT_NOTE}\n`);
+    if (result.stop === 'limit') stderr.write(`triqual eval review: ${paidOnly ? NEVER_PAID_NOTE : LIMIT_NOTE}\n`);
     if (result.stop === 'auth') stderr.write('triqual eval review: a credential source could not be read\n');
     if (opts.accept === true) {
       const a = acceptReference({ evals, sessions, now: clock });

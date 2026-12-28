@@ -555,7 +555,7 @@ test('a limit result moves to the next entry: every session is judged on the sec
 test('every entry limited: exit 1, no line, stderr names the entries and no secret', async () => {
   const first = J('first-', 'fixture-', 'value');
   const second = J('second-', 'fixture-', 'value');
-  const e = fixture({ chain: [{ name: 'one', env: { CLAUDE_CODE_OAUTH_TOKEN: first } }, { name: 'two', env: { ANTHROPIC_API_KEY: second } }], mode: 'limit-all' });
+  const e = fixture({ chain: [{ name: 'one', env: { CLAUDE_CODE_OAUTH_TOKEN: first } }, { name: 'two', env: { ANTHROPIC_API_KEY: second }, paid: false }], mode: 'limit-all' });
   const r = await run(e, ['--category', 'stalls', '--sessions', e.sessionsFile]);
   assert.equal(r.code, 1);
   assert.equal(lines(e).length, 0);
@@ -610,12 +610,25 @@ test('a code category and an unknown category exit 2; missing flags exit 2; --he
 });
 
 test('an unreadable credential file stops the run, naming the entry and the variable, no value', async () => {
-  const e = fixture({ chain: [{ name: 'one', env: { ANTHROPIC_API_KEY: { file: '/nonexistent-dir/none' } } }] });
+  const e = fixture({ chain: [{ name: 'one', env: { ANTHROPIC_API_KEY: { file: '/nonexistent-dir/none' } }, paid: false }] });
   const r = await run(e, ['--category', 'stalls', '--sessions', e.sessionsFile]);
   assert.equal(r.code, 1);
   assert.match(r.err, /one/);
   assert.match(r.err, /ANTHROPIC_API_KEY/);
   assert.equal(lines(e).length, 0);
+});
+
+test('--paid exits 2 with the refusal and makes no call; --help keeps it and says it is refused', async () => {
+  const e = fixture();
+  const r = await run(e, ['--category', 'stalls', '--sessions', e.sessionsFile, '--paid']);
+  assert.equal(r.code, 2);
+  assert.ok(r.err.includes('--paid is not available here: the cost of a call through the CLI cannot be capped'), r.err);
+  assert.equal(calls(e).length, 0);
+  assert.equal(existsSync(e.judgments), false);
+  const help = await run(e, ['--paid', '--help']);
+  assert.equal(help.code, 0);
+  assert.match(help.out, /triqual eval judge --category <id> --sessions <file> \[--paid\]/);
+  assert.match(help.out, /--paid is refused in this version/);
 });
 
 test('the dispatcher lists judge', async () => {

@@ -19,7 +19,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { LIMIT_NOTE, PAID_NOTE } from './lib/eval-auth.mjs';
-import { appendPrivate, sampleSessions } from './lib/eval-ask.mjs';
+import { NEVER_PAID_NOTE, PAID_REFUSED, appendPrivate, sampleSessions } from './lib/eval-ask.mjs';
 import { checkVersion } from './lib/eval-checks.mjs';
 import { JudgePromptError, spawnCapture } from './lib/eval-judge.mjs';
 import { reviseList, verdictsOf } from './lib/eval-improve.mjs';
@@ -67,7 +67,7 @@ const USAGE = [
   '        7 scores every category (appended to <evals>/scores.jsonl) and validates every judge category;',
   '        8 the failure rates by month and by methodology version.',
   '      A sample session with nothing to judge is skipped by steps 4 to 6: it is not an error and does not fail the round.',
-  '      --paid is passed to steps 4, 5 and 6 (a credential entry marked "paid" is used only with it). Writes',
+  '      --paid is refused in this version: no step uses a credential entry marked "paid". Writes',
   '      <evals>/rounds/<YYYY-MM-DDTHHMMSSZ>.json (0600) with at, pluginVersion, added, kept (renders written this',
   '      round), empty (sample sessions with nothing to judge), gone (sample sessions, not under judgeExclude, with neither a',
   '      readable transcript nor a kept render: each counts once), proposed, judged, refereed,',
@@ -152,6 +152,7 @@ export async function main(argv, {
   if (argv.includes('--help') || argv.includes('-h')) { stdout.write(USAGE); return 0; }
   const { opts, error } = parseArgs(argv);
   if (error) return usage(error);
+  if (opts.paid) return usage(PAID_REFUSED);
 
   const clock = typeof now === 'function' ? now : () => now;
   const home = env.HOME || homedir();
@@ -221,8 +222,7 @@ export async function main(argv, {
   const gone = new Set(sampled.filter((s) => !s.excluded && !transcriptReadable(s.file) && sessionRender(evals, s) === '').map((s) => s.sessionId)).size;
 
   // (4) the reference labels
-  const paid = opts.paid ? ['--paid'] : [];
-  const propose = await call('review propose', cmd.review, ['propose', '--accept', ...paid], { date: true });
+  const propose = await call('review propose', cmd.review, ['propose', '--accept'], { date: true });
   const proposed = count(lastLine(propose.out), 'proposed');
   let errors = count(lastLine(propose.out), 'errors');
 
@@ -239,13 +239,13 @@ export async function main(argv, {
   await call('check', cmd.check, []);
   let judged = 0;
   for (const id of judgeIds) {
-    const s = await call(`judge ${id}`, cmd.judge, ['--category', id, '--sessions', sampleFile, ...paid]);
+    const s = await call(`judge ${id}`, cmd.judge, ['--category', id, '--sessions', sampleFile]);
     judged += count(lastLine(s.out), 'judged');
     errors += count(lastLine(s.out), 'errors');
   }
 
   // (6) the rulings
-  const ruled = await call('referee', cmd.referee, [...paid]);
+  const ruled = await call('referee', cmd.referee, []);
   const refereed = count(lastLine(ruled.out), 'refereed');
   errors += count(lastLine(ruled.out), 'errors');
 
@@ -276,7 +276,7 @@ export async function main(argv, {
 
   const failed = steps.filter((s) => s.code !== 0).map((s) => s.name);
   const limits = steps.some((s) => s.err.includes(LIMIT_NOTE));
-  const paidOnly = steps.some((s) => s.err.includes(PAID_NOTE));
+  const paidOnly = steps.some((s) => s.err.includes(PAID_NOTE) || s.err.includes(NEVER_PAID_NOTE));
 
   // (8) the rates
   const sessions = new Map(readJsonl(join(evals, 'sessions.jsonl')).rows.filter((r) => typeof r.sessionId === 'string').map((r) => [r.sessionId, r]));

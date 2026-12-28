@@ -10,6 +10,11 @@ import { judgeExcluded } from './eval-taxonomy.mjs';
 
 const ERROR_CHARS = 200;
 
+// A command whose calls go through the CLI refuses --paid, and this is what `skills` and `review propose` print for a
+// chain of paid entries only.
+export const PAID_REFUSED = '--paid is not available here: the cost of a call through the CLI cannot be capped';
+export const NEVER_PAID_NOTE = 'every credential entry is paid, and a paid entry is never used here';
+
 // The final result object of `claude -p --output-format json` stdout: an object, or the last result in an array.
 function parseResult(stdout) {
   let v;

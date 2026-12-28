@@ -275,7 +275,7 @@ test('a limit on a one-entry chain writes no ruling, says so on stderr and exits
   } finally { rmSync(f.base, { recursive: true, force: true }); }
 });
 
-test('a chain of paid entries only, without --paid, says so once, makes no call and exits 1; --paid uses it', async () => {
+test('a chain of paid entries only says so once, makes no call and exits 1', async () => {
   const f = fixture();
   try {
     writeFileSync(f.authFile, JSON.stringify({ chain: [{ name: 'api', env: { ANTHROPIC_API_KEY: 'api-tok' }, paid: true }] }));
@@ -285,9 +285,22 @@ test('a chain of paid entries only, without --paid, says so once, makes no call 
     assert.equal(s.calls.length, 0);
     assert.equal(lastLine(r.out), 'refereed 0: none; errors 0; left 1; empty 0');
     assert.equal(r.err.split(PAID_NOTE).length - 1, 1, r.err);
-    const p = await run(f, ['--paid'], s);
-    assert.equal(p.code, 0, p.err);
-    assert.equal(lastLine(p.out), 'refereed 1: api 1; errors 0; left 0; empty 0');
+  } finally { rmSync(f.base, { recursive: true, force: true }); }
+});
+
+test('--paid exits 2 with the refusal and makes no call; --help keeps it and says it is refused', async () => {
+  const f = fixture();
+  try {
+    const s = stub();
+    const r = await run(f, ['--category', 'repeat-ask', '--paid'], s);
+    assert.equal(r.code, 2);
+    assert.ok(r.err.includes('--paid is not available here: the cost of a call through the CLI cannot be capped'), r.err);
+    assert.equal(s.calls.length, 0);
+    assert.throws(() => statSync(join(f.evals, 'rulings.jsonl')));
+    const help = await run(f, ['--paid', '--help'], s);
+    assert.equal(help.code, 0);
+    assert.match(help.out, /triqual eval referee \[--category <id>\] \[--paid\]/);
+    assert.match(help.out, /--paid is refused in this version/);
   } finally { rmSync(f.base, { recursive: true, force: true }); }
 });
 

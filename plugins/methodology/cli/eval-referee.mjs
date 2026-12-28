@@ -3,7 +3,7 @@
 // (evals/referee.md, the rendered and redacted transcript, never the raw one) rules whether the failure is present. The
 // ruling is appended to <evals>/rulings.jsonl, once per (session, category); then <evals>/label-categories.jsonl follows
 // every ruling (the owner's included). A session under a judgeExclude pattern of the taxonomy is never sent. A usage
-// limit or an unusable answer writes no ruling. A chain entry marked paid is used only with --paid. It prints counts,
+// limit or an unusable answer writes no ruling. A chain entry marked paid is not used (--paid is refused). It prints counts,
 // ids and entry names, never transcript text or a secret. The last stdout line is
 // `refereed <n>: <entry> <k>[, ...]; errors <e>; left <m>; empty <k>`. A pair whose session has nothing to judge (a
 // readable transcript, or a kept render, with no text) is skipped: no model call, not an error, not left, counted in
@@ -15,7 +15,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { AuthError, LIMIT_NOTE, PAID_NOTE, authPath, loadChain, usableChain } from './lib/eval-auth.mjs';
-import { sampleSessions } from './lib/eval-ask.mjs';
+import { PAID_REFUSED, sampleSessions } from './lib/eval-ask.mjs';
 import { JudgePromptError, loadJudgePrompt, spawnCapture } from './lib/eval-judge.mjs';
 import { ensureDir, evalsDir, transcriptsRoot } from './lib/eval-paths.mjs';
 import { runReferee } from './lib/eval-referee.mjs';
@@ -40,7 +40,7 @@ const USAGE = [
   '      <evals>/rulings.jsonl; then <evals>/label-categories.jsonl is rewritten so each ruled category is present exactly',
   '      when the ruling says so (an owner ruling in the file is applied too). A ruling is never changed. The credentials',
   '      come from the chain in TRIQUAL_EVAL_AUTH_FILE, else ~/.config/triqual/eval-auth.json; an entry marked "paid":',
-  '      true is used only with --paid. A usage limit or an unusable answer writes no ruling.',
+  '      true is left out; --paid is refused in this version. A usage limit or an unusable answer writes no ruling.',
   '      A pair whose session has no user or assistant text (in its transcript or its kept render,',
   '      <evals>/review/renders/<id>.txt) is skipped: no model call, not an error, not left. A kept render is read in',
   '      place of a deleted transcript.',
@@ -73,6 +73,7 @@ export async function main(argv, {
   if (argv.includes('--help') || argv.includes('-h')) { stdout.write(USAGE); return 0; }
   const { opts, error } = parseArgs(argv);
   if (error) return usage(error);
+  if (opts.paid) return usage(PAID_REFUSED);
   if (opts.category !== undefined && !CATEGORY.test(opts.category)) return usage('--category is not a category id');
 
   const home = env.HOME || homedir();
@@ -98,7 +99,7 @@ export async function main(argv, {
   try {
     prompt = loadJudgePrompt(refereePrompt);
     const loaded = loadChain(authPath(env, home));
-    chain = usableChain(loaded, { paid: opts.paid === true });
+    chain = usableChain(loaded);
     paidOnly = loaded.length > 0 && chain.length === 0;
   } catch (err) {
     if (err instanceof JudgePromptError || err instanceof AuthError) return fail(err.message);
