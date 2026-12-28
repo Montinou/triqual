@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   CHARS_PER_TOKEN, EST_OUTPUT_TOKENS, JUDGE_MODEL, JUDGE_TAIL_CHARS, EST_JUDGE_TURN_CHARS, EST_JUDGE_OUTPUT_TOKENS,
-  priceUsage, estimate, defaultPerKind, fitPerKind,
+  priceOf, priceUsage, estimate, defaultPerKind, fitPerKind,
 } from '../cli/lib/eval-slices-budget.mjs';
 
 const near = (actual, expected) => assert.ok(Math.abs(actual - expected) < 1e-9, `${actual} != ${expected}`);
@@ -26,6 +26,28 @@ test('priceUsage: missing usage fields count as zero; a date or [..] suffix is s
   near(priceUsage({ output_tokens: 1e6 }, 'claude-sonnet-5-5[1m]'), 10);
   assert.equal(priceUsage({ output_tokens: 1 }, 'claude-unknown-9'), null);
   assert.equal(priceUsage({ output_tokens: 1 }, 'claude-sonnet-5-5', {}), null);
+});
+
+test('priceUsage: Haiku 5.5 over 100,000 prompt counts (input plus both cache counts) takes the long prices for the whole call', () => {
+  const over = { input_tokens: 60000, output_tokens: 1000, cache_read_input_tokens: 50000 };
+  near(priceUsage(over, 'claude-haiku-5-5'), (60000 * 0.5 + 1000 * 2.5 + 50000 * 0.05) / 1e6);
+  const written = { input_tokens: 50000, cache_read_input_tokens: 25000, cache_creation_input_tokens: 25001 };
+  near(priceUsage(written, 'claude-haiku-5-5'), (50000 * 0.5 + 25000 * 0.05 + 25001 * 0.625) / 1e6);
+  const at = { input_tokens: 60000, output_tokens: 1000, cache_read_input_tokens: 40000 };
+  near(priceUsage(at, 'claude-haiku-5-5'), (60000 * 0.1 + 1000 * 0.5 + 40000 * 0.01) / 1e6);
+});
+
+test('priceUsage with batch halves every component', () => {
+  const usage = { input_tokens: 1e6, output_tokens: 1e6, cache_read_input_tokens: 1e6, cache_creation_input_tokens: 1e6 };
+  near(priceUsage(usage, 'claude-sonnet-5-5', undefined, { batch: true }), (2 + 10 + 0.1 + 2.5) / 2);
+  assert.equal(priceUsage(usage, 'claude-unknown-9', undefined, { batch: true }), null);
+});
+
+test('priceOf gives the price entry of a model, suffixes stripped, and null for one not listed', () => {
+  const prices = { 'claude-sonnet-5-5': { input: 2 } };
+  assert.equal(priceOf('claude-sonnet-5-5-20260101', prices), prices['claude-sonnet-5-5']);
+  assert.equal(priceOf('claude-unknown-9', prices), null);
+  assert.equal(priceOf(undefined, prices), null);
 });
 
 test('defaultPerKind spreads 40 pairs over kinds and k', () => {

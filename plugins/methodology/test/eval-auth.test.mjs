@@ -1,11 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  AuthError, ChainExhausted, CREDENTIAL_VARS, authPath, childEnv, isLimit, limitText, loadChain, withChain,
+  AuthError, ChainExhausted, CREDENTIAL_VARS, SpendStop, authPath, childEnv, isLimit, limitText, loadChain, loadPaidCap,
+  withChain,
 } from '../cli/lib/eval-auth.mjs';
+import { capLeft, spendFile } from '../cli/lib/eval-spend.mjs';
+import { readJsonl } from '../cli/lib/eval-store.mjs';
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'cm-evauth-'));
 // Fixture secrets are built at run time so no secret-looking literal sits in the source.
@@ -21,12 +24,46 @@ test('authPath: TRIQUAL_EVAL_AUTH_FILE wins, else the config dir', () => {
 });
 
 test('no file gives the ambient entry', () => {
-  assert.deepEqual(loadChain(join(tmp(), 'missing.json')), [{ name: 'ambient', env: {}, paid: false }]);
+  assert.deepEqual(loadChain(join(tmp(), 'missing.json')), [{ name: 'ambient', env: {}, paid: false, sessions: false }]);
 });
 
 test('a chain file loads in order', () => {
   const chain = loadChain(writeChain([{ name: 'first', env: { ANTHROPIC_API_KEY: 'x' } }, { name: 'second', env: {} }]));
   assert.deepEqual(chain.map((e) => e.name), ['first', 'second']);
+});
+
+const writeDoc = (text) => { const f = join(tmp(), 'eval-auth.json'); writeFileSync(f, text); return f; };
+
+test('paidWeeklyCapUsd and sessions load', () => {
+  const f = writeDoc(JSON.stringify({ paidWeeklyCapUsd: 30, chain: [{ name: 'a', sessions: true }, { name: 'b', sessions: false }, { name: 'c' }] }));
+  assert.equal(loadPaidCap(f), 30);
+  assert.deepEqual(loadChain(f).map((e) => e.sessions), [true, false, false]);
+  assert.equal(loadPaidCap(writeChain([{ name: 'a' }])), null, 'no key');
+  assert.equal(loadPaidCap(join(tmp(), 'missing.json')), null, 'no file');
+});
+
+test('a cap that is not a number above 0 and a sessions that is not a boolean are refused, naming the key', () => {
+  for (const value of ['0', '-3', '"5"', 'null', '1e999']) {
+    const f = writeDoc(`{"paidWeeklyCapUsd": ${value}, "chain": [{"name": "a"}]}`);
+    for (const load of [loadPaidCap, loadChain]) {
+      assert.throws(() => load(f), (e) => e instanceof AuthError && /paidWeeklyCapUsd/.test(e.message), `${load.name} ${value}`);
+    }
+  }
+  assert.throws(() => loadChain(writeChain([{ name: 'a', sessions: 'yes' }])), (e) => e instanceof AuthError && /sessions/.test(e.message));
+  const other = writeDoc(JSON.stringify({ paidDailyCapUsd: 1, chain: [{ name: 'a' }] }));
+  assert.throws(() => loadChain(other), (e) => e instanceof AuthError && /paidDailyCapUsd/.test(e.message));
+  assert.throws(() => loadPaidCap(other), AuthError);
+});
+
+test('an entry with an API credential and no paid key is paid; a stated paid stands', () => {
+  const chain = loadChain(writeChain([
+    { name: 'key', env: { ANTHROPIC_API_KEY: 'x' } },
+    { name: 'auth', env: { ANTHROPIC_AUTH_TOKEN: 'x' } },
+    { name: 'key-free', env: { ANTHROPIC_API_KEY: 'x' }, paid: false },
+    { name: 'auth-free', env: { ANTHROPIC_AUTH_TOKEN: 'x' }, paid: false },
+    { name: 'oauth', env: { CLAUDE_CODE_OAUTH_TOKEN: 'x' } },
+  ]));
+  assert.deepEqual(chain.map((e) => e.paid), [true, true, false, false, false]);
 });
 
 test('childEnv drops the four credential variables, the three provider selectors and TRIQUAL_EVAL_ARM the entry did not set', () => {
@@ -184,6 +221,94 @@ test('two concurrent limits on one entry advance withChain once', async () => {
   assert.equal(y.entry.name, 'b');
   assert.deepEqual(seen.sort(), ['u1:a', 'u1:b', 'u2:a', 'u2:b']);
   assert.deepEqual(w.counts(), { b: 2 });
+});
+
+// ---- the guard of the paid entries ----
+
+const PAID = { name: 'key', env: {}, paid: true };
+const PAID_TWO = { name: 'key-two', env: {}, paid: true };
+const spendNow = () => new Date('2026-12-30T12:00:00Z');
+
+function guard({ cap = 1, estimate = () => 0.4, cost = () => 0.4, now = spendNow } = {}) {
+  const authFile = writeDoc(JSON.stringify({ ...(cap === null ? {} : { paidWeeklyCapUsd: cap }), chain: [{ name: 'key' }] }));
+  return { authFile, command: 'slices run', estimate, cost, now };
+}
+const spentBy = (spend) => capLeft({ authFile: spend.authFile, now: spendNow }).spent;
+const lines = (spend) => readJsonl(spendFile(spend.authFile)).rows;
+const stopped = (reason) => (e) => e instanceof SpendStop && e.reason === reason;
+
+test('withChain: a paid entry with no spend guard, or with no cap, attempts nothing', async () => {
+  let attempts = 0;
+  const attempt = async () => { attempts += 1; return { ok: true }; };
+  await assert.rejects(withChain([PAID], attempt).run('u'), stopped('no-guard'));
+  await assert.rejects(withChain([PAID], attempt, {}).run('u'), stopped('no-guard'));
+  const spend = guard({ cap: null });
+  await assert.rejects(withChain([PAID], attempt, { spend }).run('u'), stopped('no-cap'));
+  assert.equal(attempts, 0);
+  assert.equal(existsSync(spendFile(spend.authFile)), false);
+});
+
+test('withChain: concurrent units reserve before they are attempted, and the one past the cap is not', async () => {
+  const seen = [];
+  const spend = guard({ estimate: (unit) => (seen.push(`estimate ${unit}`), 0.4), cost: (result, unit) => (seen.push(`cost ${result} ${unit}`), 0.4) });
+  let attempts = 0;
+  const w = withChain([PAID], async () => {
+    attempts += 1;
+    await new Promise((r) => setTimeout(r, 5));
+    return 'r';
+  }, { spend });
+  const settled = await Promise.allSettled([w.run('u1'), w.run('u2'), w.run('u3')]);
+  assert.equal(attempts, 2);
+  assert.deepEqual(settled.map((x) => x.status), ['fulfilled', 'fulfilled', 'rejected']);
+  assert.ok(stopped('cap')(settled[2].reason));
+  assert.deepEqual([settled[2].reason.cap, settled[2].reason.spent], [1, 0.8]);
+  assert.deepEqual(seen, ['estimate u1', 'estimate u2', 'estimate u3', 'cost r u1', 'cost r u2']);
+  assert.deepEqual(lines(spend).map((l) => [l.kind, l.entry, l.command]),
+    [['reserve', 'key', 'slices run'], ['reserve', 'key', 'slices run'], ['settle', 'key', 'slices run'], ['settle', 'key', 'slices run']]);
+});
+
+test('withChain: a limit settles at its cost, and a null or unusable cost keeps the reserve', async () => {
+  for (const [cost, spent] of [[0, 0], [0.3, 0.3], [null, 0.4], [NaN, 0.4], [undefined, 0.4]]) {
+    const spend = guard({ cost: () => cost });
+    const w = withChain([PAID], async () => ({ limit: true }), { spend });
+    await assert.rejects(w.run('u'), ChainExhausted);
+    assert.equal(spentBy(spend), spent, String(cost));
+  }
+});
+
+test('withChain: one unit attempted on two paid entries writes two refs', async () => {
+  const spend = guard({ cost: () => 0.1 });
+  const w = withChain([PAID, PAID_TWO], async (_u, e) => (e === PAID ? { limit: true } : { ok: true }), { spend });
+  assert.equal((await w.run('u')).entry, PAID_TWO);
+  const reserved = lines(spend).filter((l) => l.kind === 'reserve');
+  assert.deepEqual(reserved.map((l) => l.entry), ['key', 'key-two']);
+  assert.equal(new Set(reserved.map((l) => l.ref)).size, 2);
+});
+
+test('withChain: an attempt or a cost that throws leaves the reserve; a settle that throws does not lose the result', async () => {
+  const thrown = guard();
+  await assert.rejects(withChain([PAID], async () => { throw new Error('boom'); }, { spend: thrown }).run('u'), /boom/);
+  assert.equal(spentBy(thrown), 0.4);
+
+  const unpriced = guard({ cost: () => { throw new Error('no cost'); } });
+  assert.equal((await withChain([PAID], async () => 'answer', { spend: unpriced }).run('u')).result, 'answer');
+  assert.equal(spentBy(unpriced), 0.4);
+
+  let broken = false;
+  const unsettled = guard({
+    cost: () => { broken = true; return 0.1; },
+    now: () => { if (broken) throw new Error('settle fails'); return spendNow(); },
+  });
+  assert.equal((await withChain([PAID], async () => 'answer', { spend: unsettled }).run('u')).result, 'answer');
+  assert.equal(broken, true);
+  assert.equal(spentBy(unsettled), 0.4);
+});
+
+test('withChain: an entry that is not paid writes no line and needs no guard', async () => {
+  const spend = guard({ estimate: () => assert.fail('estimated'), cost: () => assert.fail('costed') });
+  const w = withChain([{ name: 'sub', env: {}, paid: false }], async () => 'ok', { spend });
+  assert.equal((await w.run('u')).result, 'ok');
+  assert.equal(existsSync(spendFile(spend.authFile)), false);
 });
 
 test('the fixture secret appears in no error text of the auth module', () => {
