@@ -15,6 +15,8 @@ const USAGE = [
   '      Checks every case of the role that has not passed: the original solution must pass the hidden tests and the',
   '      untouched base must fail them, both under sandbox-exec (required). Then claude-fable-5-2, on a subscription entry',
   '      of the eval-auth chain (a paid one is never used), says whether each checked case without `fair` is fair.',
+  '      A case whose diff is over 800 changed lines (added plus removed, excluded paths not counted) is skipped, not asked.',
+  '      An `unknown` answer is not asked again for the same case and question; a changed prompt or brief asks it again.',
   '      The repositories are those of ~/.config/triqual/replay-repos.json. Its `exclude` entries are literal paths, and',
   '      one that is mistyped or differs in case matches nothing. Output is counts and case ids.',
   '',
@@ -22,7 +24,7 @@ const USAGE = [
 
 // `home` is what the sandbox profile denies: the account's home, not $HOME, or the stored preferences stay readable.
 export async function main(argv, {
-  env = process.env, home = userInfo().homedir, stdout = process.stdout, stderr = process.stderr, spawn, sandbox,
+  env = process.env, home = userInfo().homedir, stdout = process.stdout, stderr = process.stderr, spawn, sandbox, now,
 } = {}) {
   if (argv.includes('--help') || argv.includes('-h')) { stdout.write(USAGE); return 0; }
   const [flag, value, ...extra] = argv.flatMap((a) => (a.startsWith('--role=') ? ['--role', a.slice('--role='.length)] : [a]));
@@ -34,7 +36,7 @@ export async function main(argv, {
   try {
     const out = await screenCases({
       role: value, evals: evalsDir(env, configHome), repos: loadReplayRepos(replayReposPath(env, configHome)),
-      chain: loadChain(authPath(env, configHome)), env, home, spawn, sandbox,
+      chain: loadChain(authPath(env, configHome)), env, home, spawn, sandbox, now,
     });
     for (const [name, ids] of Object.entries(out)) {
       stdout.write(`${name} ${ids.length}${ids.length > 0 ? `: ${ids.join(', ')}` : ''}\n`);

@@ -2,12 +2,14 @@
 // without `fair`, one question to a model outside the matrix: is the case fair (`INSTRUCTIONS`)? It is never given a run
 // result or a path the repository excludes. node: built-ins only.
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { askModel } from './eval-ask.mjs';
+import { appendPrivate, askModel } from './eval-ask.mjs';
 import { childEnv, withChain } from './eval-auth.mjs';
 import { hasEmptyToken, methodologyPluginDir, subscriptionEntries } from './eval-matrix-agent.mjs';
+import { readJsonl } from './eval-store.mjs';
 import { loadCases, namesLostBrief, writeCaseJson } from './eval-matrix-cases.mjs';
 import { changedByCleaning, cleanerOf } from './eval-matrix-clean.mjs';
 import { existsAt } from './eval-matrix-git.mjs';
@@ -17,6 +19,8 @@ import { briefPaths } from './eval-matrix-text.mjs';
 import { agentEnv, installDirs, sandboxAvailable, sandboxPath, sandboxProfile, sandboxed, unitDirs } from './eval-matrix-sandbox.mjs';
 
 export const SCREEN_MODEL = 'claude-fable-5-2';
+// A case whose diff (added plus removed lines, the excluded paths not counted) is larger than this is not asked: it is skipped.
+export const SCREEN_MAX_CHANGED = 800;
 
 const GIT_TIMEOUT_MS = 60_000;
 const GIT_MAX_BUFFER = 256 * 1024 * 1024;
@@ -111,9 +115,15 @@ function git(repo, args) {
 // What the model reads, as { title, text }: the brief, with the tracked files it names as they are at base, the hidden tests,
 // the original diff and the base version of the files it touches. git applies the exclude list as literal paths, as the clone
 // did, so nothing at or under one of them is read.
-function caseParts(kase, { repo, entry }) {
+// The git command and the revision range of a case's diff: what the model reads and what the size limit counts.
+function diffArgs(kase, entry) {
   const diff = ['diff', '--no-renames', '--no-ext-diff', '--no-textconv', '--no-color'];
   const range = [kase.base, kase.original, '--', '.', ...(entry.exclude ?? []).map((p) => `:(exclude,literal)${p}`)];
+  return { diff, range };
+}
+
+function caseParts(kase, { repo, entry }) {
+  const { diff, range } = diffArgs(kase, entry);
   const rows = git(repo, [...diff, '--name-status', '-z', ...range]).split('\0');
   const touched = new Map();
   for (let i = 0; i + 1 < rows.length; i += 2) touched.set(rows[i + 1], rows[i]);
@@ -131,6 +141,27 @@ function caseParts(kase, { repo, entry }) {
   ];
 }
 
+// The added plus removed lines of a case's diff, with the range and excludes of caseParts; a binary file's `-` counts 0.
+export function changedLines(kase, { repo, entry }) {
+  const { diff, range } = diffArgs(kase, entry);
+  return git(repo, [...diff, '--numstat', ...range]).split('\n').reduce((sum, row) => {
+    const [added, removed] = row.split('\t');
+    return sum + (Number(added) || 0) + (Number(removed) || 0);
+  }, 0);
+}
+
+// The question of a case: its input (the instructions and the cleaned material, as sent) and the material; null when the case
+// cannot be sent as stored (no listed repository, a git failure, or no material).
+export function screenQuestion(kase, { repos, clean }) {
+  let parts = null;
+  try {
+    const source = sourceOf(kase, repos);
+    parts = source && caseParts(kase, source);
+  } catch { /* counted as failed */ }
+  const material = parts && clean(parts.map((p) => `## ${p.title}\n\n${p.text}`).join('\n\n'));
+  return material ? { input: `${INSTRUCTIONS}\n\n${material}\n`, material } : null;
+}
+
 // true (fair), false (unfair) or null (`fair` stays unset). `unfair` needs a quote, and every quote must be in the material the
 // model read (cleaned, as sent).
 function fairness({ verdict, quotes }, material) {
@@ -139,17 +170,21 @@ function fairness({ verdict, quotes }, material) {
   return verdict === 'unfair' && Array.isArray(quotes) && quotes.length > 0 && quotes.every(found) ? false : null;
 }
 
+const sha256 = (text) => createHash('sha256').update(text).digest('hex');
+
 // Screens the role's cases and returns the ids per outcome: `checked` went through the oracle and null check, `failed` did not
-// pass it or could not be asked, and `fair`, `unfair` and `unknown` are the model's answers of this call. Only subscription
-// entries of `chain` are used; throws without one, without a sandbox, or (ChainExhausted) when all of them hit a limit.
-export async function screenCases({ role, evals, repos, env, home, chain, spawn, sandbox = SANDBOX }) {
+// pass it or could not be asked, `skipped` has a diff over SCREEN_MAX_CHANGED lines, and `fair`, `unfair` and `unknown` are the
+// model's answers of this call. Each answer is logged to <evals>/matrix/screen.jsonl, and an `unknown` logged for the same case,
+// model and question is not asked again. Only subscription entries of `chain` are used; throws without one, without a sandbox,
+// or (ChainExhausted) when all of them hit a limit.
+export async function screenCases({ role, evals, repos, env, home, chain, spawn, sandbox = SANDBOX, now = () => new Date() }) {
   if (!sandbox.available()) throw new Error('no sandbox: /usr/bin/sandbox-exec is needed');
   const entries = subscriptionEntries(chain);
   if (entries.length === 0) throw new Error('the credential chain has no subscription entry (a paid entry is never used)');
   if (hasEmptyToken(entries, env.HOME || home)) throw new Error('a credential entry has an empty token');
   // What the model reads is cleaned as one text; a names list that cannot be read throws here, before any case is loaded.
   const clean = cleanerOf(evals);
-  const out = { checked: [], failed: [], fair: [], unfair: [], unknown: [] };
+  const out = { checked: [], failed: [], fair: [], unfair: [], unknown: [], skipped: [] };
   // A case whose brief is not there, or that cleaning would change, cannot be sent as it is: it is neither checked nor asked,
   // and stays as it was. A case file that cannot be read throws (the read error stops the screen).
   const pluginDir = methodologyPluginDir(env.HOME || home);
@@ -192,25 +227,41 @@ export async function screenCases({ role, evals, repos, env, home, chain, spawn,
       rmSync(cwd, { recursive: true, force: true });
     }
   });
+  const logFile = join(evals, 'matrix', 'screen.jsonl');
+  const logged = readJsonl(logFile).rows;
+  const isLoggedUnknown = (kase, question) => logged.some((row) => row.compare === false && row.verdict === 'unknown'
+    && row.case === kase.id && row.model === SCREEN_MODEL && row.question === question);
   for (const kase of cases.filter((c) => c.check === 'pass' && typeof c.fair !== 'boolean')) {
-    let parts = null;
+    let lines = null;
     try {
       const source = sourceOf(kase, repos);
-      parts = source && caseParts(kase, source);
+      lines = source && changedLines(kase, source);
     } catch { /* counted as failed */ }
-    const material = parts && clean(parts.map((p) => `## ${p.title}\n\n${p.text}`).join('\n\n'));
-    const input = material && `${INSTRUCTIONS}\n\n${material}\n`;
-    const answer = input && (await asker.run(input)).result.answer;
+    if (lines > SCREEN_MAX_CHANGED) {
+      out.skipped.push(kase.id);
+      continue;
+    }
+    const question = lines === null ? null : screenQuestion(kase, { repos, clean });
+    if (!question) {
+      out.failed.push(kase.id);
+      continue;
+    }
+    const hash = sha256(question.input);
+    if (isLoggedUnknown(kase, hash)) continue;
+    const { result, entry } = await asker.run(question.input);
+    const answer = result.answer;
     if (!answer) {
       out.failed.push(kase.id);
       continue;
     }
-    const fair = fairness(answer, material);
-    if (fair === null) out.unknown.push(kase.id);
-    else {
-      store(kase, { fair, fairWhy: String(answer.why ?? '') });
-      out[fair ? 'fair' : 'unfair'].push(kase.id);
-    }
+    const fair = fairness(answer, question.material);
+    const verdict = fair === null ? 'unknown' : fair ? 'fair' : 'unfair';
+    if (fair !== null) store(kase, { fair, fairWhy: String(answer.why ?? '') });
+    out[verdict].push(kase.id);
+    appendPrivate(logFile, {
+      v: 1, at: now().toISOString(), role, case: kase.id, model: SCREEN_MODEL, verdict, question: hash, compare: false,
+      usage: result.usage ?? null, usd: result.usd ?? null, auth: entry.name,
+    });
   }
   return out;
 }

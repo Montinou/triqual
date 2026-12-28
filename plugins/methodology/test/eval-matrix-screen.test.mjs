@@ -1,7 +1,8 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { main as evalMain } from '../cli/eval.mjs';
@@ -104,7 +105,7 @@ const answer = (verdict, quotes = [], why = 'because') => ({ type: 'result', str
 const LIMIT = { type: 'result', is_error: true, api_error: 'usage_limit_reached' };
 
 // Runs the command with a stub `claude` that replies in order (the last reply repeats) and a sandbox that records each wrap.
-async function screen(fx, { replies = [answer('fair')], sandbox } = {}) {
+async function screen(fx, { replies = [answer('fair')], sandbox, now } = {}) {
   const calls = [];
   const wraps = [];
   const spawn = async (bin, args, { input, env, cwd }) => {
@@ -121,7 +122,7 @@ async function screen(fx, { replies = [answer('fair')], sandbox } = {}) {
   const out = { text: '', write(chunk) { this.text += chunk; } };
   const err = { text: '', write(chunk) { this.text += chunk; } };
   const code = await main(['--role', 'tdd-implementer'], {
-    env: fx.env, home: fx.home, stdout: out, stderr: err, spawn, sandbox: sandbox ?? recorder,
+    env: fx.env, home: fx.home, stdout: out, stderr: err, spawn, sandbox: sandbox ?? recorder, now,
   });
   return { code, calls, wraps, out: out.text, err: err.text };
 }
@@ -133,7 +134,7 @@ test('the check runs on a case that already has fair', async () => {
   assert.equal(fx.read().check, 'pass');
   assert.equal(fx.read().fairWhy, 'by hand');
   assert.equal(r.calls.length, 0);
-  assert.equal(r.out, 'checked 1: case-1\nfailed 0\nfair 0\nunfair 0\nunknown 0\n');
+  assert.equal(r.out, 'checked 1: case-1\nfailed 0\nfair 0\nunfair 0\nunknown 0\nskipped 0\n');
 });
 
 test('the check keeps nothing of what its test runs printed: the store holds the case file alone', async () => {
@@ -143,7 +144,7 @@ test('the check keeps nothing of what its test runs printed: the store holds the
   assert.equal(r.calls.length, 1);
   const files = readdirSync(fx.evals, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile())
     .map((entry) => join(entry.parentPath, entry.name));
-  assert.deepEqual(files, [fx.file('case-1')]);
+  assert.deepEqual(files.sort(), [fx.file('case-1'), join(fx.evals, 'matrix', 'screen.jsonl')].sort());
   assert.doesNotMatch(r.out + r.err, /ORACLE-OUTPUT/);
 });
 
@@ -332,7 +333,7 @@ test('a case whose brief is not there is listed as failed, neither checked nor a
   const stored = readFileSync(fx.file('case-1'), 'utf8');
   const r = await screen(fx);
   assert.equal(r.code, 0);
-  assert.equal(r.out, 'checked 0\nfailed 1: case-1\nfair 0\nunfair 0\nunknown 0\n');
+  assert.equal(r.out, 'checked 0\nfailed 1: case-1\nfair 0\nunfair 0\nunknown 0\nskipped 0\n');
   assert.equal(readFileSync(fx.file('case-1'), 'utf8'), stored);
   assert.deepEqual([r.wraps.length, r.calls.length], [0, 0]);
 });
@@ -369,7 +370,7 @@ test('a case cleaning would change is failed, neither checked nor asked', async 
   write(join(dirname(fx.file('case-1')), 'files', 'brief.md'), 'For Zelmira Quintanar.\n');
   const stored = readFileSync(fx.file('case-1'), 'utf8');
   const r = await screen(fx);
-  assert.equal(r.out, 'checked 0\nfailed 1: case-1\nfair 0\nunfair 0\nunknown 0\n');
+  assert.equal(r.out, 'checked 0\nfailed 1: case-1\nfair 0\nunfair 0\nunknown 0\nskipped 0\n');
   assert.equal(readFileSync(fx.file('case-1'), 'utf8'), stored);
   assert.deepEqual([r.wraps.length, r.calls.length], [0, 0]);
 });
@@ -388,4 +389,90 @@ test('a names list that cannot be read stops the screen before any check or mode
   assert.equal(r.code, 1);
   assert.match(r.err, /triqual eval matrix screen: renders: the names list cannot be read/);
   assert.deepEqual([r.wraps.length, r.calls.length], [0, 0]);
+});
+
+const sha256 = (text) => createHash('sha256').update(text).digest('hex');
+const screenLog = (fx) => join(fx.evals, 'matrix', 'screen.jsonl');
+const logRows = (fx) => readFileSync(screenLog(fx), 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
+
+test('a fair answer is logged once, with the question hash, the entry name and no text of the case', async () => {
+  const fx = fixture();
+  const at = '2026-12-28T10:00:00.000Z';
+  const r = await screen(fx, { replies: [answer('fair', [], 'WHY-SENTINEL')], now: () => new Date(at) });
+  const text = readFileSync(screenLog(fx), 'utf8');
+  assert.equal(text.trim().split('\n').length, 1);
+  const [row] = logRows(fx);
+  assert.deepEqual(Object.keys(row), ['v', 'at', 'role', 'case', 'model', 'verdict', 'question', 'compare', 'usage', 'usd', 'auth']);
+  assert.deepEqual(row, {
+    v: 1, at, role: 'tdd-implementer', case: 'case-1', model: SCREEN_MODEL, verdict: 'fair', question: sha256(r.calls[0].input),
+    compare: false, usage: null, usd: null, auth: 'pro',
+  });
+  assert.equal(statSync(screenLog(fx)).mode & 0o777, 0o600);
+  assert.doesNotMatch(text, /TRACKED-BRIEF-LINE|A_AT_BASE|WHY-SENTINEL/);
+});
+
+test('an unknown answer is not asked again while the case and the question stay the same', async () => {
+  const fx = fixture();
+  assert.equal((await screen(fx, { replies: [answer('unknown')] })).calls.length, 1);
+  const again = await screen(fx);
+  assert.equal(again.calls.length, 0);
+  assert.equal(again.out, 'checked 0\nfailed 0\nfair 0\nunfair 0\nunknown 0\nskipped 0\n');
+  write(fx.file('case-1'), JSON.stringify({ ...fx.read(), prompt: 'Add mul(a, b) in src/b.mjs. Keep it short.' }));
+  assert.equal((await screen(fx)).calls.length, 1);
+});
+
+test('an unknown logged for another model does not stop the question', async () => {
+  const fx = fixture();
+  await screen(fx, { replies: [answer('unknown')] });
+  const [row] = logRows(fx);
+  write(screenLog(fx), `${JSON.stringify({ ...row, model: 'claude-other-model' })}\n`);
+  const r = await screen(fx);
+  assert.equal(r.calls.length, 1);
+  assert.equal(fx.read().fair, true);
+});
+
+test('a logged fair line does not stand in for the label: a case without fair in case.json is asked', async () => {
+  const fx = fixture();
+  await screen(fx);
+  assert.equal(fx.read().fair, true);
+  const rest = { ...fx.read() };
+  delete rest.fair;
+  delete rest.fairWhy;
+  write(fx.file('case-1'), JSON.stringify(rest));
+  const r = await screen(fx);
+  assert.equal(r.calls.length, 1);
+  assert.equal(fx.read().fair, true);
+});
+
+test('an unfair answer whose quote is not in the material is logged as unknown', async () => {
+  const fx = fixture();
+  const r = await screen(fx, { replies: [answer('unfair', ['this text is nowhere'])] });
+  assert.equal('fair' in fx.read(), false);
+  assert.match(r.out, /^unknown 1: case-1$/m);
+  assert.deepEqual(logRows(fx).map((row) => row.verdict), ['unknown']);
+});
+
+// A commit on a branch from `base` that adds `lines` lines to src/big.mjs, `excluded` lines to the excluded candidates.md and,
+// when `binary`, a binary file. Returns the commit; the repository is back on main.
+function commitOf({ name, lines, excluded = 0, binary = false }) {
+  const text = (n) => `${Array.from({ length: n }, (_, i) => `export const v${i} = ${i};`).join('\n')}\n`;
+  git('checkout', '-q', '-b', name, base);
+  const files = { 'src/big.mjs': text(lines) };
+  if (excluded > 0) files['candidates.md'] = text(excluded);
+  if (binary) files['src/blob.bin'] = '\0binary\0';
+  const sha = commit(files);
+  git('checkout', '-q', 'main');
+  return sha;
+}
+
+test('a case of 800 changed lines is asked and one of 801 is skipped; excluded lines and binary files do not count', async () => {
+  const at801 = commitOf({ name: 'size-801', lines: 801 });
+  const at800 = commitOf({ name: 'size-800', lines: 800, excluded: 50, binary: true });
+  const fx = fixture({ cases: [{ check: 'pass', original: at801 }, { check: 'pass', original: at800 }] });
+  const r = await screen(fx);
+  assert.equal(r.calls.length, 1);
+  assert.match(r.out, /^skipped 1: case-1$/m);
+  assert.match(r.out, /^fair 1: case-2$/m);
+  assert.equal('fair' in fx.read('case-1'), false);
+  assert.deepEqual(logRows(fx).map((row) => row.case), ['case-2']);
 });
