@@ -29,12 +29,12 @@ const fixed = (v, d) => (v === null || v === undefined ? '-' : v.toFixed(d));
 // The table and the lines after it, as text.
 function formatText(report, role) {
   const head = ['roleHash', 'model', 'effort', 'cases', 'pass', 'ci 95%', 'all runs', 'median usd', 'median s', 'p90 s',
-    'cache read', 'timeouts', 'refusals', 'errors', 'stops', 'by gold model'];
+    'cache read', 'timeouts', 'budgets', 'refusals', 'errors', 'stops', 'by gold model'];
   const body = report.rows.map((r) => [
     r.roleHash, r.model, r.effort, String(r.cases), pct(r.passRate),
     r.ci === null ? '-' : `${pct(r.ci[0])}-${pct(r.ci[1])}`, pct(r.allRunsShare),
     fixed(r.medianUsd, 3), fixed(r.medianSeconds, 0), fixed(r.p90Seconds, 0), pct(r.cacheReadShare),
-    String(r.timeouts), String(r.refusals), String(r.errors), String(r.stops),
+    String(r.timeouts), String(r.budgets), String(r.refusals), String(r.errors), String(r.stops),
     Object.entries(r.byGoldModel).map(([gold, rate]) => `${gold} ${pct(rate)}`).join(', ') || '-',
   ]);
   const grid = [head, ...body];

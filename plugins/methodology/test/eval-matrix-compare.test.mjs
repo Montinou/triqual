@@ -122,6 +122,20 @@ test('a timeout row with a null usd counts as a failure, and turns the cost bran
   assert.equal(r.verdict, 'not enough data');
 });
 
+test('a compared run stopped at the unit budget gives one warning, and the cost is still compared', () => {
+  const said = (r) => r.warnings.filter((w) => /stopped at the unit's budget/.test(w)).length;
+  const after = compare({ ...SPEC, rows: flatRows({ outcome: (id) => (id === 'c1' ? 'budget' : 'pass') }) });
+  assert.equal(said(after), 1);
+  assert.ok(after.costCi[1] < 0, `cost ${after.costCi}`);
+  assert.equal(after.verdict, 'better');
+  const stoppedBefore = flatRows().map((r) => (r.effort === 'low' && ['c2', 'c3'].includes(r.case) ? { ...r, outcome: 'budget' } : r));
+  assert.equal(said(compare({ ...SPEC, rows: stoppedBefore })), 1);
+  assert.equal(said(compare({ ...SPEC, rows: flatRows() })), 0);
+  // A stopped run that is not compared says nothing.
+  const elsewhere = [...flatRows(), row(HIGH, { case: 'c1', run: 2, outcome: 'budget' })];
+  assert.equal(said(compare({ ...SPEC, rows: elsewhere })), 0);
+});
+
 test('runs default to those both sides have, and run 1 among them is warned about', () => {
   assert.deepEqual(commonRuns(
     [...arm(LOW, ['c1'], { runs: [1, 2] }), ...arm(HIGH, ['c1'], { runs: [2, 3] })], LOW, HIGH), [2]);

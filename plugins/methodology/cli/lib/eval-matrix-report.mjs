@@ -144,6 +144,7 @@ function rowOf(group, goldOf) {
     p90Seconds: p90(all.map((r) => r.seconds)),
     cacheReadShare: input > 0 ? read / input : null,
     timeouts: all.filter((r) => r.outcome === 'timeout').length,
+    budgets: all.filter((r) => r.outcome === 'budget').length,
     refusals: all.filter((r) => r.outcome === 'refusal').length,
     errors: group.errors,
     stops: all.filter(stopped).length,

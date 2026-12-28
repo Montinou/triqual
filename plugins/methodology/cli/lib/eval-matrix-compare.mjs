@@ -75,13 +75,16 @@ export function compare({ rows, before, after, runs }) {
   const onlyBefore = [];
   const onlyAfter = [];
   let costOff = false;
+  let budgetStop = false;
   for (const { id, bs, as } of paired) {
+    if ([...bs, ...as].some((r) => r.outcome === 'budget')) budgetStop = true;
     diff.push(as.filter(passed).length / as.length - bs.filter(passed).length / bs.length);
     if (bs.some(passed) && !as.some(passed)) onlyBefore.push(id);
     if (as.some(passed) && !bs.some(passed)) onlyAfter.push(id);
     if (![...bs, ...as].every(hasCost)) { costOff = true; continue; }
     costDiff.push(mean(as.map((r) => r.usd)) - mean(bs.map((r) => r.usd)));
   }
+  if (budgetStop) warnings.push("a compared run was stopped at the unit's budget: it counts as not passed");
   if (costOff) warnings.push('a compared run has no cost (a timeout): the cost comparison is off, so the verdict cannot rest on cost');
 
   const ci = bootstrapMean(diff);
