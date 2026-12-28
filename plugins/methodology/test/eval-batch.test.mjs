@@ -303,7 +303,7 @@ test('a create that answers unknown: the job stays submitting and the reserve st
   const file = jobFile(w.evals, 'judge-cat');
   const client = fakeClient({ create: { unknown: true } });
   const out = await run(w, c, client);
-  const note = `batch judge-cat: a submit at ${new Date(START).toISOString()} has no recorded id. Look for it in the Console: if it is there, set "batchId" and "state": "submitted" in ${file} and run this again; if it is not, remove ${file}`;
+  const note = `batch judge-cat: a submit at ${new Date(START).toISOString()} has no recorded id. If another run of this command is still going, let it finish: until then the Console may not show the batch. Otherwise look for it in the Console: if it is there, set "batchId" and "state": "submitted" in ${file} and run this again; if it is not, remove ${file}`;
   assert.equal(out.stop, 'unknown');
   assert.equal(out.note, note);
   assert.equal(JSON.parse(readFileSync(file, 'utf8')).state, 'submitting');
@@ -477,13 +477,123 @@ test('no paid entry cleared for session text, or none with an API key and no bas
 test('more units than one batch takes: 100,000 are sent and the rest are left', async () => {
   const w = workspace({ cap: 1000 });
   const c = clock();
-  const client = fakeClient();
+  const client = fakeClient({ results: { results: Array.from({ length: 100_000 }, (_, i) => ({ id: `u${i}`, type: 'expired' })) } });
   const units = Array.from({ length: 100_001 }, () => ({ meta: {}, params: { model: HAIKU, max_tokens: 1, messages: [] } }));
   const out = await run(w, c, client, { units });
   assert.deepEqual(client.calls.find(([k]) => k === 'createBatch'), ['createBatch', 100_000]);
   assert.equal(out.left, 100_001);
   assert.equal(out.stop, null);
   assert.equal(out.note, null);
+});
+
+// Run A waits inside createBatch (a long retry-after) while `meanwhile` acts on its job file; A then gets `create`.
+async function slowSubmit(create, meanwhile) {
+  const w = workspace();
+  const c = clock();
+  const file = jobFile(w.evals, 'judge-cat');
+  const client = fakeClient({
+    create,
+    status: { status: 'in_progress', counts: {} },
+    onCreate: async () => {
+      await c.sleep(600_000);
+      await meanwhile({ w, c, file });
+    },
+  });
+  const out = await run(w, c, client, { waitMs: 0 });
+  return { w, c, file, client, out };
+}
+
+test('a submit that answers after its job file became another run\'s: the file is left as it is; with an id the stop is unknown and names the batch', async () => {
+  // The other run: the file is removed as the note of a collect says, and the command is run again.
+  const rerun = async ({ w, c, file }) => {
+    assert.equal((await collect(w, c, fakeClient())).stop, 'unknown');
+    rmSync(file);
+    await run(w, c, fakeClient({ create: { id: 'msgbatch_2' }, status: { status: 'in_progress', counts: {} } }), { waitMs: 0 });
+  };
+  const notAJob = async ({ file }) => writeFileSync(file, '{not json');
+  for (const meanwhile of [rerun, notAJob]) {
+    let held = null;
+    const { w, file, client, out } = await slowSubmit({ id: 'msgbatch_3' }, async (at) => {
+      await meanwhile(at);
+      held = readFileSync(at.file, 'utf8');
+    });
+    assert.equal(readFileSync(file, 'utf8'), held, meanwhile.name);
+    assert.equal(out.stop, 'unknown');
+    assert.equal(out.batchId, 'msgbatch_3');
+    assert.equal(out.left, 2);
+    assert.equal(out.note, `batch judge-cat: batch msgbatch_3 was created, but ${file} is now another run's. Look for batch msgbatch_3 in the Console; its reserve stands`);
+    assert.equal(client.calls.length, 1, 'only the create');
+    assert.equal(ledger(w).filter((r) => r.kind === 'settle').length, 0);
+  }
+});
+
+test('a limit or an error answered after another run took the job file: the reserve is settled at 0 and the other job stays', async () => {
+  const cases = [[{ limit: true }, 'limit'], [{ error: '400 invalid_request_error' }, 'error']];
+  for (const [create, stop] of cases) {
+    let held = null;
+    const { w, file, out } = await slowSubmit(create, async (at) => {
+      rmSync(at.file);
+      await run(at.w, at.c, fakeClient({ create: { id: 'msgbatch_2' }, status: { status: 'in_progress', counts: {} } }), { waitMs: 0 });
+      held = readFileSync(at.file, 'utf8');
+    });
+    assert.equal(out.stop, stop);
+    assert.ok(existsSync(file), `${stop}: the other job stays`);
+    assert.equal(readFileSync(file, 'utf8'), held);
+    const [first, ...rest] = ledger(w);
+    assert.deepEqual(rest.map((r) => r.kind), ['reserve', 'settle'], stop);
+    assert.equal(rest[1].ref, first.ref);
+    assert.equal(rest[1].usd, 0);
+  }
+});
+
+test('a job file removed during the submit and not replaced is written again with the id, mode 0600', async () => {
+  const { file, out } = await slowSubmit({ id: BATCH_ID }, async (at) => rmSync(at.file));
+  assert.equal(out.stop, 'pending');
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).batchId, BATCH_ID);
+  assert.equal(statSync(file).mode & 0o777, 0o600);
+});
+
+test('a unit with no result line, or one of an unknown type: the others are stored, it is left, and the reserve stands', async () => {
+  const cases = [[succeeded('u0')], [succeeded('u0'), { id: 'u1', type: 'paused' }]];
+  for (const results of cases) {
+    const w = workspace();
+    const c = clock();
+    const rec = recorder();
+    const out = await run(w, c, fakeClient({ results: { results } }), { onResult: rec });
+    assert.deepEqual(rec.seen.map((s) => s.meta.case), ['c0']);
+    assert.equal(out.collected, 1);
+    assert.equal(out.left, 1);
+    assert.equal(out.stop, null);
+    assert.deepEqual(ledger(w).map((r) => r.kind), ['reserve']);
+    assert.ok(existsSync(join(w.evals, 'batch', 'done', `judge-cat-${BATCH_ID}.json`)));
+  }
+});
+
+test('results with no line for any unit of the job: error, nothing reaches onResult, no settle, and the job stays', async () => {
+  for (const results of [[], [succeeded('zz')]]) {
+    const w = workspace();
+    const c = clock();
+    const file = jobFile(w.evals, 'judge-cat');
+    const rec = recorder();
+    const out = await run(w, c, fakeClient({ results: { results } }), { onResult: rec });
+    assert.equal(out.stop, 'error');
+    assert.equal(out.note, `batch ${BATCH_ID}: the results have no line for any of its units. The job is kept in ${file}; remove it only if the Console no longer has the results`);
+    assert.equal(out.left, 2);
+    assert.equal(rec.seen.length, 0);
+    assert.deepEqual(ledger(w).map((r) => r.kind), ['reserve']);
+    assert.ok(existsSync(file));
+    assert.equal(existsSync(join(w.evals, 'batch', 'done')), false);
+  }
+});
+
+test('expired and canceled lines settle the batch', async () => {
+  const w = workspace();
+  const c = clock();
+  const out = await run(w, c, fakeClient({ results: { results: [{ id: 'u0', type: 'expired' }, { id: 'u1', type: 'canceled' }] } }));
+  assert.equal(out.left, 2);
+  assert.equal(out.stop, null);
+  assert.deepEqual(ledger(w).map((r) => r.kind), ['reserve', 'settle']);
+  assert.equal(ledger(w)[1].usd, 0);
 });
 
 test('batchAnswer: ended on end_turn; value is the JSON object of the text blocks, null when it is not one', () => {

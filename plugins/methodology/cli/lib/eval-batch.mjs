@@ -4,7 +4,7 @@
 // text is written here: a unit's meta is the ids and hashes its caller gives. Files: the job files and batch/done/.
 // node: built-ins only.
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import * as api from './eval-api.mjs';
 import { apiKeyEntry, clearanceNote, LIMIT_NOTE, spendNote, usableChain } from './eval-auth.mjs';
@@ -31,7 +31,7 @@ export function jobFile(evals, name) {
 }
 
 const outcome = (fields) => ({ collected: 0, errors: 0, errorTypes: {}, left: 0, usd: 0, batchId: null, stop: null, note: null, ...fields });
-const submitNote = (name, job, file) => `batch ${name}: a submit at ${job.createdAt} has no recorded id. Look for it in the Console: if it is there, set "batchId" and "state": "submitted" in ${file} and run this again; if it is not, remove ${file}`;
+const submitNote = (name, job, file) => `batch ${name}: a submit at ${job.createdAt} has no recorded id. If another run of this command is still going, let it finish: until then the Console may not show the batch. Otherwise look for it in the Console: if it is there, set "batchId" and "state": "submitted" in ${file} and run this again; if it is not, remove ${file}`;
 const unreadableNote = (name, file) => `batch ${name}: ${file} cannot be read. Look for its batch in the Console before you remove it`;
 const keptNote = (batchId, error, file) => `batch ${batchId}: ${error}. The job is kept in ${file}; remove it only if the Console no longer has the results`;
 const noEntryNote = (chain, sessions, authFile) => (sessions ? clearanceNote(chain, authFile) : null)
@@ -108,6 +108,7 @@ export async function collectBatch({ evals, name, chain, authFile, onResult, fet
   const answers = await client.batchResults(job.batchId, entry, opts);
   if (answers.error) return fail(answers.error);
   const byId = new Map(answers.results.map((r) => [r.id, r]));
+  if (!job.units.some((u) => byId.has(u.id))) return fail('the results have no line for any of its units');
   const tally = { collected: 0, errors: 0, errorTypes: {}, left: 0, usd: 0 };
   const countError = (type) => {
     tally.errors += 1;
@@ -127,10 +128,12 @@ export async function collectBatch({ evals, name, chain, authFile, onResult, fet
     } else if (r?.type === 'errored') {
       countError(typeof r.errorType === 'string' ? r.errorType : 'unknown');
     } else {
-      tally.left += 1; // missing, expired or canceled
+      tally.left += 1; // expired, canceled, no result line or an unknown type
+      if (r?.type !== 'expired' && r?.type !== 'canceled') settleable = false;
     }
   }
-  // A reply without usage leaves the whole batch's reserve standing: a settle at less would read low for the week.
+  // A reply without usage, or a unit whose outcome is not known, leaves the whole batch's reserve standing: a settle at
+  // less would read low for the week.
   if (settleable) trySettle({ authFile, ref: job.ref, usd: tally.usd, now });
   try {
     moveToDone(evals, name, file, job);
@@ -206,13 +209,20 @@ export async function runBatch({ evals, name, command, chain, sessions, authFile
   } catch {
     created = { unknown: true }; // the request may have reached the API
   }
+  // The submit can take minutes, and the file may have become another run's meanwhile: that one is left as it is.
+  const held = readJob(file);
+  const ours = held === null || held.job?.ref === ref;
   if (typeof created.id === 'string') {
+    if (!ours) {
+      return sentNothing({ stop: 'unknown', batchId: created.id, note: `batch ${name}: batch ${created.id} was created, but ${file} is now another run's. Look for batch ${created.id} in the Console; its reserve stands` });
+    }
     writeAtomic(file, JSON.stringify({ ...job, state: 'submitted', batchId: created.id }));
+    chmodSync(file, 0o600); // a file that was removed during the submit is created anew, at writeAtomic's 0644
   } else if (created.unknown === true) {
     return sentNothing({ stop: 'unknown', note: submitNote(name, job, file) });
   } else {
     trySettle({ authFile, ref, usd: 0, now });
-    rmSync(file, { force: true });
+    if (ours) rmSync(file, { force: true });
     if (created.limit === true) return sentNothing({ stop: 'limit', note: LIMIT_NOTE });
     return sentNothing({ stop: 'error', note: `batch ${name}: ${created.error ?? 'unknown error'}` });
   }

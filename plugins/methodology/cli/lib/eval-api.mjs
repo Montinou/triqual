@@ -100,7 +100,7 @@ export async function callMessages(request, entry, { fetch = globalThis.fetch, h
 // up to 3 times. -> the exchange of a 2xx | { error } (a status and an error type, or 'network error').
 async function readRetrying(url, headers, { fetch, sleep }) {
   for (let attempt = 0; ; attempt++) {
-    const got = await exchange(fetch, url, { method: 'GET', headers });
+    const got = await exchange(fetch, url, { method: 'GET', headers, redirect: 'error' });
     const retry = !got || got.status === 429 || got.status === 529 || got.status >= 500;
     if (retry && attempt < BACKOFF_MS.length) {
       await sleep(got ? waitMs(got.res, attempt) : BACKOFF_MS[attempt]);
@@ -113,14 +113,14 @@ async function readRetrying(url, headers, { fetch, sleep }) {
 }
 
 // Creates a Message Batch of `requests` ([{ custom_id, params }]) -> { id } | { limit: true } | { unknown: true } | { error }.
-// A 429 or 529 is retried with the waits of callMessages (the batch was refused, so a retry cannot duplicate it). A 529
-// that outlasts the retries, a 5xx, a network error or a 200 without a string id is unknown: the batch may exist, and
-// only the Console can say, so it is never retried past the 429/529 waits.
+// A 429 or 529 is retried with the waits of callMessages; nothing else is sent again. A 529 that outlasts the retries, a
+// 5xx, a network error, a redirect or a 200 without a string id is unknown: the batch may exist, and only the Console
+// can say. The batch requests follow no redirect: fetch would take the API key and the body to the other host.
 export async function createBatch(requests, entry, { fetch = globalThis.fetch, home, sleep = realSleep } = {}) {
   const cred = credential(entry, home);
   if (cred.error) return { error: cred.error };
   const url = `${cred.base}/v1/messages/batches`;
-  const init = { method: 'POST', headers: cred.headers, body: JSON.stringify({ requests }) };
+  const init = { method: 'POST', headers: cred.headers, body: JSON.stringify({ requests }), redirect: 'error' };
 
   for (let attempt = 0; ; attempt++) {
     const got = await exchange(fetch, url, init);

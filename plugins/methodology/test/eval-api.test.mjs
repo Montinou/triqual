@@ -333,3 +333,23 @@ test('batchResults: one line that is not JSON makes the call an error', async ()
   assert.deepEqual(Object.keys(out), ['error']);
   assert.match(out.error, /non-JSON/);
 });
+
+test('the batch requests never follow a redirect; callMessages sends its request as before', async () => {
+  // As fetch does on a redirect reply: it rejects under redirect 'error', and follows to the other host otherwise.
+  const seen = [];
+  const fetch = async (url, init) => {
+    seen.push(init.redirect);
+    if (init.redirect === 'error') throw new TypeError('fetch failed');
+    return reply(200, { id: 'msgbatch_from_the_other_host' });
+  };
+  const deps = { fetch, home: HOME, sleep: async () => {} };
+  assert.deepEqual(await createBatch(ITEMS, keyEntry, deps), { unknown: true });
+  assert.deepEqual(seen.splice(0), ['error']);
+  assert.deepEqual(await getBatch(BATCH_ID, keyEntry, deps), { error: 'network error' });
+  assert.deepEqual(await batchResults(BATCH_ID, keyEntry, deps), { error: 'network error' });
+  assert.deepEqual([...new Set(seen)], ['error']);
+
+  const h = harness([reply(200, { id: 'msg_1' })]);
+  await callMessages(REQUEST, keyEntry, h.deps);
+  assert.deepEqual(Object.keys(h.calls[0].init).sort(), ['body', 'headers', 'method']);
+});
