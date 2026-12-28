@@ -66,6 +66,9 @@ export function compare({ rows, before, after, runs }) {
     paired.push({ id, bs: matched(b), as: matched(a) });
   }
   if (short > 0) warnings.push(`${short} case(s) lacked some wanted run on a side: a case is compared only on the runs both sides have for it`);
+  if (new Set(paired.flatMap(({ bs, as }) => [...bs, ...as]).map((r) => r.cleaned === true)).size > 1) {
+    warnings.push('some compared rows were made on a cleaned clone and some not');
+  }
 
   const diff = [];
   const costDiff = [];

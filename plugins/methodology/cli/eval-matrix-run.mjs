@@ -1,6 +1,7 @@
 // `triqual eval matrix run`: runs one role over models x efforts on the replay cases (cli/lib/eval-matrix-run.mjs) and prints
-// counts and ids only. Exit codes: 0 every unit was recorded (or --help, --dry-run); 1 refused, a usage limit on every entry or
-// a failed run; 2 usage. node: built-ins only. main() is exported for tests and runs only when this file is the entry point.
+// counts and ids only. Exit codes: 0 every unit was recorded (or --help, --dry-run); 1 refused (also when no case is left to
+// run), a usage limit on every entry or a failed run; 2 usage. node: built-ins only. main() is exported for tests and runs only
+// when this file is the entry point.
 import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { pathToFileURL } from 'node:url';
@@ -19,7 +20,10 @@ const USAGE = [
   '      A model is a full id (claude-<family>-<version>), never an alias. Efforts: low, medium, high, xhigh, max.',
   '      --role-file defaults to plugins/roles/agents/<R>.md of the checkout; --cases to every fair case with a passing',
   '      check (the others are counted); --runs to 1-1; --concurrency to 3. A case whose prompt names a brief that is not',
-  '      there is not run and its id is printed. --dry-run prints the units, the cases per repository and the noise floor, and starts nothing.',
+  '      there is not run and its id is printed. The text files of every clone are cleaned of credentials and personal data.',
+  '      Before its first unit a case is checked on such a clone (the tests fail at base and pass at the original); one that does',
+  '      not pass is not run and is printed with the result. --dry-run prints the units, the cases per repository and the noise',
+  '      floor and starts no agent; it runs the checks too, about a minute per case, once.',
   '      Only subscription entries of the credential chain are used; there is no paid option.',
   '  triqual eval matrix run --help',
   '',

@@ -1,12 +1,15 @@
-// `matrix run`: one role over models x efforts on the same replay cases. Each attempt of a unit gets a new root, a one-commit
-// clone, the repository's setup, the agent under the sandbox profile and the grade inside the same profile; a graded run is a
-// row of results.jsonl and anything that is not the model's doing is a row of errors.jsonl. Only subscription entries are used.
+// `matrix run`: one role over models x efforts on the same replay cases. Every clone is cleaned, and before its first unit a case
+// is checked on such a clone (the oracle and null check, stored in its case.json), so that a case the cleaning breaks is not
+// run. Each attempt of a unit gets a new root, a one-commit clone, the repository's setup, the agent under the sandbox profile
+// and the grade inside the same profile; a graded run is a row of results.jsonl and anything that is not the model's doing is a
+// row of errors.jsonl. Only subscription entries are used.
 // The messages it returns hold counts, ids and names, never case or transcript text. node: built-ins only.
 //
 // Setup, cloning and grading are synchronous, so they block this process while other agents run. Each agent therefore runs
 // under a small launcher process that keeps its own time limit and writes the stream to the transcript file as it arrives,
 // with the token replaced, so that no transcript holds it, also when the run is interrupted.
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   accessSync, constants, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync,
   writeFileSync,
@@ -21,12 +24,12 @@ import { spawnCapture } from './eval-judge.mjs';
 import {
   agentsJson, claudeArgs, fillPrompt, hasEmptyToken, methodologyPluginDir, modelOk, sandboxNote, subscriptionEntries, writeShim,
 } from './eval-matrix-agent.mjs';
-import { caseRole, loadCases, namesLostBrief } from './eval-matrix-cases.mjs';
-import { changedByCleaning, cleanerOf } from './eval-matrix-clean.mjs';
+import { caseRole, loadCases, namesLostBrief, writeCaseJson } from './eval-matrix-cases.mjs';
+import { changedByCleaning, cleanerOf, cloneCleanerOf } from './eval-matrix-clean.mjs';
 import { cloneAt } from './eval-matrix-clone.mjs';
 import { mainCheckout } from './eval-matrix-git.mjs';
-import { gradeRun, gradingEnv } from './eval-matrix-grade.mjs';
-import { gitEnv, loadReplayRepos, replayReposPath, runSetup, sourceRepo } from './eval-matrix-repos.mjs';
+import { gradeRun, gradingEnv, validateCase } from './eval-matrix-grade.mjs';
+import { gitEnv, loadReplayRepos, replayReposPath, runSetup, runShell, sourceRepo } from './eval-matrix-repos.mjs';
 import {
   appendError, appendResult, doneKeys, finalStatus, parseStream, roleHash, testOutputPath, transcriptPath, unitKey,
 } from './eval-matrix-results.mjs';
@@ -34,6 +37,7 @@ import {
   agentEnv, installDirs, sandboxAvailable, sandboxProfile, sandboxed, unitDirs,
 } from './eval-matrix-sandbox.mjs';
 import { ensureDir } from './eval-paths.mjs';
+import { personalNames } from './eval-renders.mjs';
 import { userInstalls } from './harness-sync.mjs';
 
 export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
@@ -48,6 +52,8 @@ const GIT_TIMEOUT_MS = 60_000;
 const LAUNCHER_MARGIN_MS = 600_000;
 // Each try waits up to the store lock's 2 s, so the tries outlast a stale lock (30 s).
 const LOCK_TRIES = 30;
+// The results of a check that are about the case. The others can come from the machine, so they are not stored.
+const STORED_CHECKS = ['pass', 'passes-at-base', 'fails-at-original'];
 // The names of a settings `env` entry that would move a run to another credential or endpoint.
 const PROVIDER_SETTING = /^(ANTHROPIC_|CLAUDE_CODE_USE_|CLAUDE_CODE_OAUTH_TOKEN$)/;
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -147,6 +153,11 @@ child.on('exit', (code) => {
   grace = setTimeout(finish, 2000);
 });
 `;
+
+// What a stored check of a cleaned clone was made with: a result under another key is not current.
+export function cleanCheckKey({ pluginVersion, names, entry }) {
+  return createHash('sha256').update(JSON.stringify([pluginVersion, names, entry])).digest('hex').slice(0, 12);
+}
 
 // A failure that ends the whole run; its message is safe to print.
 class Stop extends Error {}
@@ -281,8 +292,15 @@ export async function runMatrix({
     if (unknown.length > 0) return usage(`unknown case ${unknown.map(clip).join(', ')}`);
     cases = stored.filter((c) => caseIds.includes(c.id));
   }
+  // The names of a check's key are read before the cleaners read theirs: a list changed in between leaves an old key.
+  let names;
   let clean;
-  try { clean = cleanerOf(evals); } catch (err) { return refuse(err.message); }
+  let cloneClean;
+  try {
+    names = personalNames(evals);
+    clean = cleanerOf(evals);
+    cloneClean = cloneCleanerOf(evals);
+  } catch (err) { return refuse(err.message); }
   const pluginDir = methodologyPluginDir(home);
   const lost = cases.filter((c) => namesLostBrief(c.prompt, pluginDir)).map((c) => c.id);
   cases = cases.filter((c) => !lost.includes(c.id));
@@ -296,42 +314,72 @@ export async function runMatrix({
   ].filter(Boolean);
   if (cases.length === 0) return refuse(left.join('; ') || `no fair case for ${caseRole(role)} in the case store`);
 
-  const hash = roleHash(roleText);
-  const all = unitsOf({ role, hash, cases, ...options });
-  const done = doneKeys(evals);
-  const pending = all.filter((u) => !done.has(unitKey(u.id)));
-  const summary = { units: all.length, done: all.length - pending.length };
-  if (dryRun) {
-    const repos = {};
-    for (const kase of cases) tally(repos, kase.repoName);
-    const noiseFloor = 1 / Math.sqrt(cases.length * options.runNumbers.length);
-    const message = left.join('; ') || undefined;
-    return { code: 0, summary: { ...summary, cases: repos, noiseFloor, message } };
-  }
-
   let repos;
   try { repos = loadReplayRepos(replayReposPath(env, home)); } catch (err) { return usage(err.message); }
+  const entryOf = (kase) => (Object.hasOwn(repos, kase.repoName) ? repos[kase.repoName] : null);
+  const pluginVersion = userInstalls(home).methodology?.version;
 
-  // Everything below refuses the run before any clone is made.
-  if (!sandbox.available()) return refuse('the sandbox (sandbox-exec) is not available: nothing runs without it');
-  let chain;
-  try {
-    chain = subscriptionEntries(loadChain(authPath(env, home)));
-    if (hasEmptyToken(chain, home)) return refuse('a credential entry has an empty token');
-  } catch (err) {
-    if (err instanceof AuthError) return refuse(err.message);
-    throw err;
+  const hash = roleHash(roleText);
+  const done = doneKeys(evals);
+  const unitsFor = (list) => unitsOf({ role, hash, cases: list, ...options });
+  const isPending = (u) => !done.has(unitKey(u.id));
+  // Of the cases with a unit left to run and a listed repository: the stored result of each current check, and those to check.
+  const waiting = new Set(unitsFor(cases).filter(isPending).map((u) => u.kase.id));
+  const checked = new Map();
+  const due = [];
+  for (const kase of cases) {
+    const entry = entryOf(kase);
+    if (!waiting.has(kase.id) || entry === null) continue;
+    const key = cleanCheckKey({ pluginVersion, names, entry });
+    if (kase.cleanCheck?.key === key && STORED_CHECKS.includes(kase.cleanCheck.result)) checked.set(kase.id, kase.cleanCheck.result);
+    else due.push({ kase, entry, key });
   }
-  if (chain.length === 0) return refuse('no subscription entry in the credential chain (only CLAUDE_CODE_OAUTH_TOKEN entries that are not paid)');
+
+  // The cases that run are those whose check passed or that have none. Returns the units and their counts.
+  const settle = () => {
+    const failed = {};
+    for (const kase of cases) {
+      const result = checked.get(kase.id) ?? 'pass';
+      if (result !== 'pass') (failed[result] ??= []).push(kase.id);
+    }
+    for (const [result, ids] of Object.entries(failed)) left.push(`not run, ${result} on the cleaned clone: case ${ids.join(', ')}`);
+    cases = cases.filter((c) => (checked.get(c.id) ?? 'pass') === 'pass');
+    const all = unitsFor(cases);
+    const pending = all.filter(isPending);
+    return { pending, summary: { units: all.length, done: all.length - pending.length } };
+  };
+  const dryReport = () => {
+    const { summary } = settle();
+    if (cases.length === 0) return refuse(left.join('; '));
+    const perRepo = {};
+    for (const kase of cases) tally(perRepo, kase.repoName);
+    const noiseFloor = 1 / Math.sqrt(cases.length * options.runNumbers.length);
+    const message = left.join('; ') || undefined;
+    return { code: 0, summary: { ...summary, cases: perRepo, noiseFloor, message } };
+  };
+  if (dryRun && due.length === 0) return dryReport();
+
+  // Everything below refuses the run before any clone is made. A dry run only checks: it needs no credential and no claude.
+  if (!sandbox.available()) return refuse('the sandbox (sandbox-exec) is not available: nothing runs without it');
+  let chain = [];
+  if (!dryRun) {
+    try {
+      chain = subscriptionEntries(loadChain(authPath(env, home)));
+      if (hasEmptyToken(chain, home)) return refuse('a credential entry has an empty token');
+    } catch (err) {
+      if (err instanceof AuthError) return refuse(err.message);
+      throw err;
+    }
+    if (chain.length === 0) return refuse('no subscription entry in the credential chain (only CLAUDE_CODE_OAUTH_TOKEN entries that are not paid)');
+  }
   if (pluginDir === null || !existsSync(pluginDir)) return refuse('the methodology plugin is not installed at user scope');
-  const pluginVersion = userInstalls(home).methodology.version;
   const claudeBin = findClaude(env);
-  if (claudeBin === null) return refuse('claude is not on PATH');
+  if (claudeBin === null && !dryRun) return refuse('claude is not on PATH');
 
   // The preferences and the files of the account's own home must be closed, whatever HOME says.
   const accountHome = userInfo().homedir;
   const sources = new Map(cases.map((kase) => {
-    const entry = Object.hasOwn(repos, kase.repoName) ? repos[kase.repoName] : null;
+    const entry = entryOf(kase);
     return [kase.id, { entry, source: entry === null ? null : sourceRepo(kase, entry) }];
   }));
   const closed = [evals, real(home) === real(accountHome) ? null : home];
@@ -368,21 +416,49 @@ export async function runMatrix({
     try { rmSync(dir, { recursive: true, force: true }); } catch { /* what a unit left unremovable stays in the temp directory */ }
   };
 
-  // node, npm and claude must run under the real profile. Returns { claudeVersion } or { failed }.
-  const probe = () => {
+  // Each of `tools` must run under the real profile. Returns { version } (of the last one) or { failed }.
+  const probe = (tools) => {
     const box = newUnit();
     try {
       let out = '';
-      for (const argv of [['node', '--version'], ['npm', '--version'], [claudeBin, '--version']]) {
-        const [bin, ...args] = sandbox.wrap(argv, { profileFile: box.profileFile });
+      for (const tool of tools) {
+        const [bin, ...args] = sandbox.wrap([tool, '--version'], { profileFile: box.profileFile });
         const r = spawnSync(bin, args, { cwd: box.unit.root, env: envFor(box.unit), encoding: 'utf8', timeout: PROBE_TIMEOUT_MS });
-        if (r.status !== 0 || r.error) return { failed: argv[0] === claudeBin ? 'claude' : argv[0] };
+        if (r.status !== 0 || r.error) return { failed: tool === claudeBin ? 'claude' : tool };
         out = r.stdout.trim().split('\n')[0];
       }
-      return { claudeVersion: out };
+      return { version: out };
     } finally {
       drop(box.dir);
     }
+  };
+
+  // The oracle and null check of one case on cleaned clones, in a unit of its own, as a screen checks a case.
+  const checkCase = ({ kase, entry }) => {
+    const { source } = sources.get(kase.id);
+    if (source === null) return 'clone-failed';
+    const { dir, unit, profileFile } = newUnit();
+    try {
+      const unitEnv = { ...env, PATH: envFor(unit).PATH };
+      // A profile that cannot be applied fails every test run, which would read as a verdict on the case.
+      if (!runShell(unit.root, 'true', { timeoutSeconds: 60, env: unitEnv, wrap: sandbox.wrap, profileFile }).ok) return 'launch-failed';
+      // The test command runs as a graded run does, with the allowlist environment and no credential; setup keeps `unitEnv`.
+      const allowed = Object.entries(envFor(unit)).map(([key, value]) => `${key}=${value}`);
+      const wrap = (argv, options) => sandbox.wrap(['/usr/bin/env', '-i', ...allowed, ...argv], options);
+      return validateCase({ repo: source, kase, entry, env: unitEnv, unit, profileFile, wrap, clean: cloneClean });
+    } catch {
+      return 'setup-failed';
+    } finally {
+      drop(dir);
+    }
+  };
+  // The file is read again, so that what was written to it during the check stays. A result that cannot be written still
+  // holds for this run, and the next run checks again.
+  const storeCheck = (kase, result, key) => {
+    try {
+      const doc = JSON.parse(readFileSync(join(kase.dir, 'case.json'), 'utf8'));
+      writeCaseJson(kase.dir, { ...doc, cleanCheck: { result, key } });
+    } catch { /* not stored */ }
   };
 
   const chained = withChain(chain, (job, entry) => job.attempt(entry));
@@ -394,7 +470,7 @@ export async function runMatrix({
     const { entry, source } = sources.get(kase.id);
     if (source === null) return null;
     try {
-      const { base } = cloneAt(source, kase.base, { exclude: entry.exclude ?? [], dir: unit.clone });
+      const { base } = cloneAt(source, kase.base, { exclude: entry.exclude ?? [], dir: unit.clone, clean: cloneClean });
       if (!runSetup(unit.clone, entry, { repo: source, env: setupEnv(unit) }).ok) return null;
       const setupPaths = setupPathsOf(unit.clone);
       if (setupPaths === null) return null;
@@ -502,9 +578,8 @@ export async function runMatrix({
     }
   };
 
-  summary.results = {};
-  summary.errors = {};
   let claudeVersion;
+  let summary;
 
   async function runUnit(job) {
     let attempts = 0;
@@ -525,16 +600,32 @@ export async function runMatrix({
       ...(errorClass ? { class: errorClass } : {
         outcome, status: finalStatus(resultText), fair: typeof job.kase.fair === 'boolean' ? job.kase.fair : null,
       }),
-      usage: used, usd, seconds, turns, attempts,
+      usage: used, usd, seconds, turns, attempts, cleaned: true,
     };
     record(errorClass ? appendError : appendResult, row);
     tally(errorClass ? summary.errors : summary.results, errorClass ?? outcome);
   }
 
+  const outside = (tool) => refuse(`${tool} does not run inside the sandbox: nothing was run`);
   try {
-    const probed = probe();
-    if (probed.failed) return refuse(`${probed.failed} does not run inside the sandbox: nothing was run`);
-    ({ claudeVersion } = probed);
+    if (due.length > 0) {
+      const { failed } = probe(['node', 'npm']);
+      if (failed) return outside(failed);
+      for (const job of due) {
+        const result = checkCase(job);
+        checked.set(job.kase.id, result);
+        if (STORED_CHECKS.includes(result)) storeCheck(job.kase, result, job.key);
+      }
+    }
+    if (dryRun) return dryReport();
+    // The counts and the units are of the cases that are left after the checks.
+    const settled = settle();
+    if (cases.length === 0) return refuse(left.join('; '));
+    const { pending } = settled;
+    summary = { ...settled.summary, results: {}, errors: {} };
+    const probed = probe(['node', 'npm', claudeBin]);
+    if (probed.failed) return outside(probed.failed);
+    claudeVersion = probed.version;
 
     let next = 0;
     let failure = null;
