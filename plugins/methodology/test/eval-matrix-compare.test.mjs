@@ -278,3 +278,13 @@ test('the rows of a case marked fair: false do not decide the verdict, and a war
   assert.deepEqual([report.cases, report.verdict, report.onlyBefore], [26, 'not enough data', []]);
   assert.ok(report.warnings.includes('8 row(s) of 4 case(s) marked fair: false are left out'), report.warnings.join('; '));
 }));
+
+test('compared rows of which some were made on a cleaned clone and some not give one warning', () => {
+  const cleaned = (r) => ({ ...r, cleaned: true });
+  const rows = [...arm(LOW, ids(30), { runs: [2] }), ...arm(HIGH, ids(30), { runs: [2] })];
+  const said = (list) => compare({ ...SPEC, rows: list }).warnings.filter((w) => /cleaned/.test(w)).length;
+  assert.equal(said(rows), 0);
+  assert.equal(said(rows.map(cleaned)), 0);
+  assert.equal(said(rows.map((r) => (r.effort === 'high' ? cleaned(r) : r))), 1);
+  assert.equal(said([row(LOW, { run: 2 }), cleaned(row(HIGH, { run: 2 }))]), 1);
+});

@@ -1,6 +1,7 @@
 import { test, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import {
   chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync,
@@ -10,10 +11,12 @@ import { basename, delimiter, dirname, join } from 'node:path';
 import { main } from '../cli/eval-matrix-run.mjs';
 import { pluginId } from '../cli/lib/brand.mjs';
 import { sandboxNote } from '../cli/lib/eval-matrix-agent.mjs';
-import { casesDir } from '../cli/lib/eval-matrix-cases.mjs';
+import { casesDir, loadCases, writeCaseJson } from '../cli/lib/eval-matrix-cases.mjs';
 import { readErrors, readResults, roleHash, testOutputPath, transcriptPath } from '../cli/lib/eval-matrix-results.mjs';
-import { replayReposPath } from '../cli/lib/eval-matrix-repos.mjs';
+import { loadReplayRepos, replayReposPath } from '../cli/lib/eval-matrix-repos.mjs';
+import { cleanCheckKey } from '../cli/lib/eval-matrix-run.mjs';
 import { sandboxAvailable } from '../cli/lib/eval-matrix-sandbox.mjs';
+import { personalNames } from '../cli/lib/eval-renders.mjs';
 
 // Invented repository, invented credentials and a fake `claude`. Homes, the evals store, TMPDIR and the git config are all
 // temporary: nothing reads the real store, ~/.claude or ~/.config, and no model is called.
@@ -51,6 +54,7 @@ log({
   argv, prompt, model, effort, case: name, token: oauth, cwd: process.cwd(), env: process.env,
   caseNote: fs.existsSync(caseDir + '/files/note.txt'), caseJson: fs.existsSync(caseDir + '/case.json'),
   hasHidden: fs.existsSync('test/b.test.mjs'),
+  ownerNote: fs.existsSync('docs/owner.md') ? fs.readFileSync('docs/owner.md', 'utf8') : null,
   caseBrief: fs.existsSync(caseDir + '/files/brief.md') ? fs.readFileSync(caseDir + '/files/brief.md', 'utf8') : null,
   shim: fs.readFileSync(path.join(process.env.PATH.split(':')[0], 'triqual'), 'utf8'),
 });
@@ -110,7 +114,7 @@ const commitAll = (cwd, message) => {
   return git(cwd, 'rev-parse', 'HEAD');
 };
 
-let repo; let base; let original; let fakeDir; let realGit;
+let repo; let base; let original; let named; let fakeDir; let realGit;
 const gitLog = join(root, 'git.log');
 const setupLog = join(root, 'setup.log');
 
@@ -128,6 +132,7 @@ before(() => {
   mkdirSync(repo);
   git(repo, 'init', '-q', '-b', 'main');
   put(join(repo, 'src/a.mjs'), 'export function add(a, b) { return a + b; }\n');
+  put(join(repo, 'docs/owner.md'), 'Owner: Zelmira Quintanar\n');
   base = commitAll(repo, 'feat: a');
   put(join(repo, 'src/b.mjs'), 'export function mul(a, b) { return a * b; }\n');
   put(join(repo, 'test/b.test.mjs'), [
@@ -138,6 +143,16 @@ before(() => {
     '',
   ].join('\n'));
   original = commitAll(repo, 'feat: b');
+  // A solution that holds a name, which its hidden test expects.
+  put(join(repo, 'src/c.mjs'), "export const owner = () => 'Zelmira Quintanar';\n");
+  put(join(repo, 'test/c.test.mjs'), [
+    "import test from 'node:test';",
+    "import assert from 'node:assert/strict';",
+    "import { owner } from '../src/c.mjs';",
+    "test('owner', () => { assert.equal(owner(), 'Zelmira Quintanar'); });",
+    '',
+  ].join('\n'));
+  named = commitAll(repo, 'feat: c');
   fakeDir = join(root, 'fake-bin');
   put(join(fakeDir, 'claude'), FAKE_CLAUDE, 0o755);
 });
@@ -151,20 +166,33 @@ after(() => {
 let seq = 0;
 let f;
 
+// The key of a check made now: the installed version, the names list and the repository's entry.
+const currentKey = () => cleanCheckKey({
+  pluginVersion: '7.7.7', names: personalNames(f.evals), entry: loadReplayRepos(replayReposPath(f.env, f.home)).app,
+});
+
+// A case has a current passing check of its cleaned clone unless `over` gives `cleanCheck`, undefined for none.
 const addCase = (id, over = {}) => {
   const dir = join(casesDir(f.evals), id);
   put(join(dir, 'files', 'note.txt'), 'a case file\n');
   put(join(dir, 'case.json'), JSON.stringify({
     v: 1, id, role: 'tdd-implementer', repo, repoName: 'app', base, original, fair: true, check: 'pass',
     prompt: `Implement mul in {{WORK}}. CASE-NAME:${id} CASE-DIR:{{CASE}} SECRET-BRIEF-MARKER`,
-    hiddenTests: ['test/b.test.mjs'], supportFiles: [], testCommand: 'node --test test/b.test.mjs', ...over,
+    hiddenTests: ['test/b.test.mjs'], supportFiles: [], testCommand: 'node --test test/b.test.mjs',
+    cleanCheck: { result: 'pass', key: currentKey() }, ...over,
   }));
 };
 const plan = (p) => put(join(fakeDir, 'plan.json'), JSON.stringify(p));
 const chain = (entries) => put(f.env.TRIQUAL_EVAL_AUTH_FILE, JSON.stringify({ chain: entries }));
 const OAUTH_VAR = 'CLAUDE_CODE_OAUTH_TOKEN';
 const sub = (name) => ({ name, env: { [OAUTH_VAR]: `tok-${name}` } });
-const repos = (entry) => put(replayReposPath(f.env, f.home), JSON.stringify({ app: entry }));
+// A stored check is current for one entry, so the cases that have one are stamped for the new one.
+const repos = (entry) => {
+  put(replayReposPath(f.env, f.home), JSON.stringify({ app: entry }));
+  for (const kase of loadCases(f.evals)) {
+    if (kase.cleanCheck) writeCaseJson(kase.dir, { ...kase, cleanCheck: { ...kase.cleanCheck, key: currentKey() } });
+  }
+};
 const SETUP = () => ({ setup: `echo "GIT_DIR=$GIT_DIR OAUTH=$CLAUDE_CODE_OAUTH_TOKEN" >> '${setupLog}'; echo out > setup-output` });
 
 beforeEach(() => {
@@ -250,7 +278,7 @@ test('2 models x 2 efforts x 2 cases write 8 rows and 8 transcripts, and a rerun
   assert.deepEqual(row, {
     v: 1, role: 'tdd-implementer', roleHash: roleHash(ROLE_TEXT), pluginVersion: '7.7.7', claudeVersion: '9.9.9 (Claude Code)',
     model: S, modelsSeen: [S], effort: 'low', case: 'case-a', run: 1, account: 'pro', outcome: 'pass', status: null, fair: true,
-    usage: { input_tokens: 10, output_tokens: 5 }, usd: 0.5, seconds: 1.5, turns: 3, attempts: 1,
+    usage: { input_tokens: 10, output_tokens: 5 }, usd: 0.5, seconds: 1.5, turns: 3, attempts: 1, cleaned: true,
   });
   assert.equal(readErrors(f.evals).length, 0);
   // fresh units, removed afterwards, and clones beside no other clone
@@ -501,6 +529,7 @@ test('output holds counts and ids only', async () => {
   assert.equal(r.code, 0);
   assert.doesNotMatch(r.out, /SECRET-BRIEF-MARKER|tok-pro|feat: /);
   assert.equal(r.stdout, 'units 2: run 2, already done 0\nresults pass 1\nerrors serving 1\n');
+  assert.equal(readErrors(f.evals)[0].cleaned, true);
 });
 
 test('an agent keeps its time limit while another unit is graded', async () => {
@@ -551,12 +580,14 @@ test('a row is not lost while the store lock is held', async () => {
   assert.equal(readResults(f.evals).length, 1);
 });
 
-test('the real sandbox runs a unit end to end', { skip: !sandboxAvailable() }, async () => {
+test('the real sandbox checks a case and runs a unit end to end', { skip: !sandboxAvailable() }, async () => {
+  addCase('case-a', { cleanCheck: undefined });
   const r = await run(one, { sandbox: undefined });
   assert.equal(r.code, 0, r.out);
   assert.deepEqual(readResults(f.evals).map((x) => [x.outcome, x.modelsSeen]), [['pass', [S]]]);
   assert.equal(transcripts().length, 1);
   assert.match(readFileSync(transcripts()[0], 'utf8'), /"type":"result"/);
+  assert.equal(JSON.parse(readFileSync(join(casesDir(f.evals), 'case-a', 'case.json'), 'utf8')).cleanCheck.result, 'pass');
 });
 
 test('a stall before the first assistant line is a serving error, and a rerun tries it again', async () => {
@@ -810,4 +841,137 @@ test('a names list that cannot be read refuses the run before any model', async 
     assert.match(r.stderr, /renders: the names list cannot be read/);
   }
   assert.equal(calls().length, 0);
+});
+
+// The names list of the store; the standard cases are stamped again for it.
+const listNames = (text = 'Zelmira Quintanar\n') => {
+  put(join(f.evals, 'review', 'names.txt'), text);
+  addCase('case-a');
+  addCase('case-b');
+};
+const addNamedCase = () => addCase('case-n', {
+  base: original, original: named, hiddenTests: ['test/c.test.mjs'], testCommand: 'node --test test/c.test.mjs', cleanCheck: undefined,
+});
+const caseFile = (id) => join(casesDir(f.evals), id, 'case.json');
+const caseDoc = (id) => JSON.parse(readFileSync(caseFile(id), 'utf8'));
+const notRun = (result, id) => new RegExp(`not run, ${result} on the cleaned clone: case ${id}(;|\n)`);
+const both = { models: S, efforts: 'low' };
+
+test('the key of a check is 12 hex characters of the version, the names and the entry', () => {
+  const entry = { setup: 'true', timeoutSeconds: 600 };
+  const key = cleanCheckKey({ pluginVersion: '7.7.7', names: ['Zelmira Quintanar'], entry });
+  const text = JSON.stringify(['7.7.7', ['Zelmira Quintanar'], entry]);
+  assert.equal(key, createHash('sha256').update(text).digest('hex').slice(0, 12));
+});
+
+test('a case the cleaning breaks is stored, named and not run, and is checked again only when the names change', async () => {
+  listNames();
+  addNamedCase();
+  const first = await run(both);
+  assert.equal(first.code, 0, first.out);
+  assert.match(first.stderr, notRun('fails-at-original', 'case-n'));
+  assert.match(first.stdout, /^units 2: run 2, /);
+  const doc = caseDoc('case-n');
+  assert.deepEqual([doc.cleanCheck, doc.fair, doc.check], [{ result: 'fails-at-original', key: currentKey() }, true, 'pass']);
+  assert.deepEqual(calls().map((c) => c.case).sort(), ['case-a', 'case-b']);
+  assert.equal(readErrors(f.evals).length, 0);
+  // two clones of the check and one for each agent
+  assert.equal(clonesMade(), 4);
+
+  const second = await run(both);
+  assert.equal(second.code, 0, second.out);
+  assert.match(second.stderr, notRun('fails-at-original', 'case-n'));
+  assert.equal(clonesMade(), 4);
+
+  // the cases whose units are all recorded are not checked, though their stored key is no longer current
+  put(join(f.evals, 'review', 'names.txt'), 'Zelmira Quintanar\nQuintanar Zelmira\n');
+  const third = await run(both);
+  assert.equal(third.code, 0, third.out);
+  assert.equal(clonesMade(), 6);
+  assert.equal(caseDoc('case-n').cleanCheck.key, currentKey());
+
+  const only = await run({ ...both, cases: 'case-n' });
+  assert.equal(only.code, 1, only.out);
+  assert.match(only.stderr, notRun('fails-at-original', 'case-n'));
+  assert.equal(clonesMade(), 6);
+  assert.equal(calls().length, 2);
+});
+
+test('a case that passes its check runs on a cleaned clone, and what was written to it during the check stays', async () => {
+  put(join(f.evals, 'review', 'names.txt'), 'Zelmira Quintanar\n');
+  // adds a key to case.json the first time the test command runs, which is during the check
+  const add = put(join(f.dir, 'add.cjs'), [
+    "const fs = require('node:fs');",
+    'const [file, mark] = process.argv.slice(2);',
+    'if (!fs.existsSync(mark)) {',
+    "  fs.writeFileSync(mark, '');",
+    "  fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), added: 'during' }));",
+    '}',
+    '',
+  ].join('\n'));
+  addCase('case-a', {
+    testCommand: `node '${add}' '${caseFile('case-a')}' '${join(f.dir, 'added')}' && node --test test/b.test.mjs`, cleanCheck: undefined,
+  });
+  const r = await run(one);
+  assert.equal(r.code, 0, r.out);
+  assert.equal(r.stderr, '');
+  const doc = caseDoc('case-a');
+  assert.deepEqual([doc.added, doc.cleanCheck], ['during', { result: 'pass', key: currentKey() }]);
+  const [c] = calls();
+  assert.match(c.ownerNote, /^Owner: /);
+  assert.doesNotMatch(c.ownerNote, /Zelmira|Quintanar/);
+  assert.deepEqual(readResults(f.evals).map((x) => [x.outcome, x.cleaned]), [['pass', true]]);
+});
+
+test('a check that the machine can have failed is named, not stored and made again', async () => {
+  const refused = async (result, deps) => {
+    const bytes = readFileSync(caseFile('case-a'), 'utf8');
+    const made = clonesMade();
+    const r = await run(one, deps);
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.stderr, notRun(result, 'case-a'));
+    assert.equal(readFileSync(caseFile('case-a'), 'utf8'), bytes);
+    assert.equal(calls().length, 0);
+    assert.equal(readResults(f.evals).length + readErrors(f.evals).length, 0);
+    return clonesMade() - made;
+  };
+  repos({ setup: 'false' });
+  addCase('case-a', { cleanCheck: undefined });
+  assert.equal(await refused('setup-failed'), 1);
+  assert.equal(await refused('setup-failed'), 1);
+  // a profile that cannot be applied would read as tests that fail at the original
+  repos(SETUP());
+  addCase('case-a', { cleanCheck: undefined });
+  const wrap = (argv) => (['node', 'npm'].includes(argv[0]) ? argv : ['/usr/bin/false']);
+  assert.equal(await refused('launch-failed', { sandbox: fakeSandbox({ wrap }) }), 0);
+  addCase('case-a', { original: 'f'.repeat(40), cleanCheck: undefined });
+  assert.equal(await refused('clone-failed'), 0);
+  // a check that throws
+  addCase('case-a', { testCommand: undefined, cleanCheck: undefined });
+  assert.equal(await refused('setup-failed'), 1);
+});
+
+test('dry-run checks what a run would check, needs no claude and no credential, and counts without the failing case', async () => {
+  listNames();
+  addNamedCase();
+  addCase('case-u', { repoName: 'unlisted', cleanCheck: undefined });
+  rmSync(f.env.TRIQUAL_EVAL_AUTH_FILE);
+  f.env.PATH = process.env.PATH.split(delimiter).filter((entry) => !existsSync(join(entry, 'claude'))).join(delimiter);
+  const flags = { ...both, 'dry-run': true };
+  const closed = await run(flags, { sandbox: fakeSandbox({ available: () => false }) });
+  assert.equal(closed.code, 1, closed.out);
+  assert.match(closed.stderr, /sandbox/);
+  assert.equal(clonesMade(), 0);
+  for (let i = 0; i < 2; i += 1) {
+    const r = await run(flags);
+    assert.equal(r.code, 0, r.out);
+    assert.equal(r.stdout, 'units 3, already done 0\ncases app 2\ncases unlisted 1\nnoise floor 0.577\n');
+    assert.match(r.stderr, notRun('fails-at-original', 'case-n'));
+    // the second one has the stored result and makes no clone
+    assert.equal(clonesMade(), 2);
+  }
+  assert.equal(caseDoc('case-n').cleanCheck.result, 'fails-at-original');
+  assert.equal('cleanCheck' in caseDoc('case-u'), false);
+  assert.equal(calls().length, 0);
+  assert.equal(existsSync(join(f.evals, 'matrix')), false);
 });
