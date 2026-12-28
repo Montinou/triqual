@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { apiChain, callMessages } from '../cli/lib/eval-api.mjs';
+import { apiChain, batchResults, callMessages, createBatch, getBatch } from '../cli/lib/eval-api.mjs';
 
 // Fixture secrets are built at run time so no secret-looking literal sits in the source.
 const KEY = ['fixture', 'api', 'key', '0123456789'].join('-');
@@ -194,4 +194,142 @@ test('a 4xx that outlasts its retries is unbilled; a 529 that does and a 2xx tha
   assert.deepEqual(Object.keys(await callMessages(REQUEST, keyEntry, over.deps)), ['error']);
   const odd = harness([reply(200, 'not json')]);
   assert.deepEqual(Object.keys(await callMessages(REQUEST, keyEntry, odd.deps)), ['error']);
+});
+
+// Message Batches: the same credential and headers as callMessages; a create is retried only on a 429 (a rejected
+// request), so a 500, a network error or an unreadable 200 is unknown: the batch may exist and only the Console knows.
+const BATCH_ID = 'msgbatch_fixture_0001';
+const BATCHES = 'https://api.anthropic.com/v1/messages/batches';
+const ITEMS = [{ custom_id: 'case-1', params: REQUEST }, { custom_id: 'case-2', params: REQUEST }];
+const COUNTS = { processing: 2, succeeded: 0, errored: 0, canceled: 0, expired: 0 };
+const RETRIEVED = { id: BATCH_ID, type: 'message_batch', processing_status: 'in_progress', request_counts: COUNTS, results_url: null };
+
+test('createBatch: one POST to the batches URL with the requests body and the standard headers', async () => {
+  const h = harness([reply(200, { id: BATCH_ID })]);
+  assert.deepEqual(await createBatch(ITEMS, keyEntry, h.deps), { id: BATCH_ID });
+  assert.equal(h.calls.length, 1);
+  const { url, init } = h.calls[0];
+  assert.equal(url, BATCHES);
+  assert.equal(init.method, 'POST');
+  assert.deepEqual(init.headers, { 'content-type': 'application/json', 'anthropic-version': '2023-06-01', 'x-api-key': KEY });
+  assert.equal(init.body, JSON.stringify({ requests: ITEMS }));
+});
+
+test('createBatch: process.env.ANTHROPIC_BASE_URL does not change the URL; the entry base URL does, as in callMessages', async () => {
+  const before = process.env.ANTHROPIC_BASE_URL;
+  process.env.ANTHROPIC_BASE_URL = 'https://proxy.test';
+  try {
+    const h = harness([reply(200, { id: BATCH_ID })]);
+    await createBatch(ITEMS, keyEntry, h.deps);
+    assert.equal(h.calls[0].url, BATCHES);
+  } finally {
+    if (before === undefined) delete process.env.ANTHROPIC_BASE_URL;
+    else process.env.ANTHROPIC_BASE_URL = before;
+  }
+  const entry = { name: 'proxied', env: { ANTHROPIC_API_KEY: KEY, ANTHROPIC_BASE_URL: 'https://proxy.test' } };
+  const h = harness([reply(200, { id: BATCH_ID })]);
+  await createBatch(ITEMS, entry, h.deps);
+  assert.equal(h.calls[0].url, 'https://proxy.test/v1/messages/batches');
+});
+
+test('createBatch: a 500, a network error, a non-JSON 200 and a 200 without a string id are unknown after one request', async () => {
+  const cases = [
+    () => reply(500, errBody('api_error', 'down')),
+    () => new Error('socket hang up'),
+    () => reply(200, '<html>not json</html>'),
+    () => reply(200, { id: 7 }),
+  ];
+  for (const makeNext of cases) {
+    const h = harness([makeNext()]);
+    assert.deepEqual(await createBatch(ITEMS, keyEntry, h.deps), { unknown: true });
+    assert.equal(h.calls.length, 1);
+    assert.deepEqual(h.waits, []);
+  }
+});
+
+test('createBatch: a 429 then a 200 gives the id after two requests', async () => {
+  const h = harness([reply(429, errBody('rate_limit_error', 'slow down')), reply(200, { id: BATCH_ID })]);
+  assert.deepEqual(await createBatch(ITEMS, keyEntry, h.deps), { id: BATCH_ID });
+  assert.equal(h.calls.length, 2);
+  assert.deepEqual(h.waits, [2000]);
+});
+
+test('createBatch: a 529 then a 200 gives the id after two requests', async () => {
+  const h = harness([reply(529, errBody('overloaded_error', 'Overloaded')), reply(200, { id: BATCH_ID })]);
+  assert.deepEqual(await createBatch(ITEMS, keyEntry, h.deps), { id: BATCH_ID });
+  assert.equal(h.calls.length, 2);
+  assert.deepEqual(h.waits, [2000]);
+});
+
+test('createBatch: a 529 that outlasts the retries is unknown after four requests and the waits 2000, 8000, 30000', async () => {
+  const h = harness([1, 2, 3, 4].map(() => reply(529, errBody('overloaded_error', 'Overloaded'))));
+  assert.deepEqual(await createBatch(ITEMS, keyEntry, h.deps), { unknown: true });
+  assert.equal(h.calls.length, 4);
+  assert.deepEqual(h.waits, [2000, 8000, 30000]);
+});
+
+test('createBatch: a spent-credit 400 is a limit', async () => {
+  const h = harness([reply(400, errBody('invalid_request_error', 'Your credit balance is too low to access the API'))]);
+  assert.deepEqual(await createBatch(ITEMS, keyEntry, h.deps), { limit: true });
+  assert.equal(h.calls.length, 1);
+});
+
+test('createBatch: another 400 is 400 invalid_request_error and nothing of the reply message', async () => {
+  const h = harness([reply(400, errBody('invalid_request_error', `custom_id is taken, key ${KEY}`))]);
+  const out = await createBatch(ITEMS, keyEntry, h.deps);
+  assert.deepEqual(out, { error: '400 invalid_request_error' });
+  assert.ok(!JSON.stringify(out).includes(KEY));
+});
+
+test('getBatch: a 500, a network error and a 529 are retried and the 200 that follows is returned', async () => {
+  const h = harness([
+    reply(500, errBody('api_error', 'down')),
+    new Error('connection reset'),
+    reply(529, errBody('overloaded_error', 'Overloaded')),
+    reply(200, RETRIEVED),
+  ]);
+  assert.deepEqual(await getBatch(BATCH_ID, keyEntry, h.deps), { status: 'in_progress', counts: COUNTS });
+  assert.deepEqual(h.waits, [2000, 8000, 30000]);
+  assert.equal(h.calls.length, 4);
+  assert.equal(h.calls[0].url, `${BATCHES}/${BATCH_ID}`);
+  assert.equal(h.calls[0].init.method, 'GET');
+});
+
+test('getBatch: a 200 whose body is null or has no processing_status is 200 unexpected body after one request', async () => {
+  for (const body of [null, {}]) {
+    const h = harness([reply(200, body)]);
+    assert.deepEqual(await getBatch(BATCH_ID, keyEntry, h.deps), { error: '200 unexpected body' });
+    assert.equal(h.calls.length, 1);
+  }
+});
+
+test('getBatch: a 404 is 404 not_found_error after one request', async () => {
+  const h = harness([reply(404, errBody('not_found_error', 'no such batch'))]);
+  assert.deepEqual(await getBatch(BATCH_ID, keyEntry, h.deps), { error: '404 not_found_error' });
+  assert.equal(h.calls.length, 1);
+});
+
+test('batchResults: GET of the results URL; lines out of order all come back; an errored line gives errorType', async () => {
+  const lines = [
+    { custom_id: 'case-2', result: { type: 'errored', error: { type: 'error', error: { type: 'invalid_request_error', message: 'bad input' } } } },
+    { custom_id: 'case-1', result: { type: 'succeeded', message: { id: 'msg_fixture_1', content: [] } } },
+    { custom_id: 'case-3', result: { type: 'canceled' } },
+  ];
+  const h = harness([reply(200, `${lines.map((l) => JSON.stringify(l)).join('\n')}\n`)]);
+  assert.deepEqual(await batchResults(BATCH_ID, keyEntry, h.deps), {
+    results: [
+      { id: 'case-2', type: 'errored', errorType: 'invalid_request_error' },
+      { id: 'case-1', type: 'succeeded', message: { id: 'msg_fixture_1', content: [] } },
+      { id: 'case-3', type: 'canceled' },
+    ],
+  });
+  assert.equal(h.calls[0].url, `${BATCHES}/${BATCH_ID}/results`);
+  assert.equal(h.calls[0].init.method, 'GET');
+});
+
+test('batchResults: one line that is not JSON makes the call an error', async () => {
+  const h = harness([reply(200, `${JSON.stringify({ custom_id: 'case-1', result: { type: 'canceled' } })}\nnot json\n`)]);
+  const out = await batchResults(BATCH_ID, keyEntry, h.deps);
+  assert.deepEqual(Object.keys(out), ['error']);
+  assert.match(out.error, /non-JSON/);
 });
