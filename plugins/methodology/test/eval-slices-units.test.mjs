@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ChainExhausted } from '../cli/lib/eval-auth.mjs';
+import { ChainExhausted, SpendStop } from '../cli/lib/eval-auth.mjs';
 import { runUnits, unitKey } from '../cli/lib/eval-slices-units.mjs';
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
@@ -280,3 +280,32 @@ for (const [name, concurrency] of [['0', 0], ['-1', -1], ['NaN', NaN], ['1.5', 1
     assert.equal(called, 0);
   });
 }
+
+test('a thrown SpendStop, from attempt or onDone, stops new starts, records the units in flight and gives stopped spend', async () => {
+  for (const from of ['attempt', 'onDone']) {
+    const m = manual();
+    const recorded = [];
+    const stop = new SpendStop({ reason: 'cap', cap: 1, spent: 1 });
+    const run = runUnits({
+      units: Array.from({ length: 5 }, (_, i) => [u(`s${i}`)]), attempt: m.attempt, price: () => 0.1, budget: 100, concurrency: 3,
+      onDone: async (unit) => {
+        if (from === 'onDone' && unit.sliceId === 's0') throw stop;
+        recorded.push(unit.sliceId);
+      },
+    });
+    await settle();
+    assert.equal(m.calls.length, 3);
+    if (from === 'attempt') m.calls[0].reject(stop);
+    else m.calls[0].resolve(ok(0));
+    await settle();
+    assert.equal(m.calls.length, 3, 'nothing new starts after a spend stop');
+    m.calls[1].resolve(ok(1));
+    m.calls[2].resolve(ok(2));
+    const r = await run;
+    assert.equal(r.stopped, 'spend', from);
+    assert.equal(r.spend, stop, from);
+    assert.deepEqual(recorded.sort(), ['s1', 's2']);
+    assert.equal(r.done, 2);
+    assert.equal(r.errors, 0);
+  }
+});

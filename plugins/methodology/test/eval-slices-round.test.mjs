@@ -78,7 +78,7 @@ function setup({ lowPairs = 40, lowWorse = 2, lowUsd = 0.25, arms, roles, withRo
   const transcripts = join(root, 'projects');
   mkdirSync(transcripts, { recursive: true });
   const authFile = join(root, 'auth.json');
-  writeFileSync(authFile, JSON.stringify({ chain: [{ name: 'key', env: { ANTHROPIC_API_KEY: KEY }, paid: true }] }));
+  writeFileSync(authFile, JSON.stringify({ paidWeeklyCapUsd: 1000, chain: [{ name: 'key', env: { ANTHROPIC_API_KEY: KEY }, paid: true, sessions: true }] }));
   const rolesFile = join(config, 'slice-roles.json');
   const env = {
     TRIQUAL_EVALS_DIR: evals, TRIQUAL_EVAL_AUTH_FILE: authFile, TRIQUAL_TRANSCRIPTS_DIR: transcripts, TRIQUAL_SLICE_ROLES_FILE: rolesFile, HOME: root,

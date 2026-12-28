@@ -1,6 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { MAX_TOKENS, buildRequest, actionOf, transcriptCwd } from '../cli/lib/eval-slices-request.mjs';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { MAX_TOKENS, buildRequest, actionOf, cleanMessages, messageCleaner, transcriptCwd } from '../cli/lib/eval-slices-request.mjs';
 
 const arm = { model: 'claude-opus-5-5', effort: 'high' };
 const tools = [{ name: 'Bash', description: 'run', input_schema: { type: 'object' } }];
@@ -73,4 +76,76 @@ test('a [1m] model suffix is not sent: the body carries the bare id and no beta 
   const body = buildRequest({ template: { system: 's', tools }, messages: msgs(), cwd: '/c', arm: { model: 'claude-opus-5-5[1m]', effort: 'high' } });
   assert.equal(body.model, 'claude-opus-5-5');
   assert.equal(buildRequest({ template: { system: 's', tools }, messages: msgs(), cwd: '/c', arm }).model, 'claude-opus-5-5');
+});
+
+const evalsWith = (names) => {
+  const evals = mkdtempSync(join(tmpdir(), 'slices-request-'));
+  mkdirSync(join(evals, 'review'));
+  writeFileSync(join(evals, 'review', 'names.txt'), names);
+  return evals;
+};
+
+test('messageCleaner redacts credentials and replaces listed names, one word of one included; no list cleans the rest', () => {
+  const clean = messageCleaner(evalsWith('Zelmira Quintanar\n'));
+  assert.equal(clean('SAMPLE_TOKEN_PLACEHOLDER=placeholder-value-0000000000'), 'SAMPLE_TOKEN_PLACEHOLDER=[redacted]');
+  const one = clean('Zelmira said yes');
+  assert.ok(!one.includes('Zelmira'), one);
+  assert.match(one, / said yes$/);
+  const none = messageCleaner(mkdtempSync(join(tmpdir(), 'slices-request-')));
+  assert.equal(none('Zelmira said yes'), 'Zelmira said yes');
+});
+
+test('messageCleaner reads the names list once and throws when it cannot be read', () => {
+  const evals = evalsWith('Zelmira Quintanar\n');
+  const clean = messageCleaner(evals);
+  writeFileSync(join(evals, 'review', 'names.txt'), '');
+  assert.ok(!clean('Zelmira').includes('Zelmira'));
+  const broken = mkdtempSync(join(tmpdir(), 'slices-request-'));
+  mkdirSync(join(broken, 'review', 'names.txt'), { recursive: true });
+  assert.throws(() => messageCleaner(broken));
+});
+
+test('cleanMessages cleans every string and tool input key but what the API pairs or decodes, and does not change its input', () => {
+  const clean = (t) => `clean:${t}`;
+  const source = { type: 'base64', media_type: 'image/png', data: 'aGk=' };
+  const messages = [
+    { role: 'user', content: 'plain' },
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'tu1', name: 'Write', input: { id: 'a', name: 'b', type: 'c', source: 'd', deep: [{ role: 'e', tool_use_id: 'f', n: 1, on: true, no: null }] } }] },
+    { role: 'user', content: [
+      { type: 'tool_result', tool_use_id: 'tu1', is_error: false, content: [{ type: 'text', text: 'out' }, { type: 'image', source }] },
+      { type: 'text', text: 'last', cache_control: { type: 'ephemeral' } },
+    ] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu2', content: 'done' }] },
+  ];
+  const copy = structuredClone(messages);
+  const out = cleanMessages(messages, clean);
+  assert.deepEqual(messages, copy);
+  assert.deepEqual(out, [
+    { role: 'user', content: 'clean:plain' },
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'tu1', name: 'Write', input: { 'clean:id': 'clean:a', 'clean:name': 'clean:b', 'clean:type': 'clean:c', 'clean:source': 'clean:d', 'clean:deep': [{ 'clean:role': 'clean:e', 'clean:tool_use_id': 'clean:f', 'clean:n': 1, 'clean:on': true, 'clean:no': null }] } }] },
+    { role: 'user', content: [
+      { type: 'tool_result', tool_use_id: 'tu1', is_error: false, content: [{ type: 'text', text: 'clean:out' }, { type: 'image', source }] },
+      { type: 'text', text: 'clean:last', cache_control: { type: 'ephemeral' } },
+    ] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu2', content: 'clean:done' }] },
+  ]);
+});
+
+const cleanedInput = (input, clean) => cleanMessages([{ role: 'assistant', content: [{ type: 'tool_use', id: 'tu1', name: 'Write', input }] }], clean)[0].content[0].input;
+
+test('cleanMessages redacts a tool input value that only its key names, at any depth', () => {
+  const clean = messageCleaner(evalsWith(''));
+  const fields = { SAMPLE_TOKEN_PLACEHOLDER: 'placeholder-value-0000000000' };
+  const redacted = { SAMPLE_TOKEN_PLACEHOLDER: '[redacted]' };
+  assert.deepEqual(cleanedInput({ ...fields, env: fields, list: [fields] }, clean), { ...redacted, env: redacted, list: [redacted] });
+});
+
+test('cleanMessages keeps what a value cleaned alone loses, and redacts it when the pair does not split at the key', () => {
+  assert.deepEqual(cleanedInput({ k: 'v' }, (t) => (t === 'v' ? 'V' : t)), { k: 'V' });
+  assert.deepEqual(cleanedInput({ k: 'v' }, (t) => t.replace('k: ', 'gone ')), { k: '[redacted]' });
+});
+
+test('cleanMessages keeps every entry when two keys of a tool input clean to the same key', () => {
+  const clean = (t) => t.replace(/^k\d/, 'k');
+  assert.deepEqual(cleanedInput({ k1: 'a', k2: 'b', k3: 3 }, clean), { k: 'a', 'k (2)': 'b', 'k (3)': 3 });
 });

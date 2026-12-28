@@ -1,6 +1,7 @@
 // The Messages API client of the evals: the credential-chain entries that can call the API directly, and one
 // request with the retry and limit rules. A key or token is read from the entry when the call starts, goes only into
 // the request headers, and never reaches a returned error: an error is the status and the error type, nothing else.
+// An error that cannot have been billed (no request sent, or a 4xx answer) also carries `unbilled: true`.
 // Files: none read or written here beyond the secret files childEnv of lib/eval-auth.mjs resolves. node: built-ins only.
 import { childEnv, limitText } from './eval-auth.mjs';
 
@@ -29,7 +30,7 @@ function waitMs(res, attempt) {
 }
 
 // POSTs `request` to <ANTHROPIC_BASE_URL or https://api.anthropic.com>/v1/messages with the entry's credential.
-// -> { response } | { limit: true } | { error }. A 429 or 400 whose message is a usage limit or a spent credit balance is
+// -> { response } | { limit: true } | { error, unbilled? }. A 429 or 400 whose message is a usage limit or a spent credit balance is
 // a limit (the caller moves to the next entry, no wait). A 429, 529 or 5xx is retried up to 3 times, waiting retry-after
 // seconds or 2, 8 and 30 seconds. Anything else that is not a 2xx, a network error or a body that is not JSON is an error.
 export async function callMessages(request, entry, { fetch = globalThis.fetch, home, sleep = realSleep } = {}) {
@@ -38,12 +39,12 @@ export async function callMessages(request, entry, { fetch = globalThis.fetch, h
     env = childEnv(entry, {}, { home });
   } catch (err) {
     // AuthError messages name the entry and the field, never a value.
-    return { error: err?.name === 'AuthError' ? err.message : `chain entry ${entry?.name}: credential unresolved` };
+    return { error: err?.name === 'AuthError' ? err.message : `chain entry ${entry?.name}: credential unresolved`, unbilled: true };
   }
   const headers = { 'content-type': 'application/json', 'anthropic-version': API_VERSION };
   if (env.ANTHROPIC_API_KEY) headers['x-api-key'] = env.ANTHROPIC_API_KEY;
   else if (env.ANTHROPIC_AUTH_TOKEN) headers.authorization = `Bearer ${env.ANTHROPIC_AUTH_TOKEN}`;
-  else return { error: `chain entry ${entry.name}: no API key or auth token` };
+  else return { error: `chain entry ${entry.name}: no API key or auth token`, unbilled: true };
   const url = `${(env.ANTHROPIC_BASE_URL || DEFAULT_BASE).replace(/\/+$/, '')}/v1/messages`;
   const body = JSON.stringify(request);
 
@@ -67,6 +68,7 @@ export async function callMessages(request, entry, { fetch = globalThis.fetch, h
       await sleep(waitMs(res, attempt));
       continue;
     }
-    return { error: `${status} ${doc === undefined ? 'non-JSON body' : safeType(doc?.error?.type)}` };
+    const error = `${status} ${doc === undefined ? 'non-JSON body' : safeType(doc?.error?.type)}`;
+    return status >= 400 && status < 500 ? { error, unbilled: true } : { error };
   }
 }

@@ -4,7 +4,10 @@
 // A pair whose two turns normalize to the same action is decided by code: verdict 'same', promptHash and model null, usd 0, newDefect
 // false, no model call. Every other pair goes to the pairwise judge (evals/slices/judge.md, lib/eval-slices-judge.mjs): two Messages
 // API calls through the credential chain, the turns in opposite orders (which one first is drawn per pair from mulberry32(seed)); the
-// row is decidedBy 'judge' with the prompt's hash and model. Pairs that already have a code row or a judge row under the current
+// row is decidedBy 'judge' with the prompt's hash and model. The tail and both turns are cleaned before they are sent (credentials,
+// personal data and the names of <evals>/review/names.txt); a paid entry must be cleared for session text ("sessions": true) and every
+// call reserves its upper bound under the weekly cap of the eval-auth file, in eval-spend.jsonl beside it.
+// Pairs that already have a code row or a judge row under the current
 // prompt hash are skipped, so a rerun makes no call for them and a changed judge prompt re-judges. A judge reply that is not the
 // expected JSON, a failed call or a limit writes no row for that pair (the next run redoes it) and the command exits 1.
 // Budget: --budget (default 50 USD) minus the usd of the result rows (counted once each) of the pairs still ungraded when the command
@@ -15,23 +18,26 @@
 // calls need --paid and an entry of the chain with an API key or token. Prints counts, ids and verdicts only: never transcript text,
 // judge output or a secret. Last line: `grade: pairs <n>, code <c>, judged <j>, ties <t>, errors <e>; usd <x> of <judge budget>`
 // (the counts are the state of the pairs at the end; errors and usd are this run's). Exit codes: 0 every pair has a verdict (or --help);
-// 1 errors, a usage limit of every entry, a budget that stops the run or fits no call, no usable entry, a missing --paid or a
-// failed write; 2 usage (also an unreadable judge prompt or a judge model without a price).
-// Files: <evals>/slices/{cases,results.jsonl,verdicts.jsonl}, evals/slices/judge.md (deps.judgeFile overrides it), the eval-auth file.
+// 1 errors, a usage limit of every entry, a budget that stops the run or fits no call, no usable entry, a missing --paid, the spend
+// cap, an unreadable names list or a failed write; 2 usage (also an unreadable judge prompt or a judge model without a price).
+// Files: <evals>/slices/{cases,results.jsonl,verdicts.jsonl}, <evals>/review/names.txt, evals/slices/judge.md (deps.judgeFile
+// overrides it), the eval-auth file and its spend ledger.
 // node: built-ins and the eval libraries only. main() is exported for tests and runs only when this file is the entry point.
 import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { apiChain } from './lib/eval-api.mjs';
 import { appendPrivate } from './lib/eval-ask.mjs';
-import { ChainExhausted, LIMIT_NOTE, PAID_NOTE, authPath, loadChain, usableChain } from './lib/eval-auth.mjs';
+import { ChainExhausted, LIMIT_NOTE, PAID_NOTE, authPath, clearanceNote, loadChain, spendNote, usableChain } from './lib/eval-auth.mjs';
+import { evalsDir } from './lib/eval-paths.mjs';
 import { CHARS_PER_TOKEN, EST_JUDGE_OUTPUT_TOKENS, EST_JUDGE_TURN_CHARS, priceUsage } from './lib/eval-slices-budget.mjs';
 import { readCases, tailOf, uniqueResults } from './lib/eval-slices-cases.mjs';
 import { loadSliceJudge, judgePair } from './lib/eval-slices-judge.mjs';
 import { codeCheck, pairsOf } from './lib/eval-slices-pairs.mjs';
 import { slicesPaths } from './lib/eval-slices-paths.mjs';
+import { messageCleaner } from './lib/eval-slices-request.mjs';
 import { runUnits, unitKey } from './lib/eval-slices-units.mjs';
-import { clip, finite, judgeCaller, verdictRow } from './lib/eval-slices-verdicts.mjs';
+import { cleanTurn, clip, finite, judgeCaller, verdictRow } from './lib/eval-slices-verdicts.mjs';
 import { mulberry32 } from './lib/eval-stats.mjs';
 import { readJsonl } from './lib/eval-store.mjs';
 
@@ -169,11 +175,14 @@ export async function main(argv, deps = {}) {
   if (toJudge.length === 0) return finish() ? 0 : 1;
 
   if (!opts.paid) { finish(); fail(PAID_NOTE); return 1; }
+  const authFile = authPath(env, home);
   let chain;
-  try { chain = loadChain(authPath(env, home)); } catch (err) { fail(err?.name === 'AuthError' ? err.message : 'eval-auth file: unreadable'); return 1; }
+  try { chain = loadChain(authFile); } catch (err) { fail(err?.name === 'AuthError' ? err.message : 'eval-auth file: unreadable'); return 1; }
   const { usable, skippedOauth } = apiChain(usableChain(chain, { paid: true }));
   if (skippedOauth > 0) say(`skipped oauth ${skippedOauth}`);
-  if (usable.length === 0) { fail(`no usable credential entry (skipped oauth ${skippedOauth})`); return 1; }
+  if (usable.length === 0) { fail(clearanceNote(chain, authFile) ?? `no usable credential entry (skipped oauth ${skippedOauth})`); return 1; }
+  let clean;
+  try { clean = messageCleaner(evalsDir(env, home)); } catch { fail('the names list is unreadable'); return 1; }
 
   // The floor of one judge call: the turns and the answer of the estimate of lib/eval-slices-budget.mjs, no conversation tail.
   const floor = priceUsage({ input_tokens: EST_JUDGE_TURN_CHARS / CHARS_PER_TOKEN, output_tokens: EST_JUDGE_OUTPUT_TOKENS }, judge.model);
@@ -187,17 +196,19 @@ export async function main(argv, deps = {}) {
   const swaps = new Map(toJudge.map((p) => [p.pairId, rand() < 0.5]));
   say(`seed ${seed}`);
 
-  const call = judgeCaller({ usable, judge, fetch, home, sleep });
+  const call = judgeCaller({ usable, judge, fetch, home, sleep, clean, spend: { authFile, command: 'slices grade', now } });
 
   // Every outcome is handed to runUnits as a response, so its usd is priced and counted against the budget, errors and limits included.
   const attempt = async (pair) => {
-    const tail = tailOf(caseById.get(pair.sliceId));
+    const tail = tailOf(caseById.get(pair.sliceId), clean);
     if (tail === null) return { response: { error: 'transcript unreadable', usd: 0 } };
-    return { response: await judgePair({ judge, tail, a: pair.a.action, b: pair.b.action, swapFirst: swaps.get(pair.pairId), call }) };
+    const [a, b] = [cleanTurn(pair.a.action, clean), cleanTurn(pair.b.action, clean)];
+    return { response: await judgePair({ judge, tail, a, b, swapFirst: swaps.get(pair.pairId), call }) };
   };
   const price = (pair, outcome) => finite(outcome.usd);
   const onDone = (pair, outcome) => {
     spent += finite(outcome.usd);
+    if (outcome.spend) throw outcome.spend;
     if (outcome.limit) throw new ChainExhausted(usable.map((e) => e.name));
     if (outcome.error !== undefined) {
       errors += 1;
@@ -223,6 +234,7 @@ export async function main(argv, deps = {}) {
   if (reasons.size > 0) fail(`judge errors: ${[...reasons].slice(0, 3).join('; ')}`);
   if (r.stopped === 'limit') fail(LIMIT_NOTE);
   if (r.stopped === 'budget') fail(`the budget of ${usd(judgeBudget)} USD for the judge was reached`);
+  if (r.spend) fail(spendNote(r.spend, authFile));
   return r.stopped === null && complete ? 0 : 1;
 }
 

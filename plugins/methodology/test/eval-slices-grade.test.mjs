@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { LIMIT_NOTE, PAID_NOTE } from '../cli/lib/eval-auth.mjs';
 import { priceUsage } from '../cli/lib/eval-slices-budget.mjs';
 import { loadSliceJudge } from '../cli/lib/eval-slices-judge.mjs';
+import { upperBoundUsd } from '../cli/lib/eval-spend.mjs';
 import { readJsonl } from '../cli/lib/eval-store.mjs';
 import { main, SUMMARY } from '../cli/eval-slices-grade.mjs';
 
@@ -45,7 +46,7 @@ const limited = () => ({
   text: async () => JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: "You've hit your limit" } }),
 });
 
-function setup({ rows = ROWS, chain, judgeBody = 'JUDGE BODY' } = {}) {
+function setup({ rows = ROWS, chain, judgeBody = 'JUDGE BODY', cap = 1000 } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'slices-grade-'));
   const evals = join(root, 'evals');
   const slices = join(evals, 'slices');
@@ -64,7 +65,8 @@ function setup({ rows = ROWS, chain, judgeBody = 'JUDGE BODY' } = {}) {
   writeFileSync(results, rows.map((r) => `${JSON.stringify(r)}\n`).join(''));
   const authFile = join(root, 'auth.json');
   writeFileSync(authFile, JSON.stringify({
-    chain: chain ?? [{ name: 'key', env: { ANTHROPIC_API_KEY: KEY }, paid: true }, { name: 'oauth', env: { CLAUDE_CODE_OAUTH_TOKEN: OAUTH } }],
+    ...(cap === null ? {} : { paidWeeklyCapUsd: cap }),
+    chain: chain ?? [{ name: 'key', env: { ANTHROPIC_API_KEY: KEY }, paid: true, sessions: true }, { name: 'oauth', env: { CLAUDE_CODE_OAUTH_TOKEN: OAUTH } }],
   }));
   const judgeFile = join(root, 'judge.md');
   const writeJudge = (body) => writeFileSync(judgeFile, `---\nmodel: ${JUDGE_MODEL}\n---\n${body}\n`);
@@ -86,7 +88,7 @@ function setup({ rows = ROWS, chain, judgeBody = 'JUDGE BODY' } = {}) {
     });
     return { code, out, err, calls, lastLine: out.trim().split('\n').at(-1) };
   }
-  return { root, run, verdicts, results, judgeFile, writeJudge, base: ['--paid', '--seed', '1'] };
+  return { root, evals, transcript, run, verdicts, results, authFile, judgeFile, writeJudge, base: ['--paid', '--seed', '1'] };
 }
 
 test('SUMMARY is a one-line description', () => {
@@ -319,4 +321,84 @@ test('--judge-budget and --budget together, or a bad --judge-budget, exit 2', as
   assert.equal((await s.run([...s.base, '--judge-budget', 'x'])).code, 2);
   assert.equal((await s.run([...s.base, '--judge-budget', '-1'])).code, 2);
   assert.ok(!existsSync(s.verdicts));
+});
+
+const PERSON = 'Zelmira Quintanar';
+const SAMPLE_LINE = 'SAMPLE_TOKEN_PLACEHOLDER=placeholder-value-0000000000';
+const SAMPLE_VALUE = 'placeholder-value-0000000000';
+const ledger = (s) => readJsonl(join(s.root, 'eval-spend.jsonl')).rows;
+const boundOf = (body) => upperBoundUsd({ bytes: Buffer.byteLength(JSON.stringify(body)), model: body.model, maxOutput: body.max_tokens });
+
+test('with no spend cap no judge call is made and the auth file is named; code rows are still written', async () => {
+  const s = setup({ cap: null });
+  const r = await s.run(s.base);
+  assert.equal(r.code, 1);
+  assert.equal(r.calls.length, 0);
+  assert.ok(r.err.includes(`no spend cap: set "paidWeeklyCapUsd" in ${s.authFile}`), r.err);
+  assert.deepEqual(readJsonl(s.verdicts).rows.map((x) => x.decidedBy), ['code']);
+});
+
+test('with no paid entry cleared for session text no judge call is made', async () => {
+  const s = setup({ chain: [{ name: 'key', env: { ANTHROPIC_API_KEY: KEY }, paid: true }] });
+  const r = await s.run(s.base);
+  assert.equal(r.code, 1);
+  assert.equal(r.calls.length, 0);
+  assert.ok(r.err.includes(`no paid entry is cleared for session text: set "sessions": true on it in ${s.authFile} once the destination is approved`), r.err);
+});
+
+test('a judge call reserves its uncached bound under slices grade; the cap reached stops the run with no judge row', async () => {
+  const full = setup();
+  assert.equal((await full.run(full.base)).code, 0);
+  const reserves = ledger(full).filter((x) => x.kind === 'reserve');
+  assert.equal(reserves.length, 2);
+  for (const row of ledger(full)) assert.equal(row.command, 'slices grade');
+  const first = await full.run(full.base);
+  assert.equal(first.calls.length, 0);
+
+  const probe = setup();
+  const seen = await probe.run(probe.base);
+  assert.deepEqual(ledger(probe).filter((x) => x.kind === 'reserve').map((x) => x.usd), seen.calls.map((c) => boundOf(c.body)));
+  const cap = Number((boundOf(seen.calls[0].body) * 1.5).toFixed(4));
+  const s = setup({ cap });
+  const r = await s.run(s.base, { fetch: () => answer(false, false, { input_tokens: 1000, output_tokens: 2000 }) });
+  assert.equal(r.code, 1);
+  assert.equal(r.calls.length, 1);
+  assert.match(r.err, new RegExp(`spend cap reached: [\\d.]+ of ${String(cap).replace('.', '\\.')} USD this week`));
+  assert.match(r.lastLine, /judged 0, ties 0, errors 0/);
+  assert.deepEqual(readJsonl(s.verdicts).rows.map((x) => x.decidedBy), ['code']);
+});
+
+test('the judge is sent no credential and no listed name, from the tail or either turn, also after a line break in a tool input', async () => {
+  const s = setup({
+    rows: [
+      row('control', [{ type: 'tool_use', id: 'tu', name: 'Write', input: { file_path: '/w/test/a.test.mjs', content: `head\n${PERSON} ${SAMPLE_LINE}` } }]),
+      row('control-b', [{ type: 'text', text: `${PERSON} ${SAMPLE_LINE}` }, { type: 'tool_use', id: 'tu', name: 'Write', input: { file_path: '/w/src/a.mjs', content: 'head\nZelmira' } }]),
+    ],
+  });
+  const rec = (type, content) => JSON.stringify({ cwd: '/w', version: '2.1.100', type, message: { role: type, content } });
+  writeFileSync(s.transcript, [
+    rec('user', `implement it ${SENTINEL} ${SAMPLE_LINE} for ${PERSON}`),
+    rec('assistant', [{ type: 'tool_use', id: 'tu9', name: 'Write', input: { content: `# Author\n${PERSON}\n${SAMPLE_LINE}` } }]),
+    rec('user', [{ type: 'tool_result', tool_use_id: 'tu9', content: `${PERSON} ${SAMPLE_LINE}` }]),
+    rec('assistant', [{ type: 'text', text: 'decision' }]),
+  ].join('\n') + '\n');
+  mkdirSync(join(s.evals, 'review'), { recursive: true });
+  writeFileSync(join(s.evals, 'review', 'names.txt'), `${PERSON}\n`);
+  const r = await s.run(s.base);
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.calls.length, 2);
+  for (const c of r.calls) {
+    const sent = JSON.stringify(c.body);
+    assert.ok(sent.includes(SENTINEL));
+    for (const word of [SAMPLE_VALUE, 'Zelmira', 'Quintanar']) assert.ok(!sent.includes(word), `${word} was sent`);
+  }
+});
+
+test('a names list that cannot be read exits 1 with no judge call', async () => {
+  const s = setup();
+  mkdirSync(join(s.evals, 'review', 'names.txt'), { recursive: true });
+  const r = await s.run(s.base);
+  assert.equal(r.code, 1);
+  assert.equal(r.calls.length, 0);
+  assert.match(r.err, /the names list is unreadable/);
 });

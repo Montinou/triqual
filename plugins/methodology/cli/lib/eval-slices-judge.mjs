@@ -7,6 +7,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { JudgePromptError, redactSecrets } from './eval-judge.mjs';
 import { JUDGE_TAIL_CHARS } from './eval-slices-budget.mjs';
+import { cleanMessages } from './eval-slices-request.mjs';
 
 const TOOL_INPUT_CHARS = 4000;
 const MAX_TOKENS = 2000;
@@ -43,10 +44,13 @@ export function renderTurn(content) {
 }
 
 // The last `chars` characters of the rendered prefix. Secrets are redacted over the whole rendering first, so a key that the
-// cut would split is already gone; the result is never longer than `chars`.
-export function renderTail(messages, chars = JUDGE_TAIL_CHARS) {
-  const rendered = messages.map((m) => `${m.role === 'assistant' ? 'ASSISTANT' : 'USER'}: ${renderTurn(m.content)}`).join('\n\n');
-  const { text } = redactSecrets(rendered);
+// cut would split is already gone; the result is never longer than `chars`. With `clean` (messageCleaner), it replaces that
+// redaction, and also runs on the messages' strings before they are rendered: in the JSON of a tool input a line break is
+// written `\n`, which would join the word after it, and renderTurn cuts inputs and results before the rendering is whole.
+export function renderTail(messages, chars = JUDGE_TAIL_CHARS, clean) {
+  const source = clean ? cleanMessages(messages, clean) : messages;
+  const rendered = source.map((m) => `${m.role === 'assistant' ? 'ASSISTANT' : 'USER'}: ${renderTurn(m.content)}`).join('\n\n');
+  const text = clean ? clean(rendered) : redactSecrets(rendered).text;
   return chars <= 0 ? '' : text.slice(-chars);
 }
 
@@ -72,8 +76,8 @@ function parseAnswer(response) {
   return doc !== null && typeof doc === 'object' && typeof doc.worse === 'boolean' && typeof doc.newDefect === 'boolean' ? doc : null;
 }
 
-// Two calls through `call(request) -> { response, usd } | { limit } | { error }`, B shown first in the first call when
-// `swapFirst` and in the second otherwise. -> { verdict, newDefect, usd } | { limit: true, usd } | { error, usd }; usd is what
+// Two calls through `call(request) -> { response, usd } | { limit, spend? } | { error }`, B shown first in the first call when
+// `swapFirst` and in the second otherwise. -> { verdict, newDefect, usd } | { limit: true, usd, spend? } | { error, usd }; usd is what
 // this pair has spent so far (0 when nothing was paid), also on limit and error, which carry no verdict. verdict is worse or
 // not-worse when both answers agree on `worse` and on `newDefect`, tie otherwise; newDefect is true only when both say true.
 export async function judgePair({ judge, tail, a, b, swapFirst, call }) {
@@ -81,7 +85,7 @@ export async function judgePair({ judge, tail, a, b, swapFirst, call }) {
   let usd = 0;
   for (const bFirst of [swapFirst === true, swapFirst !== true]) {
     const res = await call(requestOf(judge, tail, a, b, bFirst));
-    if (res?.limit) return { limit: true, usd };
+    if (res?.limit) return { limit: true, usd, ...(res.spend ? { spend: res.spend } : {}) };
     if (res?.error !== undefined || res === null || typeof res !== 'object') return { error: typeof res?.error === 'string' ? res.error : 'judge call failed', usd };
     // A priced response counts even when its reply does not parse: the money is spent.
     usd += typeof res.usd === 'number' && Number.isFinite(res.usd) ? res.usd : 0;

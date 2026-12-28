@@ -2,6 +2,9 @@
 // [--dry-run]`: replays a seeded sample of the slice cases of role <R> (cli/eval-slices-harvest.mjs) once per arm and sample, through
 // the Messages API with the credential chain, under a budget, and appends one row per finished unit to <evals>/slices/results.jsonl:
 // { sliceId, arm, sample, action, usage, usd, at } (mode 0600; a torn last line is skipped on read and the next row starts a fresh line).
+// What is sent of a session (messages and working directory) is cleaned first: credentials redacted, personal data and the names of
+// <evals>/review/names.txt replaced; an unreadable list sends nothing. A paid entry must be cleared for session text ("sessions": true)
+// and every request reserves its upper bound under the weekly cap of the eval-auth file, in eval-spend.jsonl beside it.
 // --budget bounds THIS invocation only: a rerun starts its spending at 0 (the round cap is enforced by `slices round`, which passes the
 // budget left). Every run prints `recorded usd <x>`, the usd already recorded for the sampled units, before it starts.
 // Units already in results.jsonl are skipped, so a rerun redoes only what is missing; slices with some but not all of their units
@@ -12,15 +15,16 @@
 // judge) above --budget cuts --per-kind with fitPerKind; --dry-run prints it and requests nothing. Prints counts, ids, paths and verdicts
 // only: never transcript text, model output or a secret. Last line: `run <role>: units <n>, done <d>, recorded <r>, errors <e>; excluded
 // <reason> <n>, ...; usd <spent> of <budget>`. Exit codes: 0 every unit is done or recorded (or --help, --dry-run); 1 errors, a usage limit
-// of every entry, no usable entry, a missing --paid, a budget that fits no slice or stops the run, or a failed write; 2 usage (also an arm
-// or judge model without a price). Files: <evals>/slices/{cases,templates,results.jsonl}, the arms file, the eval-auth file.
+// of every entry, no usable entry, a missing --paid, a budget that fits no slice or stops the run, the spend cap, an unreadable names list,
+// or a failed write; 2 usage (also an arm or judge model without a price). Files: <evals>/slices/{cases,templates,results.jsonl},
+// <evals>/review/names.txt, the arms file, the eval-auth file and its spend ledger.
 // node: built-ins and the eval libraries only. main() is exported for tests and runs only when this file is the entry point.
 import { readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { callMessages, apiChain } from './lib/eval-api.mjs';
-import { LIMIT_NOTE, PAID_NOTE, authPath, loadChain, usableChain, withChain } from './lib/eval-auth.mjs';
+import { LIMIT_NOTE, PAID_NOTE, authPath, clearanceNote, loadChain, spendNote, usableChain, withChain } from './lib/eval-auth.mjs';
 import { appendPrivate } from './lib/eval-ask.mjs';
 import { evalsDir } from './lib/eval-paths.mjs';
 import { readJsonl } from './lib/eval-store.mjs';
@@ -28,10 +32,11 @@ import { KINDS } from './lib/eval-slices-action.mjs';
 import { EST_OUTPUT_TOKENS, CHARS_PER_TOKEN, defaultPerKind, estimate, fitPerKind, priceUsage } from './lib/eval-slices-budget.mjs';
 import { toMessages } from './lib/eval-slices-messages.mjs';
 import { slicesPaths } from './lib/eval-slices-paths.mjs';
-import { actionOf, buildRequest, transcriptCwd } from './lib/eval-slices-request.mjs';
+import { actionOf, buildRequest, cleanMessages, messageCleaner, transcriptCwd } from './lib/eval-slices-request.mjs';
 import { ArmsError, armUnits, loadArms, matchesControl, sampleSlices } from './lib/eval-slices-sample.mjs';
 import { readTemplate } from './lib/eval-slices-template.mjs';
 import { runUnits, unitKey } from './lib/eval-slices-units.mjs';
+import { upperBoundUsd } from './lib/eval-spend.mjs';
 
 export const SUMMARY = 'replay sampled slices per arm through the API under a budget (slices run)';
 
@@ -219,11 +224,12 @@ export async function main(argv, deps = {}) {
     say(`run ${role}: units ${total}, done ${done}, recorded ${recorded}, errors ${errors}${excludedText(excluded)}; usd ${usd(spent)} of ${usd(num.budget)}`);
 
   if (!opts.paid) { fail(PAID_NOTE); return 1; }
+  const authFile = authPath(env, home);
   let chain;
-  try { chain = loadChain(authPath(env, home)); } catch (err) { fail(err?.name === 'AuthError' ? err.message : 'eval-auth file: unreadable'); return 1; }
+  try { chain = loadChain(authFile); } catch (err) { fail(err?.name === 'AuthError' ? err.message : 'eval-auth file: unreadable'); return 1; }
   const { usable, skippedOauth } = apiChain(usableChain(chain, { paid: true }));
   if (skippedOauth > 0) say(`skipped oauth ${skippedOauth}`);
-  if (usable.length === 0) { fail(`no usable credential entry (skipped oauth ${skippedOauth})`); return 1; }
+  if (usable.length === 0) { fail(clearanceNote(chain, authFile) ?? `no usable credential entry (skipped oauth ${skippedOauth})`); return 1; }
 
   if (sample.length === 0) {
     runLine(0, 0, 0, 0, 0);
@@ -231,10 +237,14 @@ export async function main(argv, deps = {}) {
     return 0;
   }
 
+  let clean;
+  try { clean = messageCleaner(evals); } catch { fail('the names list is unreadable'); return 1; }
+
   // Units grouped by slice and (model, effort): the first of a group writes the prompt cache, the rest read it.
   const everyUnit = [];
   const groups = new Map();
-  for (const s of sample) {
+  for (const sampledSlice of sample) {
+    const s = { ...sampledSlice, messages: cleanMessages(sampledSlice.messages, clean), cwd: clean(sampledSlice.cwd) };
     for (const a of armUnits(arms, num.k)) {
       const unit = { sliceId: s.sliceId, arm: a.arm, sample: a.sample, model: a.model, effort: a.effort, slice: s };
       everyUnit.push(unit);
@@ -247,10 +257,30 @@ export async function main(argv, deps = {}) {
   const total = everyUnit.length;
   const recorded = everyUnit.filter((u) => done.has(unitKey(u))).length;
 
-  const runner = withChain(usable, (unit, entry) => {
-    const request = buildRequest({ template: unit.slice.template, messages: unit.slice.messages, cwd: unit.slice.cwd, arm: unit });
-    return callMessages(request, entry, { fetch, home, sleep });
-  });
+  // One request per unit, the same for its reserve and its call.
+  const requests = new Map();
+  const requestOf = (unit) => {
+    if (!requests.has(unit)) {
+      requests.set(unit, buildRequest({ template: unit.slice.template, messages: unit.slice.messages, cwd: unit.slice.cwd, arm: unit }));
+    }
+    return requests.get(unit);
+  };
+  const spend = {
+    authFile,
+    command: 'slices run',
+    now,
+    estimate: (unit) => {
+      const request = requestOf(unit);
+      return upperBoundUsd({ bytes: Buffer.byteLength(JSON.stringify(request)), model: request.model, maxOutput: request.max_tokens, cached: true });
+    },
+    // A limit and an error that was not billed cost nothing; a result without usage keeps its reserve.
+    cost: (result, unit) => {
+      if (result?.limit === true || result?.unbilled === true) return 0;
+      const u = result?.response?.usage;
+      return isObject(u) ? priceUsage(u, unit.model) : null;
+    },
+  };
+  const runner = withChain(usable, (unit, entry) => callMessages(requestOf(unit), entry, { fetch, home, sleep }), { spend });
   const attempt = async (unit) => (await runner.run(unit)).result;
   // Total over every model the run can call (estimate refused the unpriced ones): a paid response is never dropped. A response
   // without usage is charged at the estimate for its call.
@@ -277,6 +307,7 @@ export async function main(argv, deps = {}) {
   runLine(total, r.done, recorded, r.errors, r.spent);
   if (r.stopped === 'limit') fail(LIMIT_NOTE);
   if (r.stopped === 'budget') fail(`the budget of ${usd(num.budget)} USD was reached`);
+  if (r.spend) fail(spendNote(r.spend, authFile));
   return r.stopped === null && r.errors === 0 && r.done + recorded === total ? 0 : 1;
 }
 

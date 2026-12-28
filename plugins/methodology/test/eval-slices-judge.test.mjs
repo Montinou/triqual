@@ -149,3 +149,22 @@ test('loadSliceJudge of the shipped file: model, body and the SHA-256 of the who
   assert.match(j.body, /"worse"/);
   assert.match(j.body, /"newDefect"/);
 });
+
+test('judgePair passes on the spend of a limit', async () => {
+  const spend = new Error('spend stop');
+  const { call } = fakeCall({ limit: true, spend });
+  assert.deepEqual(await judgePair({ judge, tail: 't', a: A, b: B, swapFirst: false, call }), { limit: true, usd: 0, spend });
+});
+
+test('renderTail with clean: the whole rendering is cleaned before the cut, also a word after a line break in a tool input', () => {
+  const clean = (t) => t.replace(/\bZelmira\b/g, 'Lucia');
+  const messages = [
+    { role: 'assistant', content: [{ type: 'tool_use', id: 't1', name: 'Write', input: { content: 'head\nZelmira' } }] },
+    { role: 'user', content: 'Zelmira' },
+  ];
+  assert.equal(renderTail(messages, 1000, clean), 'ASSISTANT: [tool: Write] {"content":"head\\nLucia"}\n\nUSER: Lucia');
+  assert.equal(renderTail(messages, 5, clean), 'Lucia');
+  const seen = [];
+  renderTail(messages, 3, (t) => { seen.push(t); return t; });
+  assert.ok(seen.includes('ASSISTANT: [tool: Write] {"content":"head\\nZelmira"}\n\nUSER: Zelmira'), 'the whole rendering is cleaned, uncut');
+});

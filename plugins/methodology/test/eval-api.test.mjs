@@ -129,14 +129,14 @@ test('a 429 mentioning the credit balance is a limit', async () => {
 
 test('a plain 400 is an error, not a limit', async () => {
   const h = harness([reply(400, errBody('invalid_request_error', 'max_tokens: must be positive'))]);
-  assert.deepEqual(await callMessages(REQUEST, keyEntry, h.deps), { error: '400 invalid_request_error' });
+  assert.deepEqual(await callMessages(REQUEST, keyEntry, h.deps), { error: '400 invalid_request_error', unbilled: true });
   assert.deepEqual(h.waits, []);
 });
 
 test('a 401 is an error holding the status and never the key', async () => {
   const h = harness([reply(401, errBody('authentication_error', `invalid x-api-key ${KEY}`), { 'x-echo': KEY })]);
   const out = await callMessages(REQUEST, keyEntry, h.deps);
-  assert.deepEqual(Object.keys(out), ['error']);
+  assert.deepEqual(Object.keys(out), ['error', 'unbilled']);
   assert.match(out.error, /401/);
   assert.match(out.error, /authentication_error/);
   assert.ok(!out.error.includes(KEY));
@@ -173,7 +173,8 @@ test('a non-JSON body is an error, on a 200 and on a failure', async () => {
 test('an entry whose secret cannot be resolved is an error without a value', async () => {
   const h = harness([]);
   const out = await callMessages(REQUEST, { name: 'broken', env: { ANTHROPIC_API_KEY: { file: '/nonexistent/secret.txt' } } }, h.deps);
-  assert.deepEqual(Object.keys(out), ['error']);
+  assert.deepEqual(Object.keys(out), ['error', 'unbilled']);
+  assert.equal(out.unbilled, true);
   assert.match(out.error, /broken/);
   assert.equal(h.calls.length, 0);
 });
@@ -181,6 +182,16 @@ test('an entry whose secret cannot be resolved is an error without a value', asy
 test('an entry with neither a key nor a token is an error and sends nothing', async () => {
   const h = harness([]);
   const out = await callMessages(REQUEST, oauthEntry, h.deps);
-  assert.deepEqual(Object.keys(out), ['error']);
+  assert.deepEqual(Object.keys(out), ['error', 'unbilled']);
+  assert.equal(out.unbilled, true);
   assert.equal(h.calls.length, 0);
+});
+
+test('a 4xx that outlasts its retries is unbilled; a 529 that does and a 2xx that is not JSON are not', async () => {
+  const busy = harness(Array.from({ length: 4 }, () => reply(429, errBody('rate_limit_error', 'slow down'))));
+  assert.deepEqual(await callMessages(REQUEST, keyEntry, busy.deps), { error: '429 rate_limit_error', unbilled: true });
+  const over = harness(Array.from({ length: 4 }, () => reply(529, errBody('overloaded_error', 'Overloaded'))));
+  assert.deepEqual(Object.keys(await callMessages(REQUEST, keyEntry, over.deps)), ['error']);
+  const odd = harness([reply(200, 'not json')]);
+  assert.deepEqual(Object.keys(await callMessages(REQUEST, keyEntry, odd.deps)), ['error']);
 });
