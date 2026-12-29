@@ -12,7 +12,8 @@
 // writes <evals>/rounds/<YYYY-MM-DDTHHMMSSZ>.json (0600), with the cost of the calls the round wrote, and prints at most 30 lines: the
 // counts, one line per category, the judge categories to revise and the report's path; never transcript text. Exit
 // codes: 0 done; 1 no sample, or the store or the taxonomy is unusable; 2 usage; 3 any step after the first returned
-// non-zero or threw (the report's `failed` names each, so a failed round reads differently from an idle one).
+// non-zero or threw (the report's `failed` names each, so a failed round reads differently from an idle one). With --paid,
+// what each failed judge and referee step wrote on stderr is written to stderr after the step's name.
 // node: built-ins only. main() is exported for tests and runs only when this file is the entry point.
 import { chmodSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -69,8 +70,9 @@ const USAGE = [
   '      A sample session with nothing to judge is skipped by steps 4 to 6: it is not an error and does not fail the round.',
   '      --paid sends the judge and referee calls as Message Batches on the paid entry cleared for session text (the',
   '      spend cap applies; the text leaves for the API). A step with a batch not yet ended is named in failed and',
-  '      collected by the next run. The proposals stay on the subscription. Without --paid no step uses a credential',
-  '      entry marked "paid". Writes',
+  '      collected by the next run. What a failed judge or referee step wrote on stderr goes to stderr, each line after',
+  '      the step\'s name. The proposals stay on the subscription. Without --paid no step uses a credential entry marked',
+  '      "paid". Writes',
   '      <evals>/rounds/<YYYY-MM-DDTHHMMSSZ>.json (0600) with at, pluginVersion, added, kept (renders written this',
   '      round), empty (sample sessions with nothing to judge), gone (sample sessions, not under judgeExclude, with neither a',
   '      readable transcript nor a kept render: each counts once), proposed, judged, refereed,',
@@ -251,6 +253,12 @@ export async function main(argv, {
   const ruled = await call('referee', cmd.referee, paidArgs);
   const refereed = count(lastLine(ruled.out), 'refereed');
   errors += count(lastLine(ruled.out), 'errors');
+  // With --paid a step that did not run says why on stderr only (the clearance, the cap, a pending batch): passed on.
+  if (opts.paid) {
+    for (const s of steps.filter((x) => x.code !== 0 && /^(judge |referee$)/.test(x.name))) {
+      for (const line of s.err.split('\n').filter((l) => l !== '')) stderr.write(`${s.name}: ${line}\n`);
+    }
+  }
 
   // (7) the scores and the validations
   const sample = sampleRows();
@@ -297,8 +305,8 @@ export async function main(argv, {
   // The summary: the lines around the categories are fixed, the category lines take what is left of MAX_LINES.
   const head = [`added ${added}, proposed ${proposed}, judged ${judged}, refereed ${refereed}, errors ${errors}, limits ${limits}, gone ${gone}`];
   if (kept > 0 || empty > 0) head.push(`renders: kept ${kept}, empty ${empty}`);
-  // --paid helps only the judge and referee steps: a chain of paid entries that only the proposals met is not said to need it.
-  if (steps.some((s) => s.name !== 'review propose' && s.err.includes(PAID_NOTE))) head.push(PAID_NOTE);
+  // Only the judge and referee steps say PAID_NOTE, the ones --paid helps: the proposals say NEVER_PAID_NOTE.
+  if (steps.some((s) => s.err.includes(PAID_NOTE))) head.push(PAID_NOTE);
   if (failed.length > 0) head.push(`steps that returned non-zero: ${failed.join(', ')}`);
   const tail = [`revise: ${revise.length === 0 ? 'none' : revise.join(', ')}`, LABELS_NOTE, `report: ${file}`];
   const room = MAX_LINES - head.length - tail.length;

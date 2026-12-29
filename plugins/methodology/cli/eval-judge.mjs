@@ -12,8 +12,8 @@
 // names, never transcript text or a secret. A chain entry marked paid is not used without --paid. With --paid the sessions go as
 // one Message Batches job (judge-<category>, lib/eval-batch.mjs) on the paid API-key entry, cleared for session text and reserved
 // against the weekly cap; a pending batch is collected by the next run of the same command. Exit codes: 0 every session got a
-// line, had nothing to judge or is gone; 1 some were left (an error, a credential problem, every entry limited, a pending batch);
-// 2 usage (a code category included).
+// line, had nothing to judge or is gone; 1 some were left (an error, a credential problem, every entry limited) or a batch
+// stopped (pending included); 2 usage (a code category included).
 // node: built-ins only. main() is exported for tests and runs only when this file is the entry point.
 import { appendFileSync, chmodSync, openSync, closeSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -24,6 +24,7 @@ import { batchAnswer, collectBatch, runBatch } from './lib/eval-batch.mjs';
 import { ensureDir, evalsDir, transcriptsRoot } from './lib/eval-paths.mjs';
 import { sessionRender, transcriptReadable } from './lib/eval-renders.mjs';
 import { JudgePromptError, judgeInput, judgeParams, judgeSession, judgment, loadJudgePrompt, redactSecrets, spawnCapture } from './lib/eval-judge.mjs';
+import { watchBatch } from './lib/eval-referee.mjs';
 import { readJsonl } from './lib/eval-store.mjs';
 import { TaxonomyError, judgeExcluded, loadLabelCategories, loadTaxonomy } from './lib/eval-taxonomy.mjs';
 import { withStoreLock } from './lib/role-eval.mjs';
@@ -55,7 +56,7 @@ const USAGE = [
   '      skipped: no model call, not an error, not left. A kept render is judged in place of a deleted transcript; a',
   '      session with neither is gone: no model call, not an error, not left.',
   '      Last line: judged <n>: <entry> <k>[, ...]; errors <e>; left <m>; empty <k>; gone <g>. Exit 0 when every session',
-  '      got a line, had nothing to judge or is gone, else 1.',
+  '      got a line, had nothing to judge or is gone and no batch stopped, else 1.',
   '  triqual eval judge --help',
   '',
 ].join('\n');
@@ -197,17 +198,27 @@ export async function main(argv, {
     stderr.write(`triqual eval judge: batch ${batchName} failed: ${err?.code ?? err?.name ?? 'error'}; run the same command again\n`);
     return 1;
   };
+  // One line for a batch's error types and their counts, when it has any.
+  const batchErrors = (types) => {
+    const counts = Object.entries(types).map(([type, n]) => `${type} ${n}`);
+    if (counts.length > 0) stderr.write(`triqual eval judge: batch errors: ${counts.join(', ')}\n`);
+  };
+  let watch = null;
+  let failed = []; // the metas of the collected job's failed units
   // --paid: the job of an earlier run is collected first; a stop ends the sessions' asking, and the loop still makes its present decisions.
   if (opts.paid) {
+    watch = watchBatch(evals, batchName, onBatchResult);
     let got;
     try {
-      got = await collectBatch({ evals, name: batchName, chain, authFile, onResult: onBatchResult, fetch, home, sleep, now });
+      got = await collectBatch({ evals, name: batchName, chain, authFile, onResult: watch.onResult, client: watch.client, fetch, home, sleep, now });
     } catch (err) {
       return batchFailed(err);
     }
+    failed = watch.failed();
     if (got !== null) {
       errors += got.errors;
       if (got.note !== null) stderr.write(`triqual eval judge: ${got.note}\n`);
+      batchErrors(got.errorTypes);
       stop = got.stop;
     }
   }
@@ -255,19 +266,22 @@ export async function main(argv, {
   if (units.length > 0) {
     let sent;
     try {
-      sent = await runBatch({ evals, name: batchName, command: 'judge', chain, sessions: true, authFile, model: prompt.model, units, onResult: onBatchResult, fetch, home, sleep, now });
+      sent = await runBatch({ evals, name: batchName, command: 'judge', chain, sessions: true, authFile, model: prompt.model, units, onResult: onBatchResult, client: watch.client, fetch, home, sleep, now });
     } catch (err) {
       return batchFailed(err);
     }
-    errors += sent.errors;
+    // A session that failed in the collected job and was sent again is counted by the new batch alone.
+    errors += sent.errors - watch.askedAgain(failed, units, (meta) => meta.sessionId);
     if (sent.note !== null) stderr.write(`triqual eval judge: ${sent.note}\n`);
+    batchErrors(sent.errorTypes);
+    stop = sent.stop;
   }
 
   const left = ids.filter((id) => !done.has(keyOf(id)) && !nothing.has(id) && !gone.has(id)).length;
   if (excluded > 0) stdout.write(`excluded ${excluded}\n`);
   const pairs = [...byEntry].map(([name, k]) => `${name} ${k}`).join(', ');
   stdout.write(`judged ${judged}: ${pairs === '' ? 'none' : pairs}; errors ${errors}; left ${left}; empty ${nothing.size}; gone ${gone.size}\n`);
-  return left > 0 ? 1 : 0;
+  return left > 0 || stop !== null ? 1 : 0;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {

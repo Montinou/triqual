@@ -843,6 +843,81 @@ test('the batch content holds no listed name: the names are replaced as on the C
   assert.ok(!api.posts[0][0].params.messages[0].content.includes('Zelmira'));
 });
 
+// ---- --paid: exit code, errors asked again, error types ----
+
+const ERRORED = { type: 'errored', error: { type: 'error', error: { type: 'overloaded_error', message: 'BODY-MARK' } } };
+
+test('--paid exits 1 with a batch still pending although no listed session is left', async () => {
+  const subValue = 'sub-fixture-value';
+  const e = paidFixture({ chain: [{ name: 'sub', env: { CLAUDE_CODE_OAUTH_TOKEN: subValue } }, ...PAID] });
+  const api = batchApi({ ended: () => false });
+  const c = clockAt();
+  await paid(e, { fetch: api.fetch, ...c });
+  const sub = await run(e, ['--category', 'stalls', '--sessions', e.sessionsFile]);
+  assert.equal(sub.code, 0, sub.err);
+  const r = await paid(e, { fetch: api.fetch, ...c });
+  assert.ok(r.err.includes(`batch ${BATCH} pending`), r.err);
+  assert.equal(r.lines.at(-1), 'judged 0: none; errors 0; left 0; empty 0; gone 0');
+  assert.equal(r.code, 1);
+});
+
+test('--paid exits 1 when the new batch stopped, although its row was written and no session is left', async () => {
+  const e = paidFixture();
+  mkdirSync(join(e.evals, 'batch'), { recursive: true });
+  writeFileSync(join(e.evals, 'batch', 'done'), 'a file where the directory goes');
+  const r = await paid(e, timed(batchApi()));
+  assert.ok(r.err.includes('cannot move the job to batch/done'), r.err);
+  assert.equal(r.lines.at(-1), 'judged 1: key 1; errors 0; left 0; empty 0; gone 0');
+  assert.equal(r.code, 1);
+});
+
+// A first run that leaves its batch pending, then a second run (over `second`) that collects it, every answer the same failure.
+async function collectAndAskAgain(e, failure, second = () => {}) {
+  const state = { ended: false };
+  const api = batchApi({ ended: () => state.ended, answer: () => failure });
+  const c = clockAt();
+  await paid(e, { fetch: api.fetch, ...c });
+  state.ended = true;
+  second();
+  const r = await paid(e, { fetch: api.fetch, ...c });
+  return { r, api };
+}
+
+test('a session that fails in the collected batch and again in the new one counts as one error', async () => {
+  for (const [failure, type] of [[ANSWER(PASS, 'refusal'), 'unusable'], [ERRORED, 'overloaded_error']]) {
+    const e = paidFixture();
+    const { r, api } = await collectAndAskAgain(e, failure);
+    assert.equal(api.posts.length, 2);
+    assert.equal(r.lines.at(-1), 'judged 0: none; errors 1; left 1; empty 0; gone 0', type);
+    // Both batches say their types, the collected one too; nothing of an error body is printed.
+    assert.equal(r.err.split(`triqual eval judge: batch errors: ${type} 1\n`).length - 1, 2, r.err);
+    assert.ok(!r.err.includes('BODY-MARK'), r.err);
+  }
+});
+
+test('a collected failure whose session is not in this call stays counted', async () => {
+  const e = paidFixture({ sessions: ['s1', 's2'] });
+  const { r } = await collectAndAskAgain(e, ERRORED, () => writeFileSync(e.sessionsFile, 's2\n'));
+  assert.equal(r.lines.at(-1), 'judged 0: none; errors 2; left 1; empty 0; gone 0');
+  assert.ok(r.err.includes('triqual eval judge: batch errors: overloaded_error 2\n'), r.err);
+});
+
+test('a collected failure stays counted when the run stops before it sends the session again', async () => {
+  const e = paidFixture();
+  const { r, api } = await collectAndAskAgain(e, ERRORED, () => writeFileSync(e.env.TRIQUAL_EVAL_AUTH_FILE, JSON.stringify({ chain: PAID })));
+  assert.equal(api.posts.length, 1);
+  assert.equal(r.lines.at(-1), 'judged 0: none; errors 1; left 1; empty 0; gone 0');
+});
+
+test('the batch error line names each type with its count, and a batch with no error prints none', async () => {
+  const e = paidFixture({ sessions: ['s1', 's2', 's3'] });
+  const answers = [ERRORED, ANSWER(PASS, 'max_tokens'), ERRORED];
+  const r = await paid(e, timed(batchApi({ answer: (req) => answers[Number(req.custom_id.slice(1))] })));
+  assert.ok(r.err.includes('triqual eval judge: batch errors: overloaded_error 2, unusable 1\n'), r.err);
+  const clean = await paid(paidFixture(), timed(batchApi()));
+  assert.equal(clean.err, '');
+});
+
 test('the dispatcher lists judge', async () => {
   const { main: dispatch } = await import('../cli/eval.mjs');
   let out = '';

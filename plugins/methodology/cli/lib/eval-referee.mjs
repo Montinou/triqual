@@ -4,7 +4,8 @@
 import { chmodSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { askModel, appendPrivate } from './eval-ask.mjs';
-import { batchAnswer, collectBatch, runBatch } from './eval-batch.mjs';
+import * as api from './eval-api.mjs';
+import { batchAnswer, collectBatch, jobFile, runBatch } from './eval-batch.mjs';
 import { AuthError, ChainExhausted, childEnv, usableChain, withChain } from './eval-auth.mjs';
 import { redactSecrets } from './eval-judge.mjs';
 import { ensureDir } from './eval-paths.mjs';
@@ -133,10 +134,49 @@ function referenceQuotes(evals) {
   };
 }
 
+// A batch outcome counts its errors without naming their units, and does not say which units a new batch sent. This
+// watches both, for `judge` and the referee: give `onResult` and `client` to the collect, then read failed() (the metas of
+// the collected job's errored and unusable results) before the send, whose results go through the same client; give
+// `client` to the send, then askedAgain() counts the failed metas among the units it sent (none without a batch id).
+export function watchBatch(evals, name, onResult) {
+  let job = [];
+  try { job = JSON.parse(readFileSync(jobFile(evals, name), 'utf8')).units ?? []; } catch { /* no job, or one collectBatch reports */ }
+  const errored = new Set();
+  const unusable = [];
+  let requests = 0;
+  return {
+    onResult: (meta, reply) => {
+      const stored = onResult(meta, reply);
+      if (stored !== true) unusable.push(meta);
+      return stored;
+    },
+    client: {
+      ...api,
+      batchResults: async (...args) => {
+        const answers = await api.batchResults(...args);
+        for (const r of answers.results ?? []) if (r.type === 'errored') errored.add(r.id);
+        return answers;
+      },
+      createBatch: async (list, ...args) => {
+        const created = await api.createBatch(list, ...args);
+        if (typeof created.id === 'string') requests = list.length;
+        return created;
+      },
+    },
+    failed: () => [...unusable, ...(errored.size === 0 ? [] : job.filter((u) => errored.has(u.id)).map((u) => u.meta))],
+    // The units a send takes are the first ones of `units`.
+    askedAgain: (failed, units, keyOf) => {
+      const sent = new Set(units.slice(0, requests).map((u) => keyOf(u.meta)));
+      return failed.filter((meta) => sent.has(keyOf(meta))).length;
+    },
+  };
+}
+
 // Rules on every disagreement of `categories` ([{ category, judgments, version }] with the category's id, name and
 // definition) over `sessions` (sampleSessions rows), then applies the rulings to the label file.
-// { refereed, byEntry, errors, left, empty, applied, stop, note }: stop is null, 'limit' or 'auth', or the stop word of the
-// batch (lib/eval-batch.mjs; its note is `note`). A ruling is
+// { refereed, byEntry, errors, errorTypes, left, empty, applied, stop, note }: stop is null, 'limit' or 'auth', or the stop
+// word of the batch (lib/eval-batch.mjs; its note is `note`); errorTypes holds one { type: count } per batch read. A batch
+// collect or send that threw (a ruling that cannot be written) returns { failed: <its code> } alone. A ruling is
 // appended only when the rulings file, re-read under the store lock, has none for the pair yet. The text of a session is its
 // kept render when there is one (lib/eval-renders.mjs; never written here), else the rendering of its transcript. A pair whose
 // session has nothing to judge (a readable transcript, or a kept render, with no text) is skipped: no model call, not an error,
@@ -157,6 +197,7 @@ export async function runReferee({ evals, sessions, categories, prompt, chain, s
   let errors = 0;
   let stop = null;
   let note = null;
+  const errorTypes = [];
   const record = (row) => withStoreLock(`${file}.lock`, () => {
     if (loadRulings(file).has(`${row.sessionId}\0${row.category}`)) return false;
     appendPrivate(file, row);
@@ -190,10 +231,21 @@ export async function runReferee({ evals, sessions, categories, prompt, chain, s
       }
       return true;
     };
-    // The job of an earlier run is collected first; a run that stops there asks nothing new.
-    const collected = await collectBatch({ evals, name: JOB, chain, authFile: batch.authFile, onResult, fetch: batch.fetch, home, sleep: batch.sleep, now });
+    // The job of an earlier run is collected first; a run that stops there asks nothing new. A collect or send that
+    // threw leaves its job there and is named by its code only.
+    const threw = (err) => ({ failed: err?.code ?? err?.name ?? 'error' });
+    const keyOf = (meta) => `${meta.sessionId}\0${meta.category}`;
+    const watch = watchBatch(evals, JOB, onResult);
+    let collected;
+    try {
+      collected = await collectBatch({ evals, name: JOB, chain, authFile: batch.authFile, onResult: watch.onResult, client: watch.client, fetch: batch.fetch, home, sleep: batch.sleep, now });
+    } catch (err) {
+      return threw(err);
+    }
+    const failed = watch.failed();
     if (collected !== null) {
       errors += collected.errors;
+      errorTypes.push(collected.errorTypes);
       if (collected.stop !== null) { stop = collected.stop; note = collected.note; }
     }
     if (stop === null) {
@@ -205,8 +257,15 @@ export async function runReferee({ evals, sessions, categories, prompt, chain, s
         }
       }
       if (units.length > 0) {
-        const sent = await runBatch({ evals, name: JOB, command: 'referee', chain, sessions: true, authFile: batch.authFile, model: prompt.model, units, onResult, fetch: batch.fetch, home, sleep: batch.sleep, now });
-        errors += sent.errors;
+        let sent;
+        try {
+          sent = await runBatch({ evals, name: JOB, command: 'referee', chain, sessions: true, authFile: batch.authFile, model: prompt.model, units, onResult, client: watch.client, fetch: batch.fetch, home, sleep: batch.sleep, now });
+        } catch (err) {
+          return threw(err);
+        }
+        // A pair that failed in the collected job and was sent again is counted by the new batch alone.
+        errors += sent.errors - watch.askedAgain(failed, units, keyOf);
+        errorTypes.push(sent.errorTypes);
         stop = sent.stop;
         note = sent.note;
       }
@@ -249,5 +308,5 @@ export async function runReferee({ evals, sessions, categories, prompt, chain, s
   for (const c of categories) {
     for (const { session } of pending(c)) { if (noText(session)) empty += 1; else left += 1; }
   }
-  return { refereed, byEntry, errors, left, empty, applied, stop, note };
+  return { refereed, byEntry, errors, errorTypes, left, empty, applied, stop, note };
 }

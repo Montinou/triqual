@@ -10,7 +10,8 @@
 // `refereed <n>: <entry> <k>[, ...]; errors <e>; left <m>; empty <k>`. A pair whose session has nothing to judge (a
 // readable transcript, or a kept render, with no text) is skipped: no model call, not an error, not left, counted in
 // `empty`; a transcript that is gone with no kept render is an error. Exit codes: 0 no disagreement is left without a ruling;
-// 1 some are left (an error, a credential problem, every entry limited, no sample, a batch pending); 2 usage (a code category included).
+// 1 some are left (an error, a credential problem, every entry limited, no sample) or a batch stopped (pending included);
+// 2 usage (a code category included).
 // node: built-ins only. main() is exported for tests and runs only when this file is the entry point.
 import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -51,7 +52,8 @@ const USAGE = [
   '      A pair whose session has no user or assistant text (in its transcript or its kept render,',
   '      <evals>/review/renders/<id>.txt) is skipped: no model call, not an error, not left. A kept render is read in',
   '      place of a deleted transcript.',
-  '      Last line: refereed <n>: <entry> <k>[, ...]; errors <e>; left <m>; empty <k>. Exit 0 when left is 0, else 1.',
+  '      Last line: refereed <n>: <entry> <k>[, ...]; errors <e>; left <m>; empty <k>. Exit 0 when left is 0 and no',
+  '      batch stopped, else 1.',
   '  triqual eval referee --help',
   '',
 ].join('\n');
@@ -133,14 +135,19 @@ export async function main(argv, {
   const result = await runReferee({
     evals, sessions, categories, prompt, chain, spawn, env, home, cwd, bin: env.TRIQUAL_CLAUDE_BIN || 'claude', now, batch,
   });
+  if (result.failed !== undefined) return fail(`batch referee failed: ${result.failed}; run the same command again`);
   // A batch that stopped brings its own note (a usage limit included); the limit line is the CLI path's.
   if (result.note) stderr.write(`triqual eval referee: ${result.note}\n`);
   else if (result.stop === 'limit') stderr.write(`triqual eval referee: ${paidOnly ? PAID_NOTE : LIMIT_NOTE}\n`);
   if (result.stop === 'auth') stderr.write('triqual eval referee: a credential source could not be read\n');
+  for (const types of result.errorTypes) {
+    const counts = Object.entries(types).map(([type, n]) => `${type} ${n}`);
+    if (counts.length > 0) stderr.write(`triqual eval referee: batch errors: ${counts.join(', ')}\n`);
+  }
   if (result.applied > 0) stdout.write(`labels changed ${result.applied}\n`);
   const pairs = Object.entries(result.byEntry).map(([name, k]) => `${name} ${k}`).join(', ');
   stdout.write(`refereed ${result.refereed}: ${pairs === '' ? 'none' : pairs}; errors ${result.errors}; left ${result.left}; empty ${result.empty}\n`);
-  return result.left > 0 ? 1 : 0;
+  return result.left > 0 || result.stop !== null ? 1 : 0;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {

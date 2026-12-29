@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { main } from '../cli/eval-referee.mjs';
@@ -302,7 +302,7 @@ const noSleep = async () => {};
 
 // A fake of the Message Batches API for one batch, msgbatch_one. `reply()` gives each request's message; `ended` says
 // whether the batch has ended. `hits` counts every request and `creates` keeps the requests of each create.
-function batchApi({ reply = () => message(), ended = true } = {}) {
+function batchApi({ reply = () => message(), ended = true, line = () => ({ type: 'succeeded', message: reply() }) } = {}) {
   const api = { ended, creates: [], hits: 0 };
   const base = 'https://api.anthropic.com/v1/messages/batches';
   api.fetch = async (url, init = {}) => {
@@ -316,7 +316,7 @@ function batchApi({ reply = () => message(), ended = true } = {}) {
       return json(200, { processing_status: api.ended ? 'ended' : 'in_progress', request_counts: { processing: 0, succeeded: 0, errored: 0, canceled: 0, expired: 0 } });
     }
     if (u === `${base}/msgbatch_one/results`) {
-      const lines = api.creates.flat().map((r) => JSON.stringify({ custom_id: r.custom_id, result: { type: 'succeeded', message: reply() } }));
+      const lines = api.creates.at(-1).map((r) => JSON.stringify({ custom_id: r.custom_id, result: line() }));
       return new Response(lines.join('\n'), { status: 200 });
     }
     return json(404, { error: { type: 'not_found_error' } });
@@ -441,6 +441,70 @@ test('--paid: a usage limit on the batch is one stderr line, the limit note, wit
       assert.equal(lastLine(r.out), 'refereed 0: none; errors 0; left 1; empty 0');
     } finally { rmSync(f.base, { recursive: true, force: true }); }
   }
+});
+
+// A paid fixture that also has a false-claim judge prompt (no disagreement of its own), and a clock that sleep moves.
+function twoJudges() {
+  const f = paidFixture();
+  writeFileSync(join(f.judges, 'false-claim.md'), '---\nmodel: claude-haiku-5-5\n---\nJudge the claim.\n');
+  let t = Date.parse('2026-11-16T12:00:00Z');
+  return { f, timed: (api) => ({ spawn: stub().spawn, fetch: api.fetch, sleep: async (ms) => { t += ms; }, now: () => new Date(t) }) };
+}
+const ERRORED = { type: 'errored', error: { type: 'error', error: { type: 'overloaded_error', message: 'BODY-MARK' } } };
+
+test('--paid exits 1 with the shared batch still pending, although the named category has nothing left', async () => {
+  const { f, timed } = twoJudges();
+  try {
+    const api = batchApi({ ended: false });
+    await run(f, ['--paid'], timed(api));
+    const r = await run(f, ['--paid', '--category', 'false-claim'], timed(api));
+    assert.ok(r.err.includes('batch msgbatch_one pending'), r.err);
+    assert.equal(lastLine(r.out), 'refereed 0: none; errors 0; left 0; empty 0');
+    assert.equal(r.code, 1);
+  } finally { rmSync(f.base, { recursive: true, force: true }); }
+});
+
+test('--paid: a pair that fails in the collected batch and again in the new one counts as one error; one not asked again stays counted', async () => {
+  const cases = [
+    [{ type: 'succeeded', message: message({ stop_reason: 'refusal' }) }, 'unusable', ['--paid'], 2],
+    [ERRORED, 'overloaded_error', ['--paid'], 2],
+    [ERRORED, 'overloaded_error', ['--paid', '--category', 'false-claim'], 1],
+  ];
+  for (const [failure, type, argv, creates] of cases) {
+    const { f, timed } = twoJudges();
+    try {
+      const api = batchApi({ ended: false, line: () => failure });
+      await run(f, ['--paid'], timed(api));
+      api.ended = true;
+      const r = await run(f, argv, timed(api));
+      assert.equal(api.creates.length, creates);
+      assert.equal(lastLine(r.out), `refereed 0: none; errors 1; left ${creates - 1}; empty 0`, `${type} ${argv.join(' ')}`);
+      assert.equal(r.err.split(`triqual eval referee: batch errors: ${type} 1\n`).length - 1, creates, r.err);
+      assert.ok(!r.err.includes('BODY-MARK'), r.err);
+    } finally { rmSync(f.base, { recursive: true, force: true }); }
+  }
+});
+
+test('--paid: a ruling that cannot be written, on a send or on a collect, is one line naming the code; the job stays', { skip: process.getuid?.() === 0 }, async () => {
+  const f = paidFixture();
+  const rulings = join(f.evals, 'rulings.jsonl');
+  try {
+    writeFileSync(rulings, '');
+    chmodSync(rulings, 0o400);
+    const api = batchApi();
+    for (const path of ['send', 'collect']) {
+      const r = await run(f, ['--paid'], { spawn: stub().spawn, fetch: api.fetch, sleep: noSleep });
+      assert.equal(r.code, 1, path);
+      assert.equal(r.err, 'triqual eval referee: batch referee failed: EACCES; run the same command again\n', path);
+      assert.ok(statSync(join(f.evals, 'batch', 'referee.json')).size > 0, path);
+    }
+    await assert.rejects(run(f, [], { spawn: stub().spawn }), { code: 'EACCES' }, 'without --paid the error goes up');
+    chmodSync(rulings, 0o600);
+    const after = await run(f, ['--paid'], { spawn: stub().spawn, fetch: api.fetch, sleep: noSleep });
+    assert.equal(after.code, 0, after.err);
+    assert.equal(api.creates.length, 1);
+    assert.equal(lines(rulings).length, 1);
+  } finally { rmSync(f.base, { recursive: true, force: true }); }
 });
 
 test('--help says --paid runs a batch, and the ruling row ends auth, usage, usd, at', async () => {
