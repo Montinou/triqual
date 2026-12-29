@@ -48,6 +48,7 @@ const MODEL_ID = /^claude-[a-z]+-\d{1,2}(-\d{1,2})?$/;
 const ROLE_NAME = /^[a-z]+(-[a-z]+)*$/;
 const RUN_RANGE = /^([1-9]\d{0,2})-([1-9]\d{0,2})$/;
 const TIMEOUT_SECONDS = 2400;
+// A day, the CLAUDE_CODE_API_KEY_HELPER_TTL_MS of a paid run: past it the CLI would ask for a key file that is gone.
 const MAX_TIMEOUT_SECONDS = 86_400;
 const PROBE_TIMEOUT_MS = 60_000;
 const GIT_TIMEOUT_MS = 60_000;
@@ -296,7 +297,9 @@ const tally = (map, key) => { map[key] = (map[key] ?? 0) + 1; };
 // Why a unit that reserves `room.need` cannot start with the room `room` describes (capLeft and that reserve), or null.
 function shortOf(room, authFile) {
   if (room.cap === null) return spendNote({ reason: 'no-cap' }, authFile);
-  if (room.spent === null || room.left < room.need) return spendNote({ reason: 'cap', cap: room.cap, spent: room.spent }, authFile);
+  if (room.spent === null || room.left < room.need) {
+    return `${spendNote({ reason: 'cap', cap: room.cap, spent: room.spent }, authFile)}; a unit reserves ${usdText(room.need)} USD`;
+  }
   return null;
 }
 
@@ -680,6 +683,8 @@ export async function runMatrix({
         outcome, status: finalStatus(resultText), fair: typeof job.kase.fair === 'boolean' ? job.kase.fair : null,
       }),
       usage: used, usd, seconds, turns, attempts, cleaned: true,
+      // The limits the unit ran under: a higher one alone can turn a `timeout` or a `budget` into a pass.
+      unitSeconds: timeoutSeconds, ...(paid ? { unitUsd: budgetUsd } : {}),
     };
     record(errorClass ? appendError : appendResult, row);
     tally(errorClass ? summary.errors : summary.results, errorClass ?? outcome);

@@ -29,8 +29,9 @@ const USAGE = [
   '      Without --paid only subscription entries of the credential chain are used. --paid charges the units to its entry with an',
   '      Anthropic API key (paid) instead: each unit is limited to --unit-usd (3 USD by default) and 32,000 output tokens, and reserves',
   '      its cost in paidWeeklyCapUsd of eval-auth.json before it starts; the run stops before a unit that would pass the cap and',
-  '      says how much is left. At effort max the unit limit cut 11 of 19 Opus 5.6 units on record. A unit that reaches 32,000',
-  '      output tokens in one response is an output-limit error, paid for again on a rerun.',
+  '      says how much is left. At effort max the 3 USD limit cut 11 of 19 Opus 5.6 units on record. A unit that reaches',
+  '      its cost or time limit is recorded and skipped by a rerun: to try it under a higher one, pass new --runs numbers. One that',
+  '      reaches 32,000 output tokens in one response is an output-limit error, paid for again on a rerun.',
   '  triqual eval matrix run --help',
   '',
 ].join('\n');
