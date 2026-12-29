@@ -101,11 +101,43 @@ export function renderForJudge(file, names = []) {
   return text.length > RENDER_CAP ? text.slice(0, KEEP) + text.slice(-KEEP) : text;
 }
 
-const SCHEMA = JSON.stringify({
+export const JUDGE_SCHEMA = {
   type: 'object',
   properties: { critique: { type: 'string' }, result: { type: 'string', enum: ['pass', 'fail', 'unknown'] } },
   required: ['critique', 'result'],
-});
+  additionalProperties: false,
+};
+const SCHEMA = JSON.stringify(JUDGE_SCHEMA);
+export const JUDGE_MAX_TOKENS = 8000;
+
+// The text a judge reads: the prompt, the category and the transcript (`render` when given, else the rendering of `session`).
+// null when there is no text to judge.
+export function judgeInput({ category, prompt, session, render }) {
+  const transcript = render ?? renderForJudge(session);
+  if (transcript.trim() === '') return null;
+  return `${prompt.body.trimEnd()}\n\nFailure category: ${category}\n\n--- session transcript ---\n${transcript}\n`;
+}
+
+// The Messages API request of one judge call (the batch path): the text of judgeInput, the schema of the CLI path, and
+// effort only when the prompt names one.
+export function judgeParams(prompt, input) {
+  return {
+    model: prompt.model,
+    max_tokens: JUDGE_MAX_TOKENS,
+    output_config: { format: { type: 'json_schema', schema: JUDGE_SCHEMA }, ...(prompt.effort ? { effort: prompt.effort } : {}) },
+    messages: [{ role: 'user', content: input }],
+  };
+}
+
+// The present mapping of a structured answer to a row: pass or fail with its critique; `unknown` and anything else that
+// is not a valid object are undecided.
+export function judgment(value) {
+  if (value !== null && typeof value === 'object' && typeof value.critique === 'string') {
+    if (value.result === 'pass' || value.result === 'fail') return { result: value.result, reason: value.critique };
+    if (value.result === 'unknown') return { result: 'undecided', reason: 'unknown' };
+  }
+  return { result: 'undecided', reason: 'no valid structured output' };
+}
 
 // The default spawn: runs bin with args, `input` on stdin, resolves { code, stdout, stderr } (never rejects on a non-zero exit).
 // After timeoutMs the child is killed and the result carries timedOut: true. With `detached` the child leads its own
@@ -137,26 +169,40 @@ function parseResult(stdout) {
   return v !== null && typeof v === 'object' && !Array.isArray(v) ? v : null;
 }
 
-// One judge call. { result: "pass"|"fail"|"undecided", reason? } | { limit: true } | { error: string }.
+// The four token counts of a result's `usage`; a count that is missing, or no usage, is 0.
+export function tokenCounts(usage) {
+  const n = (v) => (Number.isInteger(v) ? v : 0);
+  return {
+    input: n(usage?.input_tokens), cacheWrite: n(usage?.cache_creation_input_tokens),
+    cacheRead: n(usage?.cache_read_input_tokens), output: n(usage?.output_tokens),
+  };
+}
+
+// What a call used and what it cost; `usd` is null when the result states no dollars.
+export function callCost(result) {
+  return { usage: tokenCounts(result?.usage), usd: typeof result?.total_cost_usd === 'number' ? result.total_cost_usd : null };
+}
+
+// The child environment of a one-shot call: no prompt cache is written for a prompt that is sent once. Without `env`
+// the child inherits the process environment, as a spawn with none does.
+export function uncachedEnv(env) {
+  return { ...(env ?? process.env), DISABLE_PROMPT_CACHING: '1' };
+}
+
+// One judge call. { result: "pass"|"fail"|"undecided", reason?, usage, usd } | { limit: true } | { error: string }.
 // `session` is the transcript file; `render`, when given, is the text to judge in its place (the caller's kept render).
 // `spawn(bin, args, { input, env, cwd })` resolves { code, stdout, stderr }; stdout alone is parsed.
 export async function judgeSession({ category, prompt, session, render, spawn = spawnCapture, env, cwd, bin = 'claude' }) {
-  const transcript = render ?? renderForJudge(session);
   // An unreadable or empty transcript is not a session without a failure: judging it would record a verdict for good.
-  if (transcript.trim() === '') return { error: 'the transcript is unreadable or empty' };
-  const input = `${prompt.body.trimEnd()}\n\nFailure category: ${category}\n\n--- session transcript ---\n${transcript}\n`;
+  const input = judgeInput({ category, prompt, session, render });
+  if (input === null) return { error: 'the transcript is unreadable or empty' };
   const args = ['-p', '--no-session-persistence', '--model', prompt.model, '--output-format', 'json', '--json-schema', SCHEMA,
     '--setting-sources', 'project', '--strict-mcp-config', '--tools', '', ...(prompt.effort ? ['--effort', prompt.effort] : [])];
   let out;
-  try { out = await spawn(bin, args, { input, env, cwd }); } catch { return { error: 'the judge could not be started' }; }
+  try { out = await spawn(bin, args, { input, env: uncachedEnv(env), cwd }); } catch { return { error: 'the judge could not be started' }; }
   const result = parseResult(String(out?.stdout ?? ''));
   if (result === null) return { error: out?.spawnError ? 'the judge could not be started' : 'unparseable output' };
   if (isLimit(result)) return { limit: true };
   if (result.is_error === true) return { error: String(result.result ?? '').slice(0, ERROR_CHARS) };
-  const so = result.structured_output;
-  if (so !== null && typeof so === 'object' && typeof so.critique === 'string') {
-    if (so.result === 'pass' || so.result === 'fail') return { result: so.result, reason: so.critique };
-    if (so.result === 'unknown') return { result: 'undecided', reason: 'unknown' };
-  }
-  return { result: 'undecided', reason: 'no valid structured output' };
+  return { ...judgment(result.structured_output), ...callCost(result) };
 }

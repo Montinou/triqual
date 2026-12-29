@@ -4,8 +4,10 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, wri
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { main } from '../cli/eval-review.mjs';
-import { LIMIT_NOTE, PAID_NOTE } from '../cli/lib/eval-auth.mjs';
+import { LIMIT_NOTE } from '../cli/lib/eval-auth.mjs';
 
+const REFUSED = '--paid is not available here: the cost of a call through the CLI cannot be capped';
+const NEVER = 'every credential entry is paid, and a paid entry is never used here';
 const tmp = () => mkdtempSync(join(tmpdir(), 'cm-evprop-'));
 const mode = (f) => statSync(f).mode & 0o777;
 const lines = (f) => readFileSync(f, 'utf8').split('\n').filter((l) => l !== '');
@@ -148,25 +150,34 @@ test('--accept prints the accepted line before the last line and writes both fil
   } finally { rmSync(f.base, { recursive: true, force: true }); }
 });
 
-test('a paid chain entry is used only with --paid: the limit note goes to stderr and the exit is 1', async () => {
+test('a paid chain entry is never tried: the limit note goes to stderr and the exit is 1', async () => {
   const f = fixture();
   try {
-    const limit = () => ({ is_error: true, result: 'You have hit your usage limit' });
-    const r = await run(f, ['propose'], stub(limit));
+    const s = stub(() => ({ is_error: true, result: 'You have hit your usage limit' }));
+    const r = await run(f, ['propose'], s);
     assert.equal(r.code, 1);
     assert.equal(lastLine(r.out), 'proposed 0: none; errors 0; left 2; empty 0; gone 0');
     assert.ok(r.err.includes(LIMIT_NOTE), r.err);
-    // without --paid the paid entry was never tried; with it the second entry answers
-    let n = 0;
-    const second = stub(() => (n++ === 0 ? limit() : { structured_output: answer() }));
-    const p = await run(f, ['propose', '--paid'], second);
-    assert.equal(p.code, 0, p.err);
-    assert.equal(lastLine(p.out), 'proposed 2: api 2; errors 0; left 0; empty 0; gone 0');
-    assert.equal(second.calls[1].env.ANTHROPIC_API_KEY, 'api-tok');
+    assert.equal(s.calls.length, 1);
+    assert.equal(s.calls[0].env.ANTHROPIC_API_KEY, undefined);
   } finally { rmSync(f.base, { recursive: true, force: true }); }
 });
 
-test('a chain of paid entries only, without --paid, says so, makes no call and exits 1', async () => {
+test('propose --paid exits 2 with the refusal and makes no call', async () => {
+  const f = fixture();
+  try {
+    const s = stub();
+    for (const argv of [['propose', '--paid'], ['propose', '--accept', '--paid']]) {
+      const r = await run(f, argv, s);
+      assert.equal(r.code, 2, argv.join(' '));
+      assert.ok(r.err.includes(REFUSED), r.err);
+    }
+    assert.equal(s.calls.length, 0);
+    assert.ok(!existsSync(join(f.evals, 'review', 'reference.jsonl')));
+  } finally { rmSync(f.base, { recursive: true, force: true }); }
+});
+
+test('a chain of paid entries only says so without naming --paid, makes no call and exits 1', async () => {
   const f = fixture();
   try {
     writeFileSync(f.env.TRIQUAL_EVAL_AUTH_FILE, JSON.stringify({ chain: [{ name: 'api', env: { ANTHROPIC_API_KEY: 'api-tok' }, paid: true }] }));
@@ -175,7 +186,8 @@ test('a chain of paid entries only, without --paid, says so, makes no call and e
     assert.equal(r.code, 1);
     assert.equal(s.calls.length, 0);
     assert.equal(lastLine(r.out), 'proposed 0: none; errors 0; left 2; empty 0; gone 0');
-    assert.equal(r.err.split(PAID_NOTE).length - 1, 1, r.err);
+    assert.equal(r.err.split(NEVER).length - 1, 1, r.err);
+    assert.ok(!r.err.includes('pass --paid'), r.err);
     assert.ok(!r.err.includes(LIMIT_NOTE), r.err);
   } finally { rmSync(f.base, { recursive: true, force: true }); }
 });
@@ -202,7 +214,9 @@ test('an unknown flag exits 2, --accept takes no value, and --help lists propose
     assert.equal(calls.length, 0);
     const h = await run(f, ['--help']);
     assert.equal(h.code, 0);
-    assert.match(h.out, /triqual eval review propose \[--accept\] \[--paid\]/);
+    assert.match(h.out, /triqual eval review propose \[--accept\]\n/);
+    assert.doesNotMatch(h.out, /\[--paid\]/);
+    assert.match(h.out, /an entry marked "paid": true is never used here\./);
     const hp = await run(f, ['propose', '--help']);
     assert.equal(hp.code, 0);
     assert.match(hp.out, /propose/);

@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { LIMIT_NOTE, PAID_NOTE } from '../cli/lib/eval-auth.mjs';
 import { priceUsage } from '../cli/lib/eval-slices-budget.mjs';
+import { upperBoundUsd } from '../cli/lib/eval-spend.mjs';
 import { readJsonl } from '../cli/lib/eval-store.mjs';
 import { main, SUMMARY } from '../cli/eval-slices-run.mjs';
 
@@ -53,7 +54,7 @@ function transcript(dir, agentId, { cwd = '/w' } = {}) {
 }
 
 // A temp evals dir with a template, two cases (test-write, claim-done), an arms file and a chain of one key and one OAuth entry.
-function setup({ chain, arms = ARMS } = {}) {
+function setup({ chain, arms = ARMS, cap = 1000 } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'slices-run-'));
   const evals = join(root, 'evals');
   const slices = join(evals, 'slices');
@@ -66,7 +67,8 @@ function setup({ chain, arms = ARMS } = {}) {
   writeFileSync(armsFile, JSON.stringify(arms));
   const authFile = join(root, 'auth.json');
   writeFileSync(authFile, JSON.stringify({
-    chain: chain ?? [{ name: 'key', env: { ANTHROPIC_API_KEY: KEY }, paid: true }, { name: 'oauth', env: { CLAUDE_CODE_OAUTH_TOKEN: OAUTH } }],
+    ...(cap === null ? {} : { paidWeeklyCapUsd: cap }),
+    chain: chain ?? [{ name: 'key', env: { ANTHROPIC_API_KEY: KEY }, paid: true, sessions: true }, { name: 'oauth', env: { CLAUDE_CODE_OAUTH_TOKEN: OAUTH } }],
   }));
   const env = { TRIQUAL_EVALS_DIR: evals, TRIQUAL_EVAL_AUTH_FILE: authFile, HOME: root };
   const addCase = (agentId, kind, over = {}) => {
@@ -95,7 +97,7 @@ function setup({ chain, arms = ARMS } = {}) {
     return { code, out, err, calls, lastLine: out.trim().split('\n').at(-1) };
   }
   const base = ['--role', ROLE, '--arms', armsFile, '--k', '1', '--paid'];
-  return { root, evals, slices, env, results, run, base, addCase, trDir, armsFile };
+  return { root, evals, slices, env, results, run, base, addCase, trDir, armsFile, authFile };
 }
 
 test('SUMMARY is a one-line description', () => {
@@ -293,7 +295,7 @@ test('every call answered with a usage limit: exit 1, no row written', async () 
 });
 
 test('a limit moves to the next chain entry at once', async () => {
-  const s = setup({ chain: [{ name: 'key-a', env: { ANTHROPIC_API_KEY: KEY }, paid: true }, { name: 'key-b', env: { ANTHROPIC_API_KEY: KEY_B }, paid: true }] });
+  const s = setup({ chain: [{ name: 'key-a', env: { ANTHROPIC_API_KEY: KEY }, paid: true, sessions: true }, { name: 'key-b', env: { ANTHROPIC_API_KEY: KEY_B }, paid: true, sessions: true }] });
   const r = await s.run(s.base, { fetch: (url, init) => (init.headers['x-api-key'] === KEY ? limited() : ok()) });
   assert.equal(r.code, 0, r.err);
   const first = r.calls.filter((c) => c.headers['x-api-key'] === KEY).length;
@@ -379,4 +381,146 @@ test('usage errors exit 2', async () => {
     assert.equal(r.code, 2, `${argv.join(' ')}: ${r.err}`);
     assert.equal(r.calls.length, 0);
   }
+});
+
+const PERSON = 'Zelmira Quintanar';
+const SAMPLE_LINE = 'SAMPLE_TOKEN_PLACEHOLDER=placeholder-value-0000000000';
+const SAMPLE_VALUE = 'placeholder-value-0000000000';
+// Both units of every slice at one model, so every request has about the same upper bound.
+const ONE_MODEL = { control: { model: 'claude-sonnet-4-6', effort: 'high' }, fast: { model: 'claude-sonnet-4-6', effort: 'low' } };
+const ledger = (s) => readJsonl(join(s.root, 'eval-spend.jsonl')).rows;
+const ofKind = (s, kind) => ledger(s).filter((r) => r.kind === kind);
+const listNames = (s) => {
+  mkdirSync(join(s.evals, 'review'), { recursive: true });
+  writeFileSync(join(s.evals, 'review', 'names.txt'), `${PERSON}\n`);
+};
+
+// The case set replaced by one slice whose prefix is a message, a tool call and its result.
+function onlyCase(s, { cwd = '/w', text, input, result }) {
+  rmCase(s, 'aaa1-test-write');
+  rmCase(s, 'bbb2-claim-done');
+  const file = join(s.trDir, 'agent-ccc3.jsonl');
+  const rec = (type, content) => JSON.stringify({ cwd, version: V, timestamp: '2026-11-20T10:00:00Z', type, message: { role: type, content } });
+  writeFileSync(file, [
+    rec('user', text),
+    rec('assistant', [{ type: 'tool_use', id: 'tu9', name: 'Write', input }]),
+    rec('user', [{ type: 'tool_result', tool_use_id: 'tu9', content: result }]),
+    rec('assistant', [{ type: 'text', text: 'decision' }]),
+  ].join('\n') + '\n');
+  s.addCase('ccc3', 'test-write', { transcript: file });
+}
+
+test('with no spend cap nothing is requested and the auth file is named', async () => {
+  const s = setup({ cap: null });
+  const r = await s.run(s.base);
+  assert.equal(r.code, 1);
+  assert.equal(r.calls.length, 0);
+  assert.ok(r.err.includes(`no spend cap: set "paidWeeklyCapUsd" in ${s.authFile}`), r.err);
+  assert.ok(!existsSync(s.results));
+});
+
+test('with no paid entry cleared for session text nothing is requested', async () => {
+  const s = setup({ chain: [{ name: 'key', env: { ANTHROPIC_API_KEY: KEY }, paid: true }, { name: 'oauth', env: { CLAUDE_CODE_OAUTH_TOKEN: OAUTH } }] });
+  const r = await s.run(s.base);
+  assert.equal(r.code, 1);
+  assert.equal(r.calls.length, 0);
+  assert.ok(r.err.includes(`no paid entry is cleared for session text: set "sessions": true on it in ${s.authFile} once the destination is approved`), r.err);
+});
+
+test('a cap that fits one call makes one request, leaves the other units and exits 1', async () => {
+  const s = setup({ arms: ONE_MODEL, cap: 0.3 });
+  const r = await s.run(s.base);
+  assert.equal(r.code, 1);
+  assert.equal(r.calls.length, 1);
+  assert.equal(readJsonl(s.results).rows.length, 1);
+  assert.match(r.lastLine, /units 6, done 1, recorded 0, errors 0/);
+  assert.match(r.err, /spend cap reached: [\d.]+ of 0\.3 USD this week/);
+});
+
+test('each request reserves its upper bound and settles the price of the reply usage', async () => {
+  const s = setup({ arms: ONE_MODEL });
+  const r = await s.run(s.base);
+  assert.equal(r.code, 0, r.err);
+  const reserves = ofKind(s, 'reserve');
+  const settles = ofKind(s, 'settle');
+  assert.equal(reserves.length, 6);
+  assert.equal(settles.length, 6);
+  for (const row of ledger(s)) assert.deepEqual([row.command, row.entry], ['slices run', 'key']);
+  assert.deepEqual(settles.map((x) => x.ref).sort(), reserves.map((x) => x.ref).sort());
+  for (const row of settles) assert.equal(row.usd, priceUsage(USAGE, 'claude-sonnet-4-6'));
+  const bounds = r.calls.map((c) => upperBoundUsd({ bytes: Buffer.byteLength(JSON.stringify(c.body)), model: c.body.model, maxOutput: c.body.max_tokens, cached: true }));
+  assert.deepEqual(reserves.map((x) => x.usd).sort(), bounds.sort());
+});
+
+test('a 400 and a limit settle at 0; a network error and a reply without usage keep their reserve', async () => {
+  const bad = () => ({ status: 400, headers: { get: () => null }, text: async () => JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: 'bad' } }) });
+  const down = () => { throw new Error('offline'); };
+  for (const [fetch, settled] of [[bad, 6], [down, 0], [() => ok({ usage: undefined }), 0]]) {
+    const s = setup({ arms: ONE_MODEL });
+    await s.run(s.base, { fetch });
+    assert.equal(ofKind(s, 'reserve').length, 6);
+    assert.equal(ofKind(s, 'settle').length, settled);
+    for (const row of ofKind(s, 'settle')) assert.equal(row.usd, 0);
+  }
+  const s = setup({ arms: ONE_MODEL });
+  await s.run(s.base, { fetch: limited });
+  assert.equal(ofKind(s, 'settle').length, ofKind(s, 'reserve').length);
+  assert.ok(ofKind(s, 'settle').length > 0);
+  for (const row of ofKind(s, 'settle')) assert.equal(row.usd, 0);
+});
+
+test('a credential and a listed name are sent from no message, tool input, tool result or working directory', async () => {
+  const s = setup();
+  const dirty = `${SAMPLE_LINE} by ${PERSON}`;
+  onlyCase(s, { cwd: `/w/${PERSON}`, text: dirty, input: { file_path: '/w/a.mjs', notes: { list: [`intro\n${dirty}`] } }, result: dirty });
+  listNames(s);
+  const r = await s.run(s.base);
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.calls.length, 3);
+  for (const c of r.calls) {
+    const sent = JSON.stringify(c.body);
+    for (const word of [SAMPLE_VALUE, 'Zelmira', 'Quintanar']) assert.ok(!sent.includes(word), `${word} was sent`);
+    assert.ok(sent.includes('Working directory: /w/'));
+    assert.ok(sent.includes('[redacted]'));
+    assert.equal(c.body.messages[1].content[0].id, 'tu9');
+    assert.equal(c.body.messages[2].content[0].tool_use_id, 'tu9');
+  }
+});
+
+test('a credential named by the key of a tool input, and a listed name used as a key, are not sent', async () => {
+  const fields = { SAMPLE_TOKEN_PLACEHOLDER: SAMPLE_VALUE, [PERSON]: 'yes' };
+  for (const input of [fields, { env: fields }]) {
+    const s = setup();
+    onlyCase(s, { text: 'go', input, result: 'done' });
+    listNames(s);
+    const r = await s.run(s.base);
+    assert.equal(r.code, 0, r.err);
+    assert.equal(r.calls.length, 3);
+    for (const c of r.calls) {
+      const sent = JSON.stringify(c.body);
+      for (const word of [SAMPLE_VALUE, 'Zelmira', 'Quintanar']) assert.ok(!sent.includes(word), `${word} was sent`);
+      assert.ok(sent.includes('"SAMPLE_TOKEN_PLACEHOLDER":"[redacted]"'), sent);
+    }
+  }
+});
+
+test('a word of a listed name alone in a tool result is not sent', async () => {
+  const s = setup();
+  onlyCase(s, { text: `ask ${PERSON}`, input: { file_path: '/w/a.mjs' }, result: 'Zelmira said yes' });
+  listNames(s);
+  const r = await s.run(s.base);
+  assert.equal(r.code, 0, r.err);
+  for (const c of r.calls) {
+    const sent = JSON.stringify(c.body);
+    assert.ok(!sent.includes('Zelmira') && !sent.includes('Quintanar'), sent);
+  }
+});
+
+test('a names list that cannot be read exits 1 with no request', async () => {
+  const s = setup();
+  mkdirSync(join(s.evals, 'review', 'names.txt'), { recursive: true });
+  const r = await s.run(s.base);
+  assert.equal(r.code, 1);
+  assert.equal(r.calls.length, 0);
+  assert.match(r.err, /the names list is unreadable/);
 });

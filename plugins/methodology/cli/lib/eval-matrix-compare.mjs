@@ -66,19 +66,25 @@ export function compare({ rows, before, after, runs }) {
     paired.push({ id, bs: matched(b), as: matched(a) });
   }
   if (short > 0) warnings.push(`${short} case(s) lacked some wanted run on a side: a case is compared only on the runs both sides have for it`);
+  if (new Set(paired.flatMap(({ bs, as }) => [...bs, ...as]).map((r) => r.cleaned === true)).size > 1) {
+    warnings.push('some compared rows were made on a cleaned clone and some not');
+  }
 
   const diff = [];
   const costDiff = [];
   const onlyBefore = [];
   const onlyAfter = [];
   let costOff = false;
+  let budgetStop = false;
   for (const { id, bs, as } of paired) {
+    if ([...bs, ...as].some((r) => r.outcome === 'budget')) budgetStop = true;
     diff.push(as.filter(passed).length / as.length - bs.filter(passed).length / bs.length);
     if (bs.some(passed) && !as.some(passed)) onlyBefore.push(id);
     if (as.some(passed) && !bs.some(passed)) onlyAfter.push(id);
     if (![...bs, ...as].every(hasCost)) { costOff = true; continue; }
     costDiff.push(mean(as.map((r) => r.usd)) - mean(bs.map((r) => r.usd)));
   }
+  if (budgetStop) warnings.push("a compared run was stopped at the unit's budget: it counts as not passed");
   if (costOff) warnings.push('a compared run has no cost (a timeout): the cost comparison is off, so the verdict cannot rest on cost');
 
   const ci = bootstrapMean(diff);

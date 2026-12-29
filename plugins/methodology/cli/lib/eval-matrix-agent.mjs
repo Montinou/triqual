@@ -28,8 +28,9 @@ export function methodologyPluginDir(home) {
   return userInstalls(home).methodology?.installPath ?? null;
 }
 
-// The argv of one isolated `claude` run; the caller passes it to spawn with no shell.
-export function claudeArgs({ role, agents, model, effort, pluginDir }) {
+// The argv of one isolated `claude` run; the caller passes it to spawn with no shell. `budgetUsd` (the unit limit of a paid
+// run) and `settings` (a JSON text, the key helper of a paid run) are added only when they are given.
+export function claudeArgs({ role, agents, model, effort, pluginDir, budgetUsd, settings }) {
   return [
     '-p', '--output-format', 'stream-json', '--verbose',
     '--agents', agents,
@@ -41,6 +42,8 @@ export function claudeArgs({ role, agents, model, effort, pluginDir }) {
     '--setting-sources', 'project,local',
     '--no-session-persistence',
     '--plugin-dir', pluginDir,
+    ...(budgetUsd === undefined ? [] : ['--max-budget-usd', String(budgetUsd)]),
+    ...(settings === undefined ? [] : ['--settings', settings]),
   ];
 }
 
@@ -137,5 +140,5 @@ export function subscriptionEntries(chain) {
   });
 }
 
-// Whether an entry would start claude with no token, as childEnv builds its environment.
-export const hasEmptyToken = (chain, home) => chain.some((entry) => !childEnv(entry, {}, { home }).CLAUDE_CODE_OAUTH_TOKEN);
+// Whether an entry would start claude with no value for `name` (the OAuth token by default), as childEnv builds its environment.
+export const hasEmptyToken = (chain, home, name = 'CLAUDE_CODE_OAUTH_TOKEN') => chain.some((entry) => !childEnv(entry, {}, { home })[name]);

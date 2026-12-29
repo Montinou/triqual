@@ -1,10 +1,10 @@
-// `triqual eval skills --experiment <id> [--paid]`: the skill replay of an active skill experiment. Each arm (`{ pluginDir }`)
+// `triqual eval skills --experiment <id>`: the skill replay of an active skill experiment. Each arm (`{ pluginDir }`)
 // runs once as one `claude plugin eval` suite (lib/eval-skills.mjs) and the run is written to
 // <evals>/skill-runs/<id>/<arm>.json as { experiment, arm, at, auth, units: [{ caseId, pass, usd }] }, which the experiments
 // report reads. The suites run through the credential chain (lib/eval-auth.mjs): a suite that hit a usage limit is thrown
 // away (its output directory is removed, no verdict is recorded) and runs again, whole, on the next entry, which stays
 // current for the later arms; after the last entry the command exits 1 with no file for that arm. A chain entry marked paid
-// is used only with --paid. A suite with a run that ended on a non-limit API error (an authentication error) is not scored:
+// is never used here (--paid is refused). A suite with a run that ended on a non-limit API error (an authentication error) is not scored:
 // no file for that arm, exit 1, only the entry name and the count of errored runs are printed. Nothing is published: `claude plugin eval` always runs with --no-publish.
 // Prints arm names, counts and entry names, never case text or a secret. Exit codes: 0 every arm written; 1 a credential or
 // suite problem, every entry limited or paid; 2 usage, an invalid or inactive or non-skill experiment.
@@ -13,7 +13,8 @@ import { chmodSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { AuthError, ChainExhausted, LIMIT_NOTE, PAID_NOTE, authPath, childEnv, loadChain, usableChain, withChain } from './lib/eval-auth.mjs';
+import { AuthError, ChainExhausted, LIMIT_NOTE, authPath, childEnv, loadChain, usableChain, withChain } from './lib/eval-auth.mjs';
+import { NEVER_PAID_NOTE, PAID_REFUSED } from './lib/eval-ask.mjs';
 import { loadExperiments, validateExperiments } from './lib/eval-experiments.mjs';
 import { ensureDir, evalsDir, experimentsPath } from './lib/eval-paths.mjs';
 import { SuiteError, runSuite, suiteErrors, suiteLimited, toUnits } from './lib/eval-skills.mjs';
@@ -25,13 +26,13 @@ const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 const USAGE = [
   'usage:',
-  '  triqual eval skills --experiment <id> [--paid]',
+  '  triqual eval skills --experiment <id>',
   '      Runs `claude plugin eval <pluginDir> --eval-dir evals/cases --ablation none --no-publish --judge-model sonnet` once for each arm of the',
   '      active skill experiment <id> and writes <evals>/skill-runs/<id>/<arm>.json',
   '      { experiment, arm, at, auth, units: [{ caseId, pass, usd }] }. The model credentials come from the chain in',
   '      TRIQUAL_EVAL_AUTH_FILE, else ~/.config/triqual/eval-auth.json (no file: the ambient login). A suite that hit a',
   '      usage limit is discarded and run again, whole, on the next entry; with every entry limited, or a run that ended on an API error, the arm gets no file.',
-  '      A chain entry marked "paid": true in that file is used only with --paid; without it, those entries are left out.',
+  '      A chain entry marked "paid": true in that file is never used here.',
   '      Exit 0 when every arm was written, 1 when a suite or the credentials failed, 2 on a usage error or an experiment',
   '      that is not an active skill experiment.',
   '  triqual eval skills --help',
@@ -75,6 +76,7 @@ export async function main(argv, {
   if (argv.includes('--help') || argv.includes('-h')) { stdout.write(USAGE); return 0; }
   const { opts, error } = parseArgs(argv);
   if (error) return usage(error);
+  if (opts.paid) return usage(PAID_REFUSED);
   if (!opts.experiment) return usage('--experiment is needed');
   if (!ID.test(opts.experiment)) return usage('--experiment is not an experiment id');
 
@@ -97,7 +99,7 @@ export async function main(argv, {
     if (err instanceof AuthError) return fail(err.message);
     throw err;
   }
-  const usable = usableChain(chain, { paid: opts.paid === true });
+  const usable = usableChain(chain);
   const paidOnly = chain.length > 0 && usable.length === 0;
 
   const evals = evalsDir(env, home);
@@ -123,7 +125,7 @@ export async function main(argv, {
         ran = await chainRun.run({ pluginDir: payload.pluginDir });
       } catch (err) {
         if (err instanceof ChainExhausted) {
-          stderr.write(paidOnly ? `triqual eval skills: ${PAID_NOTE}\n` : `triqual eval skills: ${LIMIT_NOTE} (tried: ${err.tried.join(', ')})\n`);
+          stderr.write(paidOnly ? `triqual eval skills: ${NEVER_PAID_NOTE}\n` : `triqual eval skills: ${LIMIT_NOTE} (tried: ${err.tried.join(', ')})\n`);
         } else if (err instanceof AuthError || err instanceof SuiteError) {
           stderr.write(`triqual eval skills: arm ${arm}: ${err.message}\n`);
         } else {

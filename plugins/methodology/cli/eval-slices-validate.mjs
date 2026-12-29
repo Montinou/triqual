@@ -6,7 +6,10 @@
 // counts, and the command prints the one line
 //   judge <hash 12> <model>: TPR <x> [<l>, <u>], TNR <y> [<l>, <u>]; positives <p>, negatives <n>, undecided <u>: usable
 // or `: unusable (<reason>)` (a rate of an empty class prints n/a). A gold pair with no result rows, no case or an unreadable
-// transcript is not judged and counts as undecided. Judge calls need --paid and an entry of the chain with an API key or token. A
+// transcript is not judged and counts as undecided. Judge calls need --paid and an entry of the chain with an API key or token. The
+// tail and both turns are cleaned before they are sent (credentials, personal data and the names of <evals>/review/names.txt; an
+// unreadable list exits 1); a paid entry must be cleared for session text ("sessions": true) and every call reserves its upper bound
+// under the weekly cap of the eval-auth file, in eval-spend.jsonl beside it; a refused reserve stops the run and exits 1. A
 // judge reply that is not the expected JSON, a failed call or a usage limit writes no row for that pair and the command exits 1
 // (a limit stops the run; the line is still printed from what is known). Prints counts, the hash, the model and rates only: never
 // transcript text, judge output or a secret. --budget <usd> caps the judge spend of the run (the sum of the usd of the judge outcomes,
@@ -14,22 +17,24 @@
 // stopped that way is partial, prints `unusable (budget reached)` whatever the counts say, and exits 1. Without --budget there is no cap.
 // Exit codes: 0 computed (usable or not, or --help); 1 a judge error, a limit, no gold file or rows, no usable credential entry,
 // a missing --paid or a failed write; 2 usage (also an unreadable judge prompt or a judge model without a price).
-// Files: <evals>/slices/{cases,results.jsonl,gold.jsonl (read only),verdicts.jsonl}, evals/slices/judge.md (deps.judgeFile
-// overrides it), the eval-auth file. node: built-ins and the eval libraries only. main() is exported for tests and runs only when
-// this file is the entry point.
+// Files: <evals>/slices/{cases,results.jsonl,gold.jsonl (read only),verdicts.jsonl}, <evals>/review/names.txt, evals/slices/judge.md
+// (deps.judgeFile overrides it), the eval-auth file and its spend ledger. node: built-ins and the eval libraries only. main() is
+// exported for tests and runs only when this file is the entry point.
 import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { apiChain } from './lib/eval-api.mjs';
 import { appendPrivate } from './lib/eval-ask.mjs';
-import { LIMIT_NOTE, PAID_NOTE, authPath, loadChain, usableChain } from './lib/eval-auth.mjs';
+import { LIMIT_NOTE, PAID_NOTE, authPath, clearanceNote, loadChain, spendNote, usableChain } from './lib/eval-auth.mjs';
+import { evalsDir } from './lib/eval-paths.mjs';
 import { priceUsage } from './lib/eval-slices-budget.mjs';
 import { readCases, tailOf, uniqueResults } from './lib/eval-slices-cases.mjs';
 import { validateJudge } from './lib/eval-slices-gold.mjs';
 import { loadSliceJudge, judgePair } from './lib/eval-slices-judge.mjs';
 import { pairsOf } from './lib/eval-slices-pairs.mjs';
 import { slicesPaths } from './lib/eval-slices-paths.mjs';
-import { clip, finite, judgeCaller, verdictRow } from './lib/eval-slices-verdicts.mjs';
+import { messageCleaner } from './lib/eval-slices-request.mjs';
+import { cleanTurn, clip, finite, judgeCaller, verdictRow } from './lib/eval-slices-verdicts.mjs';
 import { readJsonl } from './lib/eval-store.mjs';
 
 export const SUMMARY = 'judge the gold pairs under the current prompt and report TPR/TNR usability (slices validate)';
@@ -97,25 +102,31 @@ export async function main(argv, deps = {}) {
   let budgetStopped = false;
   if (toJudge.length > 0) {
     if (!opts.paid) { fail(PAID_NOTE); return 1; }
+    const authFile = authPath(env, home);
     let chain;
-    try { chain = loadChain(authPath(env, home)); } catch (err) { fail(err?.name === 'AuthError' ? err.message : 'eval-auth file: unreadable'); return 1; }
+    try { chain = loadChain(authFile); } catch (err) { fail(err?.name === 'AuthError' ? err.message : 'eval-auth file: unreadable'); return 1; }
     const { usable, skippedOauth } = apiChain(usableChain(chain, { paid: true }));
     if (skippedOauth > 0) say(`skipped oauth ${skippedOauth}`);
-    if (usable.length === 0) { fail(`no usable credential entry (skipped oauth ${skippedOauth})`); return 1; }
+    if (usable.length === 0) { fail(clearanceNote(chain, authFile) ?? `no usable credential entry (skipped oauth ${skippedOauth})`); return 1; }
+    let clean;
+    try { clean = messageCleaner(evalsDir(env, home)); } catch { fail('the names list is unreadable'); return 1; }
 
-    const call = judgeCaller({ usable, judge, fetch, home, sleep });
+    const call = judgeCaller({ usable, judge, fetch, home, sleep, clean, spend: { authFile, command: 'slices validate', now } });
 
     const reasons = new Set();
     let errors = 0;
     let limited = false;
+    let refused = null;
     let spent = 0;
     try {
       for (const [i, pair] of toJudge.entries()) {
         if (opts.budget !== null && spent >= opts.budget) { budgetStopped = true; break; }
-        const tail = tailOf(caseById.get(pair.sliceId));
+        const tail = tailOf(caseById.get(pair.sliceId), clean);
         if (tail === null) { errors += 1; reasons.add('transcript unreadable'); continue; }
-        const outcome = await judgePair({ judge, tail, a: pair.a.action, b: pair.b.action, swapFirst: i % 2 === 1, call });
+        const [a, b] = [cleanTurn(pair.a.action, clean), cleanTurn(pair.b.action, clean)];
+        const outcome = await judgePair({ judge, tail, a, b, swapFirst: i % 2 === 1, call });
         spent += finite(outcome.usd);
+        if (outcome.spend) { refused = outcome.spend; break; }
         if (outcome.limit) { limited = true; break; }
         if (outcome.error !== undefined) { errors += 1; reasons.add(clip(String(outcome.error))); continue; }
         appendPrivate(paths.verdicts, verdictRow(pair, {
@@ -129,8 +140,9 @@ export async function main(argv, deps = {}) {
     }
     if (reasons.size > 0) fail(`judge errors: ${[...reasons].slice(0, 3).join('; ')}`);
     if (limited) fail(LIMIT_NOTE);
+    if (refused) fail(spendNote(refused, authFile));
     if (budgetStopped) fail(`the budget of ${opts.budget} USD was reached`);
-    failed = errors > 0 || limited || budgetStopped;
+    failed = errors > 0 || limited || refused !== null || budgetStopped;
   }
 
   const r = validateJudge({ gold, verdicts: verdictRows(), promptHash: judge.hash });

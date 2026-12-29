@@ -8,7 +8,7 @@ import { ensureDir } from './eval-paths.mjs';
 import { readJsonl } from './eval-store.mjs';
 import { withStoreLock } from './role-eval.mjs';
 
-export const OUTCOMES = ['pass', 'tests-failed', 'no-change', 'timeout', 'refusal'];
+export const OUTCOMES = ['pass', 'tests-failed', 'no-change', 'timeout', 'refusal', 'budget'];
 export const ERROR_CLASSES = ['setup', 'serving', 'model-mismatch', 'output-limit'];
 
 const sha256 = (text) => createHash('sha256').update(text).digest('hex');

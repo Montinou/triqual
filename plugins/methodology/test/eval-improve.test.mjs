@@ -13,7 +13,7 @@ const tmp = () => mkdtempSync(join(tmpdir(), 'cm-improve-'));
 const mode = (f) => statSync(f).mode & 0o777;
 const turn = (role, text, at) => JSON.stringify({ type: role, timestamp: at, cwd: '/home/x/proj', entrypoint: 'cli', message: { role, content: text } });
 const MODEL = 'claude-haiku-5-5';
-const KEYS = ['added', 'at', 'empty', 'errors', 'failed', 'gone', 'judged', 'kept', 'limits', 'paidOnly', 'pluginVersion', 'proposed', 'rates', 'refereed', 'revise', 'scores'];
+const KEYS = ['added', 'at', 'cost', 'empty', 'errors', 'failed', 'gone', 'judged', 'kept', 'limits', 'paidOnly', 'pluginVersion', 'proposed', 'rates', 'refereed', 'revise', 'scores'];
 
 const TAXONOMY = {
   judgeExclude: [],
@@ -99,7 +99,7 @@ const reports = (f) => {
 };
 const reportOf = (f) => JSON.parse(readFileSync(join(f.evals, 'rounds', reports(f).at(-1)), 'utf8'));
 
-test('a first run writes one report with the sixteen keys, mode 0600, and exits 0; a second run over an older unsampled session makes no call', async () => {
+test('a first run writes one report with the seventeen keys, mode 0600, and exits 0; a second run over an older unsampled session makes no call', async () => {
   const f = fixture();
   const s = stub();
   const r = await run(f, [], s.spawn);
@@ -180,22 +180,63 @@ test('a stub that returns a limit on every call gives exit 3, limits true, and a
   assert.equal(rep.proposed, 0);
 });
 
-test('without --paid no call carries the paid entry variable; with --paid the paid entry is used', async () => {
-  const limitedSub = (env) => env.CLAUDE_CODE_OAUTH_TOKEN === 'pro-tok';
+test('no call carries the paid entry variable', async () => {
   const f = fixture();
-  const s = stub({ limited: limitedSub });
+  const s = stub({ limited: (env) => env.CLAUDE_CODE_OAUTH_TOKEN === 'pro-tok' });
   const r = await run(f, [], s.spawn);
   assert.equal(r.code, 3, r.err);
   assert.ok(s.calls.length > 0);
   assert.ok(s.calls.every((c) => c.env.ANTHROPIC_API_KEY === undefined));
   assert.equal(reportOf(f).limits, true);
+});
 
-  const g = fixture();
-  const p = stub({ limited: limitedSub });
-  const paid = await run(g, ['--paid'], p.spawn);
-  assert.equal(paid.code, 0, paid.err);
-  assert.ok(p.calls.some((c) => c.env.ANTHROPIC_API_KEY === 'api-tok'));
-  assert.equal(reportOf(g).judged, 3);
+test('--paid goes to the judge and referee steps and not to review propose; a judge that returns 1 is named in failed', async () => {
+  const f = fixture();
+  const seen = { review: [], judge: [], referee: [] };
+  const commands = {
+    review: async (argv) => { seen.review.push(argv); return 0; },
+    judge: async (argv) => { seen.judge.push(argv); return 1; },
+    referee: async (argv) => { seen.referee.push(argv); return 0; },
+  };
+  const r = await run(f, ['--paid'], stub().spawn, { commands });
+  assert.equal(r.code, 3, r.err);
+  assert.equal(seen.judge.length, 1);
+  assert.ok(seen.judge[0].includes('--paid'), seen.judge[0].join(' '));
+  assert.equal(seen.referee.length, 1);
+  assert.deepEqual(seen.referee[0], ['--paid']);
+  const propose = seen.review.find((a) => a[0] === 'propose');
+  assert.ok(propose && !propose.includes('--paid'), String(propose));
+  assert.ok(reportOf(f).failed.includes('judge stalls'), reportOf(f).failed.join());
+  assert.ok(r.out.includes('steps that returned non-zero: judge stalls'), r.out);
+});
+
+test('--paid writes to stderr what each failed judge and referee step wrote there, each line after the step\'s name', async () => {
+  const step = (code, note) => async (argv, { stderr }) => { stderr.write(note); return code; };
+  const commands = (refereeCode) => ({
+    review: step(1, 'a proposal note\n'),
+    judge: step(1, 'first note\n\nsecond note\n'),
+    referee: step(refereeCode, 'a referee note\n'),
+  });
+  const judgeLines = 'judge stalls: first note\njudge stalls: second note\n';
+  const f = fixture();
+  const r = await run(f, ['--paid'], stub().spawn, { commands: commands(1) });
+  assert.equal(r.err, `${judgeLines}referee: a referee note\n`);
+  assert.ok(!r.out.includes(' note'), r.out);
+  assert.deepEqual(Object.keys(reportOf(f)).sort(), KEYS);
+  const passed = await run(fixture(), ['--paid'], stub().spawn, { commands: commands(0) });
+  assert.equal(passed.err, judgeLines, 'a step that returns 0 adds nothing');
+  const unpaid = await run(fixture(), [], stub().spawn, { commands: commands(1) });
+  assert.equal(unpaid.err, '');
+});
+
+test('the summary does not say pass --paid when only the proposal step met a chain of paid entries', async () => {
+  const f = fixture({ chain: [{ name: 'only-paid', env: { ANTHROPIC_API_KEY: 'api-tok' }, paid: true }] });
+  writeFileSync(join(f.evals, 'taxonomy.json'), JSON.stringify({ ...TAXONOMY, categories: TAXONOMY.categories.filter((c) => c.check === 'code') }));
+  const r = await run(f, [], stub().spawn);
+  assert.equal(r.code, 3, r.err);
+  assert.equal(reportOf(f).paidOnly, true);
+  assert.ok(!r.out.includes(PAID_NOTE), r.out);
+  assert.ok(!r.out.includes('pass --paid'), r.out);
 });
 
 test('a chain of paid entries only, without --paid: no call, limits false, the note in the summary, exit 3', async () => {
@@ -210,6 +251,72 @@ test('a chain of paid entries only, without --paid: no call, limits false, the n
   assert.equal(rep.paidOnly, true);
   assert.ok(rep.failed.includes('review propose'), rep.failed.join());
   assert.ok(r.out.includes(`steps that returned non-zero: ${rep.failed.join(', ')}`), r.out);
+});
+
+test('paidOnly is true when only the proposal step meets the chain of paid entries (no judge category)', async () => {
+  const f = fixture({ chain: [{ name: 'only-paid', env: { ANTHROPIC_API_KEY: 'api-tok' }, paid: true }] });
+  writeFileSync(join(f.evals, 'taxonomy.json'), JSON.stringify({ ...TAXONOMY, categories: TAXONOMY.categories.filter((c) => c.check === 'code') }));
+  const s = stub();
+  const r = await run(f, [], s.spawn);
+  assert.equal(r.code, 3, r.err);
+  assert.equal(s.calls.length, 0);
+  assert.equal(reportOf(f).paidOnly, true);
+});
+
+// ---- the round's cost ----
+
+const sumRows = (rows) => {
+  const groups = new Map();
+  for (const r of rows) {
+    const key = `${r.model} ${r.auth}`;
+    const g = groups.get(key) ?? { model: r.model, auth: r.auth, calls: 0, input: 0, cacheWrite: 0, cacheRead: 0, output: 0, usd: 0 };
+    g.calls += 1;
+    for (const k of ['input', 'cacheWrite', 'cacheRead', 'output']) g[k] += r.usage[k];
+    g.usd += r.usd ?? 0;
+    groups.set(key, g);
+  }
+  return [...groups.keys()].sort().map((k) => groups.get(k));
+};
+
+test("cost sums the calls this round wrote, one entry per model and auth, sorted, a missing price as 0", async () => {
+  // Two entries that are not paid, so the round moves to the second one.
+  const f = fixture({ chain: [{ name: 'pro', env: { CLAUDE_CODE_OAUTH_TOKEN: 'pro-tok' } }, { name: 'api', env: { ANTHROPIC_API_KEY: 'api-tok' }, paid: false }] });
+  writeFileSync(f.referee, '---\nmodel: claude-sonnet-5-5\n---\nRule on the disagreement.\n');
+  const files = ['judgments/stalls.jsonl', 'rulings.jsonl', 'review/reference.jsonl'].map((p) => join(f.evals, ...p.split('/')));
+  mkdirSync(join(f.evals, 'judgments'), { recursive: true });
+  const counts = { input: 1000, cacheWrite: 1000, cacheRead: 1000, output: 1000 };
+  const older = { sessionId: 'zz', category: 'stalls', model: MODEL, auth: 'pro', usage: counts, usd: 100, at: '2026-11-01T00:00:00.000Z' };
+  const uncounted = { sessionId: 'zy', category: 'stalls', model: MODEL, auth: 'pro', at: '2027-01-01T00:00:00.000Z' };
+  for (const file of files) writeFileSync(file, `${JSON.stringify(older)}\n${JSON.stringify(uncounted)}\n`);
+
+  // Each kind of call has its own counts; a ruling carries no price. The clock moves with every call, and the first
+  // entry is limited after the three reference calls, so the judge and the referee answer on the second one.
+  const inner = stub();
+  let onPro = 0;
+  const spawn = async (bin, args, opts) => {
+    clock += 1000;
+    if (opts.env.CLAUDE_CODE_OAUTH_TOKEN === 'pro-tok' && ++onPro > 3) return { code: 0, stdout: JSON.stringify(LIMIT), stderr: '' };
+    const out = await inner.spawn(bin, args, opts);
+    const { kind } = inner.calls.at(-1);
+    const n = { reference: 1, judge: 10, referee: 100 }[kind];
+    const reply = { ...JSON.parse(out.stdout), usage: { input_tokens: n, cache_creation_input_tokens: 2 * n, cache_read_input_tokens: 3 * n, output_tokens: 4 * n } };
+    if (kind !== 'referee') reply.total_cost_usd = n / 4;
+    return { ...out, stdout: JSON.stringify(reply) };
+  };
+  const r = await run(f, [], spawn);
+  assert.equal(r.code, 0, r.err);
+  const written = files.flatMap((file) => readFileSync(file, 'utf8').trim().split('\n').map((l) => JSON.parse(l)))
+    .filter((row) => row.sessionId !== 'zz' && row.sessionId !== 'zy');
+  const rep = reportOf(f);
+  assert.deepEqual(rep.cost, sumRows(written));
+  assert.deepEqual(rep.cost.map((c) => [c.model, c.auth, c.calls, c.usd]), [
+    [MODEL, 'api', 3, 7.5], [MODEL, 'pro', 3, 0.75], ['claude-sonnet-5-5', 'api', 3, 0],
+  ]);
+
+  // A round that makes no call costs nothing: every stored row is older than its start.
+  const again = await run(f, ['--more', '0'], spawn);
+  assert.equal(again.code, 0, again.err);
+  assert.deepEqual(reportOf(f).cost, []);
 });
 
 // ---- the kept renders and the sessions with nothing to judge ----

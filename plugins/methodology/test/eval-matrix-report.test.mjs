@@ -114,7 +114,7 @@ test('one row per role hash, model and effort with every column', () => {
   const r = matrixReport({ rows: threeCaseRows(), errors: [], cases: CASES3, role: 'tdd-implementer' });
   assert.deepEqual(Object.keys(r.rows[0]), [
     'roleHash', 'model', 'effort', 'cases', 'passRate', 'ci', 'allRunsShare', 'medianUsd', 'medianSeconds', 'p90Seconds',
-    'cacheReadShare', 'timeouts', 'refusals', 'errors', 'stops', 'byGoldModel']);
+    'cacheReadShare', 'timeouts', 'budgets', 'refusals', 'errors', 'stops', 'byGoldModel']);
   assert.equal(r.rows.length, 1);
 });
 
@@ -166,6 +166,25 @@ test('errors count the errors.jsonl rows of their combination, timeouts and refu
   assert.equal(x.refusals, 1);
   assert.equal(x.timeouts, 1);
 });
+
+// One case of three runs, the third stopped at the unit's budget.
+const budgetRows = () => [row({ run: 1, usd: 0.1 }), row({ run: 2, usd: 0.2 }), row({ run: 3, outcome: 'budget', usd: 0.9 })];
+
+test('a run stopped at the unit budget is counted in budgets, as not passed, with its cost in the median', () => {
+  const [x] = matrixReport({ rows: budgetRows(), errors: [], cases: cases(['c1', OPUS]), role: 'tdd-implementer' }).rows;
+  assert.equal(x.budgets, 1);
+  assert.equal(x.timeouts, 0);
+  close(x.passRate, 2 / 3);
+  close(x.medianUsd, 0.2);
+});
+
+test('the table has a budgets column between timeouts and refusals', () => withStore(async ({ evals, env }) => {
+  for (const r of budgetRows()) appendResult(evals, r);
+  const { code, out } = await runCli(['--role', 'tdd-implementer'], env);
+  assert.equal(code, 0);
+  assert.match(out, /timeouts\s+budgets\s+refusals\s+errors\s+stops\s+by gold model\n/);
+  assert.match(out, /h2\s+claude-opus-5-6\s+low\s.*%\s+0\s+1\s+0\s+0\s+0\s+unknown 67%\n/);
+}));
 
 test('a result whose modelOk is false is counted as an error, not as a result', () => {
   const rows = [row({ run: 1 }), row({ run: 2, modelOk: false })];
@@ -262,7 +281,7 @@ test('a combination with only errors, or only rows of another model, has a row w
   assert.deepEqual(r.rows.map((x) => `${x.model}/${x.effort}`), [`${OPUS}/low`, `${SONNET}/high`, `${SONNET}/max`]);
   assert.deepEqual(r.rows[2], {
     roleHash: 'h2', model: SONNET, effort: 'max', cases: 0, passRate: null, ci: null, allRunsShare: null, medianUsd: null,
-    medianSeconds: null, p90Seconds: null, cacheReadShare: null, timeouts: 0, refusals: 0, errors: 2, stops: 0, byGoldModel: {},
+    medianSeconds: null, p90Seconds: null, cacheReadShare: null, timeouts: 0, budgets: 0, refusals: 0, errors: 2, stops: 0, byGoldModel: {},
   });
   assert.equal(r.rows[1].errors, 1);
   assert.equal(r.rows[1].passRate, null);
@@ -287,7 +306,7 @@ test('the CLI names the noise floor combination, the errors-only row and how man
   assert.equal(code, 0);
   assert.match(out, /\nnoise floor: 1\.000 \(1\/sqrt\(cases x runs\)\), of claude-sonnet-5-6\/low@h2, the combination with the fewest units\n/);
   assert.match(out, /\nsaturated: c1, c2 \(run by 1 of 2 combinations\)\n/);
-  assert.match(out, /h2\s+claude-sonnet-5-6\s+max\s+0\s+-\s+-\s+-\s+-\s+-\s+-\s+-\s+0\s+0\s+1\s+0\s+-\n/);
+  assert.match(out, /h2\s+claude-sonnet-5-6\s+max\s+0\s+-\s+-\s+-\s+-\s+-\s+-\s+-\s+0\s+0\s+0\s+1\s+0\s+-\n/);
 }));
 
 test('with even coverage the noise floor and saturated lines name no combination', () => withStore(async ({ evals, env }) => {

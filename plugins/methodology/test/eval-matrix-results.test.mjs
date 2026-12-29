@@ -126,7 +126,7 @@ test('transcriptPath is a file under <evals>/matrix and tells units apart', () =
 });
 
 test('OUTCOMES and ERROR_CLASSES hold the contract values', () => {
-  assert.deepEqual(OUTCOMES, ['pass', 'tests-failed', 'no-change', 'timeout', 'refusal']);
+  assert.deepEqual(OUTCOMES, ['pass', 'tests-failed', 'no-change', 'timeout', 'refusal', 'budget']);
   assert.deepEqual(ERROR_CLASSES, ['setup', 'serving', 'model-mismatch', 'output-limit']);
 });
 

@@ -4,7 +4,9 @@ import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { main } from '../cli/eval-judge.mjs';
-import { AuthError, isLimit, loadChain, usableChain, LIMIT_NOTE, PAID_NOTE } from '../cli/lib/eval-auth.mjs';
+import {
+  AuthError, apiKeyEntry, clearanceNote, isLimit, loadChain, usableChain, LIMIT_NOTE, PAID_NOTE,
+} from '../cli/lib/eval-auth.mjs';
 import { readJsonl } from '../cli/lib/eval-store.mjs';
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'cm-evpaid-'));
@@ -17,12 +19,31 @@ const sub = { name: 'sub', env: { CLAUDE_CODE_OAUTH_TOKEN: 'sub-token' }, paid: 
 const paidOne = { name: 'paid-one', env: { ANTHROPIC_API_KEY: 'paid-1' }, paid: true };
 const subTwo = { name: 'sub-two', env: { CLAUDE_CODE_OAUTH_TOKEN: 'sub-tok-2' }, paid: false };
 
-test('usableChain drops the paid entries and keeps the order; paid: true returns every entry', () => {
-  const chain = chainOf(sub, paidOne, subTwo);
+test('usableChain drops the paid entries and keeps the order; paid: true keeps the paid entries cleared for session text', () => {
+  const cleared = { name: 'cleared', env: { ANTHROPIC_API_KEY: 'paid-2' }, paid: true, sessions: true };
+  const chain = chainOf(sub, paidOne, cleared, subTwo);
   assert.deepEqual(usableChain(chain).map((e) => e.name), ['sub', 'sub-two']);
   assert.deepEqual(usableChain(chain, { paid: false }).map((e) => e.name), ['sub', 'sub-two']);
-  assert.deepEqual(usableChain(chain, { paid: true }).map((e) => e.name), ['sub', 'paid-one', 'sub-two']);
+  assert.deepEqual(usableChain(chain, { paid: false, sessions: false }).map((e) => e.name), ['sub', 'sub-two']);
+  assert.deepEqual(usableChain(chain, { paid: true }).map((e) => e.name), ['sub', 'cleared', 'sub-two']);
+  assert.deepEqual(usableChain(chain, { paid: true, sessions: false }).map((e) => e.name), ['sub', 'paid-one', 'cleared', 'sub-two']);
   assert.deepEqual(usableChain([paidOne]), []);
+});
+
+test('clearanceNote: the exact text for a chain whose paid entries are none of them cleared, else null', () => {
+  assert.equal(clearanceNote([sub, paidOne], '/x/eval-auth.json'),
+    'no paid entry is cleared for session text: set "sessions": true on it in /x/eval-auth.json once the destination is approved');
+  assert.equal(clearanceNote([sub, paidOne, { ...paidOne, name: 'cleared', sessions: true }], '/x/eval-auth.json'), null);
+  assert.equal(clearanceNote([sub, { ...subTwo, sessions: true }], '/x/eval-auth.json'), null);
+  assert.equal(clearanceNote([], '/x/eval-auth.json'), null);
+});
+
+test('apiKeyEntry: the first paid entry with an API key and no base URL', () => {
+  const proxied = { name: 'proxied', env: { ANTHROPIC_API_KEY: 'k', ANTHROPIC_BASE_URL: 'https://gateway.example.com' }, paid: true };
+  assert.equal(apiKeyEntry([sub, proxied]), null);
+  assert.equal(apiKeyEntry([sub, { ...paidOne, paid: false }]), null);
+  assert.equal(apiKeyEntry([{ name: 'auth', env: { ANTHROPIC_AUTH_TOKEN: 'k' }, paid: true }]), null);
+  assert.equal(apiKeyEntry([sub, proxied, paidOne, { ...paidOne, name: 'second' }]), paidOne);
 });
 
 function writeChain(doc) {
@@ -41,7 +62,7 @@ test('loadChain: paid is false when the key is absent, true when set, and a non-
 });
 
 test('loadChain: the ambient entry (no file) is not paid', () => {
-  assert.deepEqual(loadChain(join(tmp(), 'missing.json')), [{ name: 'ambient', env: {}, paid: false }]);
+  assert.deepEqual(loadChain(join(tmp(), 'missing.json')), [{ name: 'ambient', env: {}, paid: false, sessions: false }]);
 });
 
 test('isLimit: a bare 429 is not a limit; a 429 with usage_limit_reached or the limit text is', () => {
@@ -121,16 +142,6 @@ test('without --paid a paid entry is never used: the session is left, exit 1', a
   assert.match(r.last, /left 1; empty 0; gone 0$/);
   assert.ok(r.err.includes(LIMIT_NOTE), r.err);
   assert.deepEqual(readJsonl(e.judgments).rows, []);
-});
-
-test('with --paid the session falls through to the paid entry and is judged on it', async () => {
-  const e = fixture({ chain: entries });
-  const s = stub();
-  const r = await run(e, ['--category', 'stalls', '--sessions', e.sessionsFile, '--paid'], s.spawn);
-  assert.equal(r.code, 0, r.err);
-  assert.equal(s.calls.at(-1).key, 'paid-1');
-  assert.equal(r.last, 'judged 1: paid-one 1; errors 0; left 0; empty 0; gone 0');
-  assert.deepEqual(readJsonl(e.judgments).rows.map((x) => [x.sessionId, x.result, x.auth]), [['s1', 'pass', 'paid-one']]);
 });
 
 test('a chain of paid entries only, without --paid, makes no call and exits 1', async () => {

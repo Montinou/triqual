@@ -124,18 +124,18 @@ test('askModel runs the claude args with the input on stdin and returns structur
   const { spawn, calls } = stub(() => ({ structured_output: { x: 1 } }));
   const schema = { type: 'object' };
   const out = await askModel({ model: 'claude-sonnet-5-5', input: 'hello', schema, spawn, env: { A: 'b' }, cwd: '/c', bin: 'claude-stub' });
-  assert.deepEqual(out, { answer: { x: 1 } });
+  assert.deepEqual(out, { answer: { x: 1 }, usage: { input: 0, cacheWrite: 0, cacheRead: 0, output: 0 }, usd: null });
   assert.equal(calls[0].bin, 'claude-stub');
   assert.deepEqual(calls[0].args, ['-p', '--no-session-persistence', '--model', 'claude-sonnet-5-5', '--output-format', 'json', '--json-schema', JSON.stringify(schema),
     '--setting-sources', 'project', '--strict-mcp-config', '--tools', '']);
   assert.equal(calls[0].input, 'hello');
-  assert.deepEqual(calls[0].env, { A: 'b' });
+  assert.deepEqual(calls[0].env, { A: 'b', DISABLE_PROMPT_CACHING: '1' });
   assert.equal(calls[0].cwd, '/c');
 });
 
 test('askModel reads the last result of an array, and maps limit, error and missing output', async () => {
   const arr = async () => ({ code: 0, stdout: JSON.stringify([{ type: 'system' }, { type: 'result', structured_output: { ok: true } }]) });
-  assert.deepEqual(await askModel({ model: 'm-1', input: 'x', schema: {}, spawn: arr }), { answer: { ok: true } });
+  assert.deepEqual(await askModel({ model: 'm-1', input: 'x', schema: {}, spawn: arr }), { answer: { ok: true }, usage: { input: 0, cacheWrite: 0, cacheRead: 0, output: 0 }, usd: null });
   const limit = stub(() => ({ is_error: true, api_error: 'usage_limit_reached', result: 'x' }));
   assert.deepEqual(await askModel({ model: 'm-1', input: 'x', schema: {}, spawn: limit.spawn }), { limit: true });
   const err = stub(() => ({ is_error: true, result: 'boom' }));
@@ -179,9 +179,38 @@ test('appendPrivate appends one JSON line with mode 0600 and starts a fresh line
   assert.equal(mode(torn), 0o600);
 });
 
+// ---- usage and cost ----
+
+const REPLY_USAGE = { input_tokens: 1, cache_creation_input_tokens: 2, cache_read_input_tokens: 3, output_tokens: 4 };
+const COUNTS = { input: 1, cacheWrite: 2, cacheRead: 3, output: 4 };
+const ZEROS = { input: 0, cacheWrite: 0, cacheRead: 0, output: 0 };
+
+test('askModel returns the usage and dollars of an answered call', async () => {
+  const paid = stub(() => ({ structured_output: { x: 1 }, usage: REPLY_USAGE, total_cost_usd: 0.25 }));
+  assert.deepEqual(await askModel({ model: 'm-1', input: 'x', schema: {}, spawn: paid.spawn }), { answer: { x: 1 }, usage: COUNTS, usd: 0.25 });
+  const bare = stub(() => ({ structured_output: { x: 1 } }));
+  assert.deepEqual(await askModel({ model: 'm-1', input: 'x', schema: {}, spawn: bare.spawn }), { answer: { x: 1 }, usage: ZEROS, usd: null });
+});
+
+test('askModel runs the child with prompt caching off and leaves the caller environment alone', async () => {
+  const { spawn, calls } = stub(() => ({ structured_output: { x: 1 } }));
+  const env = { A: 'b' };
+  await askModel({ model: 'm-1', input: 'x', schema: {}, spawn, env });
+  assert.deepEqual(calls[0].env, { A: 'b', DISABLE_PROMPT_CACHING: '1' });
+  assert.deepEqual(env, { A: 'b' });
+});
+
+test('a reference row holds the usage and dollars of its call', async () => {
+  const fx = fixture({ sessions: [{ id: 's1', project: '/home/x/alpha', text: 'Please fix the parser.' }] });
+  const { spawn } = stub(() => ({ structured_output: validAnswer(), usage: REPLY_USAGE, total_cost_usd: 0.25 }));
+  await run(fx, { spawn });
+  const [row] = readJsonl(join(fx.evals, 'review', 'reference.jsonl')).rows;
+  assert.deepEqual([row.usage, row.usd], [COUNTS, 0.25]);
+});
+
 // ---- proposeReference ----
 
-test('three lines are written with the eight keys and mode 0600', async () => {
+test('three lines are written with the ten keys and mode 0600', async () => {
   const fx = fixture();
   const { spawn, calls } = stub();
   const prompt = loadReferencePrompt(writePrompt(join(fx.dir, 'prompts')), TAXONOMY);
@@ -196,7 +225,7 @@ test('three lines are written with the eight keys and mode 0600', async () => {
   const rows = readJsonl(file).rows;
   assert.deepEqual(rows.map((r) => r.sessionId), ['s1', 's2', 's3']);
   for (const r of rows) {
-    assert.deepEqual(Object.keys(r).sort(), ['at', 'auth', 'categories', 'label', 'model', 'promptHash', 'reason', 'sessionId']);
+    assert.deepEqual(Object.keys(r).sort(), ['at', 'auth', 'categories', 'label', 'model', 'promptHash', 'reason', 'sessionId', 'usage', 'usd']);
     assert.equal(r.label, 'bad');
     assert.equal(r.model, 'claude-sonnet-5-5');
     assert.equal(r.promptHash, prompt.hash);

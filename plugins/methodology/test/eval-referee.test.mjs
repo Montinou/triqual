@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { main } from '../cli/eval-referee.mjs';
@@ -145,7 +145,7 @@ test('applyRulings: follows the ruling on existing lines only, keeps order, othe
   } finally { rmSync(base, { recursive: true, force: true }); }
 });
 
-test('one disagreement and one agreement: one call, one ruling with twelve keys, the label follows it, the other line is unchanged', async () => {
+test('one disagreement and one agreement: one call, one ruling with fourteen keys, the label follows it, the other line is unchanged', async () => {
   const f = fixture();
   try {
     const { spawn, calls } = stub();
@@ -162,7 +162,7 @@ test('one disagreement and one agreement: one call, one ruling with twelve keys,
     assert.equal(lines(file).length, 1);
     assert.equal(mode(file), 0o600);
     const row = JSON.parse(lines(file)[0]);
-    assert.deepEqual(Object.keys(row).sort(), ['at', 'auth', 'category', 'judge', 'misleading', 'model', 'present', 'promptHash', 'quote', 'sessionId', 'source', 'why']);
+    assert.deepEqual(Object.keys(row).sort(), ['at', 'auth', 'category', 'judge', 'misleading', 'model', 'present', 'promptHash', 'quote', 'sessionId', 'source', 'usage', 'usd', 'why']);
     assert.equal(row.sessionId, 's1');
     assert.equal(row.category, 'repeat-ask');
     assert.equal(row.present, false);
@@ -202,6 +202,25 @@ test('the stub input holds the judge, the label, the reference quote and the def
     const { spawn, calls } = stub();
     await run(g, [], { spawn });
     assert.ok(calls[0].input.split('\n').includes('Reference quote: none'));
+  } finally { rmSync(g.base, { recursive: true, force: true }); }
+});
+
+test('a ruling holds the usage and dollars of its call; a call that failed writes no row', async () => {
+  const usage = { input_tokens: 1, cache_creation_input_tokens: 2, cache_read_input_tokens: 3, output_tokens: 4 };
+  const f = fixture();
+  try {
+    const { spawn } = stub(() => ({ structured_output: answer(), usage, total_cost_usd: 0.25 }));
+    const r = await run(f, [], { spawn });
+    assert.equal(r.code, 0, r.err);
+    const row = JSON.parse(lines(join(f.evals, 'rulings.jsonl'))[0]);
+    assert.deepEqual([row.usage, row.usd], [{ input: 1, cacheWrite: 2, cacheRead: 3, output: 4 }, 0.25]);
+  } finally { rmSync(f.base, { recursive: true, force: true }); }
+  const g = fixture();
+  try {
+    const { spawn } = stub(() => ({ is_error: true, result: 'boom', usage, total_cost_usd: 0.25 }));
+    const r = await run(g, [], { spawn });
+    assert.equal(r.code, 1);
+    assert.throws(() => readFileSync(join(g.evals, 'rulings.jsonl')), { code: 'ENOENT' });
   } finally { rmSync(g.base, { recursive: true, force: true }); }
 });
 
@@ -256,7 +275,7 @@ test('a limit on a one-entry chain writes no ruling, says so on stderr and exits
   } finally { rmSync(f.base, { recursive: true, force: true }); }
 });
 
-test('a chain of paid entries only, without --paid, says so once, makes no call and exits 1; --paid uses it', async () => {
+test('a chain of paid entries only says so once, makes no call and exits 1', async () => {
   const f = fixture();
   try {
     writeFileSync(f.authFile, JSON.stringify({ chain: [{ name: 'api', env: { ANTHROPIC_API_KEY: 'api-tok' }, paid: true }] }));
@@ -266,9 +285,237 @@ test('a chain of paid entries only, without --paid, says so once, makes no call 
     assert.equal(s.calls.length, 0);
     assert.equal(lastLine(r.out), 'refereed 0: none; errors 0; left 1; empty 0');
     assert.equal(r.err.split(PAID_NOTE).length - 1, 1, r.err);
-    const p = await run(f, ['--paid'], s);
-    assert.equal(p.code, 0, p.err);
-    assert.equal(lastLine(p.out), 'refereed 1: api 1; errors 0; left 0; empty 0');
+  } finally { rmSync(f.base, { recursive: true, force: true }); }
+});
+
+// The fixture of a batch: the paid entry is cleared for session text and a weekly cap is set.
+function paidFixture() {
+  const f = fixture();
+  const chain = [{ name: 'pro', env: { CLAUDE_CODE_OAUTH_TOKEN: 'pro-tok' } }, { name: 'api', env: { ANTHROPIC_API_KEY: 'api-tok' }, paid: true, sessions: true }];
+  writeFileSync(f.authFile, JSON.stringify({ paidWeeklyCapUsd: 5, chain }));
+  return f;
+}
+
+const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+const message = (over = {}) => ({ stop_reason: 'end_turn', content: [{ type: 'text', text: JSON.stringify(answer()) }], usage: { input_tokens: 100, output_tokens: 20 }, ...over });
+const noSleep = async () => {};
+
+// A fake of the Message Batches API for one batch, msgbatch_one. `reply()` gives each request's message; `ended` says
+// whether the batch has ended. `hits` counts every request and `creates` keeps the requests of each create.
+function batchApi({ reply = () => message(), ended = true, line = () => ({ type: 'succeeded', message: reply() }) } = {}) {
+  const api = { ended, creates: [], hits: 0 };
+  const base = 'https://api.anthropic.com/v1/messages/batches';
+  api.fetch = async (url, init = {}) => {
+    api.hits += 1;
+    const u = String(url);
+    if (init.method === 'POST' && u === base) {
+      api.creates.push(JSON.parse(init.body).requests);
+      return json(200, { id: 'msgbatch_one' });
+    }
+    if (u === `${base}/msgbatch_one`) {
+      return json(200, { processing_status: api.ended ? 'ended' : 'in_progress', request_counts: { processing: 0, succeeded: 0, errored: 0, canceled: 0, expired: 0 } });
+    }
+    if (u === `${base}/msgbatch_one/results`) {
+      const lines = api.creates.at(-1).map((r) => JSON.stringify({ custom_id: r.custom_id, result: line() }));
+      return new Response(lines.join('\n'), { status: 200 });
+    }
+    return json(404, { error: { type: 'not_found_error' } });
+  };
+  return api;
+}
+
+test('--paid with an uncleared paid entry: no request, no spawn call, exit 1 and the clearance text', async () => {
+  const f = fixture();
+  try {
+    const api = batchApi();
+    const s = stub();
+    const r = await run(f, ['--paid'], { spawn: s.spawn, fetch: api.fetch, sleep: noSleep });
+    assert.equal(r.code, 1, r.err);
+    assert.equal(api.hits, 0);
+    assert.equal(s.calls.length, 0);
+    assert.ok(r.err.includes(`no paid entry is cleared for session text: set "sessions": true on it in ${f.authFile} once the destination is approved`), r.err);
+    assert.equal(lastLine(r.out), 'refereed 0: none; errors 0; left 1; empty 0');
+  } finally { rmSync(f.base, { recursive: true, force: true }); }
+});
+
+test('--paid cleared: one request whose text is the CLI path input; the ruling holds the CLI fields and batch; the label follows; a second run sends nothing', async () => {
+  const cli = fixture();
+  const cliCall = stub();
+  try { await run(cli, [], { spawn: cliCall.spawn }); } finally { rmSync(cli.base, { recursive: true, force: true }); }
+  const f = paidFixture();
+  try {
+    const api = batchApi();
+    const s = stub();
+    const r = await run(f, ['--paid'], { spawn: s.spawn, fetch: api.fetch, sleep: noSleep });
+    assert.equal(r.code, 0, r.err);
+    assert.equal(lastLine(r.out), 'refereed 1: api 1; errors 0; left 0; empty 0');
+    assert.equal(s.calls.length, 0);
+    assert.equal(api.creates.length, 1);
+    assert.equal(api.creates[0].length, 1);
+    const params = api.creates[0][0].params;
+    assert.equal(params.messages[0].content, cliCall.calls[0].input);
+    assert.deepEqual([params.model, params.max_tokens, params.output_config.format.type], ['claude-sonnet-5-5', 8000, 'json_schema']);
+    const row = JSON.parse(lines(join(f.evals, 'rulings.jsonl'))[0]);
+    assert.deepEqual(Object.keys(row).sort(), ['at', 'auth', 'batch', 'category', 'judge', 'misleading', 'model', 'present', 'promptHash', 'quote', 'sessionId', 'source', 'usage', 'usd', 'why']);
+    assert.deepEqual([row.sessionId, row.category, row.present, row.source, row.judge], ['s1', 'repeat-ask', false, 'referee', 'pass']);
+    assert.deepEqual([row.model, row.auth, row.batch, row.at], ['claude-sonnet-5-5', 'api', 'msgbatch_one', '2026-11-16T12:00:00.000Z']);
+    assert.equal(row.promptHash, loadJudgePrompt(f.refPrompt).hash);
+    assert.deepEqual(row.usage, { input: 100, cacheWrite: 0, cacheRead: 0, output: 20 });
+    assert.ok(row.usd > 0);
+    assert.deepEqual(JSON.parse(lines(join(f.evals, 'label-categories.jsonl'))[3]), { sessionId: 's1', categories: ['false-claim'] });
+    assert.deepEqual(readdirSync(join(f.evals, 'batch', 'done')), ['referee-msgbatch_one.json']);
+    const hits = api.hits;
+    const again = await run(f, ['--paid'], { spawn: s.spawn, fetch: api.fetch, sleep: noSleep });
+    assert.equal(again.code, 0, again.err);
+    assert.equal(lastLine(again.out), 'refereed 0: none; errors 0; left 0; empty 0');
+    assert.equal(api.hits, hits, 'a second run sends no request');
+    assert.equal(lines(join(f.evals, 'rulings.jsonl')).length, 1);
+    // The job is put back, as after a run that stored the ruling and stopped before the move: it is collected again.
+    const job = join(f.evals, 'batch', 'referee.json');
+    renameSync(join(f.evals, 'batch', 'done', 'referee-msgbatch_one.json'), job);
+    const recollect = await run(f, ['--paid'], { spawn: s.spawn, fetch: api.fetch, sleep: noSleep });
+    assert.equal(recollect.code, 0, recollect.err);
+    assert.equal(lastLine(recollect.out), 'refereed 0: none; errors 0; left 0; empty 0');
+    assert.ok(api.hits > hits, 'the job is collected a second time');
+    assert.equal(api.creates.length, 1);
+    assert.equal(lines(join(f.evals, 'rulings.jsonl')).length, 1, 'no second ruling');
+    assert.throws(() => statSync(job), { code: 'ENOENT' });
+  } finally { rmSync(f.base, { recursive: true, force: true }); }
+});
+
+test('--paid: a batch that has not ended is pending (the note, left 1, exit 1); the next run, also with another --category, collects it and sends nothing for that pair', async () => {
+  for (const argv of [['--paid'], ['--paid', '--category', 'false-claim']]) {
+    const f = paidFixture();
+    try {
+      writeFileSync(join(f.judges, 'false-claim.md'), '---\nmodel: claude-haiku-5-5\n---\nJudge the claim.\n');
+      const api = batchApi({ ended: false });
+      let t = Date.parse('2026-11-16T12:00:00Z');
+      const sleep = async (ms) => { t += ms; };
+      const now = () => new Date(t);
+      const s = stub();
+      const first = await run(f, ['--paid'], { spawn: s.spawn, fetch: api.fetch, sleep, now });
+      assert.equal(first.code, 1, first.err);
+      assert.ok(first.err.includes('batch msgbatch_one pending: run the same command again to collect'), first.err);
+      assert.equal(lastLine(first.out), 'refereed 0: none; errors 0; left 1; empty 0');
+      assert.equal(api.creates.length, 1);
+      api.ended = true;
+      const second = await run(f, argv, { spawn: s.spawn, fetch: api.fetch, sleep, now });
+      assert.equal(second.code, 0, second.err);
+      assert.equal(lastLine(second.out), 'refereed 1: api 1; errors 0; left 0; empty 0', argv.join(' '));
+      assert.equal(api.creates.length, 1, 'the pair is not sent again');
+      assert.equal(s.calls.length, 0);
+      assert.equal(JSON.parse(lines(join(f.evals, 'rulings.jsonl'))[0]).category, 'repeat-ask');
+    } finally { rmSync(f.base, { recursive: true, force: true }); }
+  }
+});
+
+test('--paid: an answer that fails the schema, or stops at max_tokens, writes no ruling and counts as one error', async () => {
+  const replies = [
+    () => message({ content: [{ type: 'text', text: JSON.stringify({ present: 'maybe', quote: '', why: 'x', misleading: 'y' }) }] }),
+    () => message({ stop_reason: 'max_tokens' }),
+  ];
+  for (const reply of replies) {
+    const f = paidFixture();
+    try {
+      const api = batchApi({ reply });
+      const r = await run(f, ['--paid'], { spawn: stub().spawn, fetch: api.fetch, sleep: noSleep });
+      assert.equal(r.code, 1, r.err);
+      assert.equal(lastLine(r.out), 'refereed 0: none; errors 1; left 1; empty 0');
+      assert.throws(() => statSync(join(f.evals, 'rulings.jsonl')));
+    } finally { rmSync(f.base, { recursive: true, force: true }); }
+  }
+});
+
+test('--paid: a usage limit on the batch is one stderr line, the limit note, with a paid-only chain and with a mixed one', async () => {
+  const limit = async () => json(400, { error: { type: 'invalid_request_error', message: 'Your credit balance is too low.' } });
+  for (const paidOnly of [true, false]) {
+    const f = paidFixture();
+    try {
+      if (paidOnly) {
+        const doc = JSON.parse(readFileSync(f.authFile, 'utf8'));
+        writeFileSync(f.authFile, JSON.stringify({ ...doc, chain: doc.chain.filter((e) => e.paid === true) }));
+      }
+      const r = await run(f, ['--paid'], { spawn: stub().spawn, fetch: limit, sleep: noSleep });
+      assert.equal(r.code, 1, r.err);
+      assert.equal(r.err, `triqual eval referee: ${LIMIT_NOTE}\n`, paidOnly ? 'paid-only chain' : 'mixed chain');
+      assert.equal(lastLine(r.out), 'refereed 0: none; errors 0; left 1; empty 0');
+    } finally { rmSync(f.base, { recursive: true, force: true }); }
+  }
+});
+
+// A paid fixture that also has a false-claim judge prompt (no disagreement of its own), and a clock that sleep moves.
+function twoJudges() {
+  const f = paidFixture();
+  writeFileSync(join(f.judges, 'false-claim.md'), '---\nmodel: claude-haiku-5-5\n---\nJudge the claim.\n');
+  let t = Date.parse('2026-11-16T12:00:00Z');
+  return { f, timed: (api) => ({ spawn: stub().spawn, fetch: api.fetch, sleep: async (ms) => { t += ms; }, now: () => new Date(t) }) };
+}
+const ERRORED = { type: 'errored', error: { type: 'error', error: { type: 'overloaded_error', message: 'BODY-MARK' } } };
+
+test('--paid exits 1 with the shared batch still pending, although the named category has nothing left', async () => {
+  const { f, timed } = twoJudges();
+  try {
+    const api = batchApi({ ended: false });
+    await run(f, ['--paid'], timed(api));
+    const r = await run(f, ['--paid', '--category', 'false-claim'], timed(api));
+    assert.ok(r.err.includes('batch msgbatch_one pending'), r.err);
+    assert.equal(lastLine(r.out), 'refereed 0: none; errors 0; left 0; empty 0');
+    assert.equal(r.code, 1);
+  } finally { rmSync(f.base, { recursive: true, force: true }); }
+});
+
+test('--paid: a pair that fails in the collected batch and again in the new one counts as one error; one not asked again stays counted', async () => {
+  const cases = [
+    [{ type: 'succeeded', message: message({ stop_reason: 'refusal' }) }, 'unusable', ['--paid'], 2],
+    [ERRORED, 'overloaded_error', ['--paid'], 2],
+    [ERRORED, 'overloaded_error', ['--paid', '--category', 'false-claim'], 1],
+  ];
+  for (const [failure, type, argv, creates] of cases) {
+    const { f, timed } = twoJudges();
+    try {
+      const api = batchApi({ ended: false, line: () => failure });
+      await run(f, ['--paid'], timed(api));
+      api.ended = true;
+      const r = await run(f, argv, timed(api));
+      assert.equal(api.creates.length, creates);
+      assert.equal(lastLine(r.out), `refereed 0: none; errors 1; left ${creates - 1}; empty 0`, `${type} ${argv.join(' ')}`);
+      assert.equal(r.err.split(`triqual eval referee: batch errors: ${type} 1\n`).length - 1, creates, r.err);
+      assert.ok(!r.err.includes('BODY-MARK'), r.err);
+    } finally { rmSync(f.base, { recursive: true, force: true }); }
+  }
+});
+
+test('--paid: a ruling that cannot be written, on a send or on a collect, is one line naming the code; the job stays', { skip: process.getuid?.() === 0 }, async () => {
+  const f = paidFixture();
+  const rulings = join(f.evals, 'rulings.jsonl');
+  try {
+    writeFileSync(rulings, '');
+    chmodSync(rulings, 0o400);
+    const api = batchApi();
+    for (const path of ['send', 'collect']) {
+      const r = await run(f, ['--paid'], { spawn: stub().spawn, fetch: api.fetch, sleep: noSleep });
+      assert.equal(r.code, 1, path);
+      assert.equal(r.err, 'triqual eval referee: batch referee failed: EACCES; run the same command again\n', path);
+      assert.ok(statSync(join(f.evals, 'batch', 'referee.json')).size > 0, path);
+    }
+    await assert.rejects(run(f, [], { spawn: stub().spawn }), { code: 'EACCES' }, 'without --paid the error goes up');
+    chmodSync(rulings, 0o600);
+    const after = await run(f, ['--paid'], { spawn: stub().spawn, fetch: api.fetch, sleep: noSleep });
+    assert.equal(after.code, 0, after.err);
+    assert.equal(api.creates.length, 1);
+    assert.equal(lines(rulings).length, 1);
+  } finally { rmSync(f.base, { recursive: true, force: true }); }
+});
+
+test('--help says --paid runs a batch, and the ruling row ends auth, usage, usd, at', async () => {
+  const f = fixture();
+  try {
+    const help = await run(f, ['--help'], { spawn: stub().spawn });
+    assert.equal(help.code, 0);
+    assert.match(help.out, /triqual eval referee \[--category <id>\] \[--paid\]/);
+    assert.ok(help.out.includes('auth, usage, usd, at }'), help.out);
+    assert.match(help.out, /batch/);
+    assert.ok(!help.out.includes('--paid is refused'), help.out);
   } finally { rmSync(f.base, { recursive: true, force: true }); }
 });
 

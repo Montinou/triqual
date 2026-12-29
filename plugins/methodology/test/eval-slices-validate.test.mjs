@@ -44,7 +44,7 @@ const verdictRow = (pairId, verdict, promptHash) => ({
   decidedBy: 'judge', verdict, newDefect: false, promptHash, model: JUDGE_MODEL, usd: 0.1, at: '2026-12-09T00:00:00.000Z',
 });
 
-function setup({ gold = [goldRow(PAIR, 'worse')], rows = ROWS } = {}) {
+function setup({ gold = [goldRow(PAIR, 'worse')], rows = ROWS, sessions = true, cap = 1000 } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'slices-validate-'));
   const evals = join(root, 'evals');
   const slices = join(evals, 'slices');
@@ -63,7 +63,10 @@ function setup({ gold = [goldRow(PAIR, 'worse')], rows = ROWS } = {}) {
   const goldFile = join(slices, 'gold.jsonl');
   if (gold !== null) writeFileSync(goldFile, gold.map((g) => `${JSON.stringify(g)}\n`).join(''));
   const authFile = join(root, 'auth.json');
-  writeFileSync(authFile, JSON.stringify({ chain: [{ name: 'key', env: { ANTHROPIC_API_KEY: KEY }, paid: true }] }));
+  writeFileSync(authFile, JSON.stringify({
+    ...(cap === null ? {} : { paidWeeklyCapUsd: cap }),
+    chain: [{ name: 'key', env: { ANTHROPIC_API_KEY: KEY }, paid: true, sessions }],
+  }));
   const judgeFile = join(root, 'judge.md');
   const writeJudge = (body) => writeFileSync(judgeFile, `---\nmodel: ${JUDGE_MODEL}\n---\n${body}\n`);
   writeJudge('JUDGE BODY');
@@ -86,7 +89,7 @@ function setup({ gold = [goldRow(PAIR, 'worse')], rows = ROWS } = {}) {
     });
     return { code, out, err, calls, lastLine: out.trim().split('\n').at(-1) };
   }
-  return { root, run, verdicts, goldFile, judgeFile, writeJudge, hash, addVerdicts };
+  return { root, evals, run, verdicts, goldFile, authFile, judgeFile, writeJudge, hash, addVerdicts };
 }
 
 test('SUMMARY is a one-line description', () => {
@@ -238,4 +241,39 @@ test('--budget does not matter when every gold pair is already judged; a bad val
   assert.equal((await s.run(['--budget', 'x'])).code, 2);
   assert.equal((await s.run(['--budget'])).code, 2);
   assert.equal((await s.run(['--budget', '-1'])).code, 2);
+});
+
+test('with no spend cap or no cleared entry no judge call is made', async () => {
+  const noCap = setup({ cap: null });
+  const a = await noCap.run(['--paid']);
+  assert.equal(a.code, 1);
+  assert.equal(a.calls.length, 0);
+  assert.ok(a.err.includes(`no spend cap: set "paidWeeklyCapUsd" in ${noCap.authFile}`), a.err);
+  const notCleared = setup({ sessions: false });
+  const b = await notCleared.run(['--paid']);
+  assert.equal(b.code, 1);
+  assert.equal(b.calls.length, 0);
+  assert.ok(b.err.includes(`no paid entry is cleared for session text: set "sessions": true on it in ${notCleared.authFile} once the destination is approved`), b.err);
+});
+
+test('judge calls are recorded in the ledger under slices validate, and send no listed name from a turn', async () => {
+  const s = setup({ rows: [row('control', tool('/w/test/a.test.mjs')), row('control-b', [{ type: 'tool_use', id: 'tu', name: 'Write', input: { content: 'head\nZelmira Quintanar' } }])] });
+  mkdirSync(join(s.evals, 'review'), { recursive: true });
+  writeFileSync(join(s.evals, 'review', 'names.txt'), 'Zelmira Quintanar\n');
+  const r = await s.run(['--paid']);
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.calls.length, 2);
+  for (const c of r.calls) assert.ok(!JSON.stringify(c.body).includes('Zelmira') && !JSON.stringify(c.body).includes('Quintanar'));
+  const rows = readJsonl(join(s.root, 'eval-spend.jsonl')).rows;
+  assert.equal(rows.length, 4);
+  for (const x of rows) assert.equal(x.command, 'slices validate');
+});
+
+test('a names list that cannot be read exits 1 with no judge call', async () => {
+  const s = setup();
+  mkdirSync(join(s.evals, 'review', 'names.txt'), { recursive: true });
+  const r = await s.run(['--paid']);
+  assert.equal(r.code, 1);
+  assert.equal(r.calls.length, 0);
+  assert.match(r.err, /the names list is unreadable/);
 });

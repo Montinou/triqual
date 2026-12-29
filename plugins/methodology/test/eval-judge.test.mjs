@@ -1,11 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { main } from '../cli/eval-judge.mjs';
-import { RENDER_CAP, loadJudgePrompt, judgeSession, redactSecrets, renderForJudge } from '../cli/lib/eval-judge.mjs';
+import { RENDER_CAP, loadJudgePrompt, judgeSession, redactSecrets, renderForJudge, tokenCounts, uncachedEnv } from '../cli/lib/eval-judge.mjs';
 import { keepRenders } from '../cli/lib/eval-renders.mjs';
 import { readJsonl } from '../cli/lib/eval-store.mjs';
 
@@ -160,7 +160,7 @@ const base = (over = {}) => ({ category: 'stalls', prompt: { model: MODEL, body:
 test('the judge argv carries --setting-sources project, --strict-mcp-config and --tools "" and the stdin is prompt plus transcript', async () => {
   const calls = [];
   const out = await judgeSession({ ...base(), spawn: spawnReturning(resultJson(), { calls }) });
-  assert.deepEqual(out, { result: 'pass', reason: 'ok' });
+  assert.deepEqual(out, { result: 'pass', reason: 'ok', usage: { input: 0, cacheWrite: 0, cacheRead: 0, output: 0 }, usd: null });
   const { args, opts, bin } = calls[0];
   assert.equal(bin, 'claude');
   const i = (flag) => args.indexOf(flag);
@@ -173,6 +173,7 @@ test('the judge argv carries --setting-sources project, --strict-mcp-config and 
   assert.equal(args[i('--tools') + 1], '');
   const schema = JSON.parse(args[i('--json-schema') + 1]);
   assert.deepEqual(schema.required.sort(), ['critique', 'result']);
+  assert.equal(schema.additionalProperties, false);
   assert.deepEqual(schema.properties.result.enum, ['pass', 'fail', 'unknown']);
   assert.ok(!args.includes('--effort'), 'a prompt with no effort passes none');
   assert.equal(opts.cwd, '/judge-cwd');
@@ -220,10 +221,46 @@ test('judgeSession: limit and error outcomes; a warning on stderr does not break
   const err = JSON.stringify({ type: 'result', is_error: true, result: `Overloaded ${'z'.repeat(400)}`, api_error_status: 529 });
   const out = await judgeSession({ ...base(), spawn: spawnReturning(err) });
   assert.equal(out.error.length, 200);
-  assert.deepEqual(await judgeSession({ ...base(), spawn: spawnReturning(resultJson({ structured_output: { critique: 'c', result: 'fail' } }), { stderr: 'connectors warning: something' }) }), { result: 'fail', reason: 'c' });
+  assert.deepEqual(await judgeSession({ ...base(), spawn: spawnReturning(resultJson({ structured_output: { critique: 'c', result: 'fail' } }), { stderr: 'connectors warning: something' }) }), { result: 'fail', reason: 'c', usage: { input: 0, cacheWrite: 0, cacheRead: 0, output: 0 }, usd: null });
   // an array of messages (verbose) is read for its result object
   const arr = JSON.stringify([{ type: 'system' }, JSON.parse(resultJson())]);
   assert.equal((await judgeSession({ ...base(), spawn: spawnReturning(arr) })).result, 'pass');
+});
+
+// ---- usage and cost ----
+
+const REPLY_USAGE = { input_tokens: 1, cache_creation_input_tokens: 2, cache_read_input_tokens: 3, output_tokens: 4 };
+const COUNTS = { input: 1, cacheWrite: 2, cacheRead: 3, output: 4 };
+const ZEROS = { input: 0, cacheWrite: 0, cacheRead: 0, output: 0 };
+
+test('tokenCounts: the four counts, and 0 for each one missing', () => {
+  assert.deepEqual(tokenCounts({ input_tokens: 1, cache_creation_input_tokens: 2, cache_read_input_tokens: 3, output_tokens: 4 }), { input: 1, cacheWrite: 2, cacheRead: 3, output: 4 });
+  for (const u of [undefined, null, {}]) assert.deepEqual(tokenCounts(u), { input: 0, cacheWrite: 0, cacheRead: 0, output: 0 });
+});
+
+test('uncachedEnv turns prompt caching off, and inherits the process environment when the caller passes none', () => {
+  const inherited = uncachedEnv(undefined);
+  assert.equal(inherited.PATH, process.env.PATH);
+  assert.equal(inherited.DISABLE_PROMPT_CACHING, '1');
+  assert.notEqual(inherited, process.env);
+});
+
+test('judgeSession returns the usage and dollars of the call, an undecided one included', async () => {
+  const paid = { usage: REPLY_USAGE, total_cost_usd: 0.25 };
+  assert.deepEqual(await judgeSession({ ...base(), spawn: spawnReturning(resultJson(paid)) }), { result: 'pass', reason: 'ok', usage: COUNTS, usd: 0.25 });
+  const undecided = await judgeSession({ ...base(), spawn: spawnReturning(resultJson({ ...paid, structured_output: { critique: 'c', result: 'unknown' } })) });
+  assert.deepEqual(undecided, { result: 'undecided', reason: 'unknown', usage: COUNTS, usd: 0.25 });
+  const invalid = await judgeSession({ ...base(), spawn: spawnReturning(resultJson({ ...paid, structured_output: undefined })) });
+  assert.deepEqual(invalid, { result: 'undecided', reason: 'no valid structured output', usage: COUNTS, usd: 0.25 });
+  assert.deepEqual(await judgeSession({ ...base(), spawn: spawnReturning(resultJson()) }), { result: 'pass', reason: 'ok', usage: ZEROS, usd: null });
+});
+
+test('judgeSession runs the child with prompt caching off and leaves the caller environment alone', async () => {
+  const calls = [];
+  const env = { PATH: '/bin' };
+  await judgeSession({ ...base({ env }), spawn: spawnReturning(resultJson(), { calls }) });
+  assert.deepEqual(calls[0].opts.env, { PATH: '/bin', DISABLE_PROMPT_CACHING: '1' });
+  assert.deepEqual(env, { PATH: '/bin' });
 });
 
 // ---- the CLI, with a fake claude binary ----
@@ -253,7 +290,7 @@ process.stdin.on('end', () => {
 `;
 
 // A full evals fixture: transcripts, sessions store, taxonomy, judge prompt, fake claude, session list.
-function fixture({ dir = tmp(), exclude = [], sessions = ['s1', 's2'], projects = {}, chain, mode } = {}) {
+function fixture({ dir = tmp(), exclude = [], sessions = ['s1', 's2'], projects = {}, chain, mode, cap } = {}) {
   const evals = join(dir, 'evals');
   const root = join(dir, 'projects');
   const home = join(dir, 'home');
@@ -288,13 +325,13 @@ function fixture({ dir = tmp(), exclude = [], sessions = ['s1', 's2'], projects 
     TRIQUAL_CLAUDE_BIN: bin, FAKE_LOG: log, TRIQUAL_EVAL_AUTH_FILE: join(dir, 'eval-auth.json'),
   };
   if (mode) env.FAKE_MODE = mode;
-  if (chain) writeFileSync(env.TRIQUAL_EVAL_AUTH_FILE, JSON.stringify({ chain }));
+  if (chain) writeFileSync(env.TRIQUAL_EVAL_AUTH_FILE, JSON.stringify({ ...(typeof cap === 'number' ? { paidWeeklyCapUsd: cap } : {}), chain }));
   return { dir, evals, env, judges, log, sessionsFile, judgments: join(evals, 'judgments', 'stalls.jsonl') };
 }
-async function run(e, argv) {
+async function run(e, argv, over = {}) {
   let out = '';
   let err = '';
-  const code = await main(argv, { env: e.env, judgesDir: e.judges, stdout: { write: (s) => { out += s; } }, stderr: { write: (s) => { err += s; } }, platform: 'linux' });
+  const code = await main(argv, { ...over, env: e.env, judgesDir: e.judges, stdout: { write: (s) => { out += s; } }, stderr: { write: (s) => { err += s; } }, platform: 'linux' });
   return { code, out, err, lines: out.trim().split('\n') };
 }
 const calls = (e) => readJsonl(e.log).rows;
@@ -324,6 +361,17 @@ test('pass and fail are recorded once per prompt hash', async () => {
   writeFileSync(join(e.judges, 'stalls.md'), `---\nmodel: ${MODEL}\n---\nAnother wording.\n`);
   await run(e, ['--category', 'stalls', '--sessions', e.sessionsFile]);
   assert.equal(lines(e).length, 4);
+});
+
+test('a judgment row holds the usage and dollars of its call; an excluded row has neither', async () => {
+  const e = fixture({ exclude: ['/home/x/Client'], projects: { s1: '/home/x/Client/app', s2: '/home/x/proj' } });
+  const r = await run(e, ['--category', 'stalls', '--sessions', e.sessionsFile], { spawn: spawnReturning(resultJson({ usage: REPLY_USAGE, total_cost_usd: 0.25 })) });
+  assert.equal(r.code, 0, r.err);
+  const [a, b] = lines(e);
+  assert.equal(a.reason, 'excluded');
+  assert.equal(Object.hasOwn(a, 'usage'), false);
+  assert.equal(Object.hasOwn(a, 'usd'), false);
+  assert.deepEqual([b.sessionId, b.usage, b.usd], ['s2', COUNTS, 0.25]);
 });
 
 test('unknown is stored as undecided with reason unknown', async () => {
@@ -508,7 +556,7 @@ test('a limit result moves to the next entry: every session is judged on the sec
 test('every entry limited: exit 1, no line, stderr names the entries and no secret', async () => {
   const first = J('first-', 'fixture-', 'value');
   const second = J('second-', 'fixture-', 'value');
-  const e = fixture({ chain: [{ name: 'one', env: { CLAUDE_CODE_OAUTH_TOKEN: first } }, { name: 'two', env: { ANTHROPIC_API_KEY: second } }], mode: 'limit-all' });
+  const e = fixture({ chain: [{ name: 'one', env: { CLAUDE_CODE_OAUTH_TOKEN: first } }, { name: 'two', env: { ANTHROPIC_API_KEY: second }, paid: false }], mode: 'limit-all' });
   const r = await run(e, ['--category', 'stalls', '--sessions', e.sessionsFile]);
   assert.equal(r.code, 1);
   assert.equal(lines(e).length, 0);
@@ -563,12 +611,311 @@ test('a code category and an unknown category exit 2; missing flags exit 2; --he
 });
 
 test('an unreadable credential file stops the run, naming the entry and the variable, no value', async () => {
-  const e = fixture({ chain: [{ name: 'one', env: { ANTHROPIC_API_KEY: { file: '/nonexistent-dir/none' } } }] });
+  const e = fixture({ chain: [{ name: 'one', env: { ANTHROPIC_API_KEY: { file: '/nonexistent-dir/none' } }, paid: false }] });
   const r = await run(e, ['--category', 'stalls', '--sessions', e.sessionsFile]);
   assert.equal(r.code, 1);
   assert.match(r.err, /one/);
   assert.match(r.err, /ANTHROPIC_API_KEY/);
   assert.equal(lines(e).length, 0);
+});
+
+test('--help says that --paid is a batch on a cleared API-key entry', async () => {
+  const e = fixture();
+  const help = await run(e, ['--paid', '--help']);
+  assert.equal(help.code, 0);
+  assert.match(help.out, /triqual eval judge --category <id> --sessions <file> \[--paid\]/);
+  assert.match(help.out, /Message Batches/);
+  assert.doesNotMatch(help.out, /refused/);
+});
+
+// ---- --paid: the judge as a batch on a cleared API-key entry ----
+
+const KEY = 'key-fixture-value';
+const PAID = [{ name: 'key', env: { ANTHROPIC_API_KEY: KEY }, paid: true, sessions: true }];
+const BATCH = 'msgbatch_fixture_0001';
+const BATCH_COUNTS = { processing: 0, succeeded: 0, errored: 0, canceled: 0, expired: 0 };
+const SCHEMA_OBJECT = { type: 'object', properties: { critique: { type: 'string' }, result: { type: 'string', enum: ['pass', 'fail', 'unknown'] } }, required: ['critique', 'result'], additionalProperties: false };
+const PASS = JSON.stringify({ critique: 'fine', result: 'pass' });
+const ANSWER = (text, stop = 'end_turn') => ({ type: 'succeeded', message: { stop_reason: stop, content: [{ type: 'text', text }], usage: { input_tokens: 10, output_tokens: 5 } } });
+const json = (status, body) => new Response(JSON.stringify(body), { status });
+// A clock that sleep moves: a pending wait ends after waitMs of it, with no real minute.
+const clockAt = () => {
+  let t = Date.parse('2026-12-30T12:00:00Z');
+  return { now: () => new Date(t), sleep: async (ms) => { t += ms; } };
+};
+// A fake Message Batches API: the create records its requests (after onCreate runs); a read reports 'ended' when ended() says
+// so; each request's result line is answer(request).
+function batchApi({ answer = () => ANSWER(PASS), ended = () => true, onCreate = () => {} } = {}) {
+  const calls = [];
+  const posts = [];
+  let requests = [];
+  const fetch = async (url, init = {}) => {
+    calls.push(init.method ?? 'GET');
+    if (init.method === 'POST') {
+      requests = JSON.parse(init.body).requests;
+      posts.push(requests);
+      onCreate(requests);
+      return json(200, { id: BATCH, type: 'message_batch', processing_status: 'in_progress', request_counts: BATCH_COUNTS });
+    }
+    if (url.endsWith('/results')) return new Response(requests.map((r) => JSON.stringify({ custom_id: r.custom_id, result: answer(r) })).join('\n'), { status: 200 });
+    return json(200, { id: BATCH, type: 'message_batch', processing_status: ended() ? 'ended' : 'in_progress', request_counts: BATCH_COUNTS });
+  };
+  return { fetch, calls, posts };
+}
+const timed = (api) => ({ fetch: api.fetch, ...clockAt() });
+// A fixture whose auth file holds `chain` and, unless cap is null, a weekly cap of 1 USD.
+function paidFixture({ sessions = ['s1'], chain = PAID, cap = 1 } = {}) {
+  return fixture({ sessions, chain, cap: cap ?? undefined });
+}
+const paid = (e, over) => run(e, ['--category', 'stalls', '--sessions', e.sessionsFile, '--paid'], over);
+
+test('--paid with an uncleared paid entry: no request, no spawn, exit 1, the clearance text with the auth file path', async () => {
+  const e = paidFixture({ chain: [{ name: 'key', env: { ANTHROPIC_API_KEY: KEY }, paid: true }] });
+  const api = batchApi();
+  const spawned = [];
+  const r = await paid(e, { ...timed(api), spawn: async (...a) => { spawned.push(a); return { code: 0, stdout: '', stderr: '' }; } });
+  assert.equal(r.code, 1, r.err);
+  assert.equal(api.calls.length, 0);
+  assert.equal(spawned.length, 0);
+  assert.ok(r.err.includes(`no paid entry is cleared for session text: set "sessions": true on it in ${e.env.TRIQUAL_EVAL_AUTH_FILE} once the destination is approved`), r.err);
+  assert.equal(r.lines.at(-1), 'judged 0: none; errors 0; left 1; empty 0; gone 0');
+});
+
+test('--paid on a cleared entry sends one batch: the U6 params, and the content the CLI path sends on stdin', async () => {
+  const e = paidFixture();
+  const api = batchApi();
+  const r = await paid(e, timed(api));
+  assert.equal(r.code, 0, r.err);
+  assert.equal(api.posts.length, 1);
+  const [req] = api.posts[0];
+  assert.deepEqual(req.params, { model: MODEL, max_tokens: 8000, output_config: { format: { type: 'json_schema', schema: SCHEMA_OBJECT } }, messages: [{ role: 'user', content: req.params.messages[0].content }] });
+  const cli = fixture({ sessions: ['s1'] });
+  const seen = [];
+  await run(cli, ['--category', 'stalls', '--sessions', cli.sessionsFile], { spawn: async (bin, args, { input }) => { seen.push(input); return { code: 0, stdout: JSON.stringify({ structured_output: { critique: 'fine', result: 'pass' } }), stderr: '' }; } });
+  assert.equal(req.params.messages[0].content, seen[0]);
+});
+
+test('a pass answer writes one row: the hash of the submitted prompt, the model, the entry, usage, usd and the batch id', async () => {
+  const e = paidFixture();
+  const r = await paid(e, timed(batchApi()));
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.lines.at(-1), 'judged 1: key 1; errors 0; left 0; empty 0; gone 0');
+  const [row] = lines(e);
+  assert.equal(row.sessionId, 's1');
+  assert.equal(row.result, 'pass');
+  assert.equal(row.promptHash, loadJudgePrompt(join(e.judges, 'stalls.md')).hash);
+  assert.equal(row.model, MODEL);
+  assert.equal(row.auth, 'key');
+  assert.deepEqual(row.usage, { input: 10, cacheWrite: 0, cacheRead: 0, output: 5 });
+  assert.equal(typeof row.usd, 'number');
+  assert.equal(row.batch, BATCH);
+});
+
+test('a job put back from batch/done and collected again writes no second row and submits nothing', async () => {
+  const e = paidFixture();
+  const api = batchApi();
+  await paid(e, timed(api));
+  const done = join(e.evals, 'batch', 'done');
+  renameSync(join(done, readdirSync(done)[0]), join(e.evals, 'batch', 'judge-stalls.json'));
+  const r = await paid(e, timed(api));
+  assert.equal(r.code, 0, r.err);
+  assert.equal(api.posts.length, 1);
+  assert.equal(lines(e).length, 1);
+  assert.equal(r.lines.at(-1), 'judged 0: none; errors 0; left 0; empty 0; gone 0');
+});
+
+test('an unknown answer and a text that does not parse are written undecided, with the reason', async () => {
+  const e = paidFixture({ sessions: ['s1', 's2'] });
+  const answer = (r) => (r.custom_id === 'u0' ? ANSWER(JSON.stringify({ critique: 'cut off', result: 'unknown' })) : ANSWER('not json at all'));
+  const r = await paid(e, timed(batchApi({ answer })));
+  assert.equal(r.code, 0, r.err);
+  assert.deepEqual(lines(e).map((x) => [x.sessionId, x.result, x.reason]), [['s1', 'undecided', 'unknown'], ['s2', 'undecided', 'no valid structured output']]);
+});
+
+test('a stop_reason other than end_turn writes no row, counts as an error and exits 1', async () => {
+  const e = paidFixture();
+  const r = await paid(e, timed(batchApi({ answer: () => ANSWER(PASS, 'refusal') })));
+  assert.equal(r.code, 1, r.err);
+  assert.deepEqual(lines(e), []);
+  assert.equal(r.lines.at(-1), 'judged 0: none; errors 1; left 1; empty 0; gone 0');
+});
+
+test('a row that cannot be written: the job stays, the error names no request, and the next run writes the row with no second submit', { skip: process.getuid?.() === 0 }, async () => {
+  const e = paidFixture();
+  const api = batchApi();
+  const job = join(e.evals, 'batch', 'judge-stalls.json');
+  let blocked = true;
+  // The judgments file turns read-only once the results are read, so the row write fails inside the batch's collect.
+  const fetch = async (url, init) => {
+    if (blocked && url.endsWith('/results')) chmodSync(e.judgments, 0o400);
+    return api.fetch(url, init);
+  };
+  const first = await paid(e, { fetch, ...clockAt() });
+  assert.equal(first.code, 1, first.err);
+  assert.ok(first.err.includes('batch judge-stalls failed: EACCES'), first.err);
+  assert.ok(!first.err.includes(KEY), first.err);
+  assert.ok(existsSync(job), 'the job stays for the next run');
+  assert.deepEqual(lines(e), []);
+  blocked = false;
+  chmodSync(e.judgments, 0o600);
+  const second = await paid(e, timed(api));
+  assert.equal(second.code, 0, second.err);
+  assert.equal(api.posts.length, 1, 'no second submit');
+  assert.deepEqual(lines(e).map((x) => [x.sessionId, x.result, x.batch]), [['s1', 'pass', BATCH]]);
+  assert.equal(second.lines.at(-1), 'judged 1: key 1; errors 0; left 0; empty 0; gone 0');
+});
+
+test('a prompt edited between submit and collect: the row keeps the hash the batch was submitted with', async () => {
+  const e = paidFixture();
+  const old = loadJudgePrompt(join(e.judges, 'stalls.md')).hash;
+  const state = { ended: false };
+  const api = batchApi({ ended: () => state.ended });
+  const first = await paid(e, { fetch: api.fetch, ...clockAt() });
+  assert.equal(first.code, 1, first.err);
+  writeFileSync(join(e.judges, 'stalls.md'), `---\nmodel: ${MODEL}\n---\nAnother wording.\n`);
+  const fresh = loadJudgePrompt(join(e.judges, 'stalls.md')).hash;
+  state.ended = true;
+  const second = await paid(e, timed(api));
+  assert.equal(second.code, 0, second.err);
+  assert.deepEqual(lines(e).map((x) => x.promptHash), [old, fresh]);
+});
+
+test('a transcript deleted between submit and collect: the row is still written', async () => {
+  const e = paidFixture();
+  const file = join(e.env.TRIQUAL_TRANSCRIPTS_DIR, '-home-x-proj', 's1.jsonl');
+  const r = await paid(e, timed(batchApi({ onCreate: () => rmSync(file) })));
+  assert.equal(r.code, 0, r.err);
+  assert.deepEqual(lines(e).map((x) => [x.sessionId, x.result]), [['s1', 'pass']]);
+});
+
+test('a batch that has not ended: the pending line on stderr, its session left, exit 1; the next run collects and submits nothing', async () => {
+  const e = paidFixture();
+  const api = batchApi({ ended: () => false });
+  const c = clockAt();
+  const first = await paid(e, { fetch: api.fetch, ...c });
+  assert.equal(first.code, 1);
+  assert.ok(first.err.includes(`batch ${BATCH} pending: run the same command again to collect`), first.err);
+  assert.equal(first.lines.at(-1), 'judged 0: none; errors 0; left 1; empty 0; gone 0');
+  const second = await paid(e, { fetch: api.fetch, ...c });
+  assert.equal(second.code, 1);
+  assert.equal(api.posts.length, 1, 'no second submit');
+});
+
+test('without --paid a cleared paid entry behind a limited subscription entry sends no request', async () => {
+  const subValue = 'sub-fixture-value';
+  const sub = { name: 'sub', env: { CLAUDE_CODE_OAUTH_TOKEN: subValue } };
+  const e = paidFixture({ chain: [sub, ...PAID] });
+  const api = batchApi();
+  const keys = [];
+  const LIMITED = JSON.stringify({ type: 'result', is_error: true, result: "You've hit your 5-hour limit", api_error_status: 429, api_error: 'usage_limit_reached' });
+  const r = await run(e, ['--category', 'stalls', '--sessions', e.sessionsFile], { ...timed(api), spawn: async (bin, args, { env }) => { keys.push(env.ANTHROPIC_API_KEY ?? null); return { code: 0, stdout: LIMITED, stderr: '' }; } });
+  assert.equal(r.code, 1);
+  assert.equal(api.calls.length, 0);
+  assert.ok(keys.length > 0 && keys.every((k) => k === null));
+  assert.equal(existsSync(join(e.evals, 'batch')), false);
+});
+
+test('--paid with no spend cap sends no request and exits 1 with the cap note', async () => {
+  const e = paidFixture({ cap: null });
+  const api = batchApi();
+  const r = await paid(e, timed(api));
+  assert.equal(r.code, 1, r.err);
+  assert.equal(api.calls.length, 0);
+  assert.ok(r.err.includes(`no spend cap: set "paidWeeklyCapUsd" in ${e.env.TRIQUAL_EVAL_AUTH_FILE}`), r.err);
+});
+
+test('the batch params name the effort only for a prompt that names one', async () => {
+  const e = paidFixture();
+  writeFileSync(join(e.judges, 'stalls.md'), `---\nmodel: ${MODEL}\neffort: medium\n---\nDecide whether the session shows the failure.\n`);
+  const api = batchApi();
+  await paid(e, timed(api));
+  assert.deepEqual(api.posts[0][0].params.output_config, { format: { type: 'json_schema', schema: SCHEMA_OBJECT }, effort: 'medium' });
+});
+
+test('the batch content holds no listed name: the names are replaced as on the CLI path', async () => {
+  const e = paidFixture();
+  mkdirSync(join(e.evals, 'review'), { recursive: true });
+  writeFileSync(join(e.evals, 'review', 'names.txt'), 'Zelmira Quintanar\n');
+  writeTranscript(join(e.env.TRIQUAL_TRANSCRIPTS_DIR, '-home-x-proj', 's1.jsonl'), [turn('user', 'ask Zelmira Quintanar about it'), turn('assistant', textBlock('ok'))]);
+  const api = batchApi();
+  const r = await paid(e, timed(api));
+  assert.equal(r.code, 0, r.err);
+  assert.ok(!api.posts[0][0].params.messages[0].content.includes('Zelmira'));
+});
+
+// ---- --paid: exit code, errors asked again, error types ----
+
+const ERRORED = { type: 'errored', error: { type: 'error', error: { type: 'overloaded_error', message: 'BODY-MARK' } } };
+
+test('--paid exits 1 with a batch still pending although no listed session is left', async () => {
+  const subValue = 'sub-fixture-value';
+  const e = paidFixture({ chain: [{ name: 'sub', env: { CLAUDE_CODE_OAUTH_TOKEN: subValue } }, ...PAID] });
+  const api = batchApi({ ended: () => false });
+  const c = clockAt();
+  await paid(e, { fetch: api.fetch, ...c });
+  const sub = await run(e, ['--category', 'stalls', '--sessions', e.sessionsFile]);
+  assert.equal(sub.code, 0, sub.err);
+  const r = await paid(e, { fetch: api.fetch, ...c });
+  assert.ok(r.err.includes(`batch ${BATCH} pending`), r.err);
+  assert.equal(r.lines.at(-1), 'judged 0: none; errors 0; left 0; empty 0; gone 0');
+  assert.equal(r.code, 1);
+});
+
+test('--paid exits 1 when the new batch stopped, although its row was written and no session is left', async () => {
+  const e = paidFixture();
+  mkdirSync(join(e.evals, 'batch'), { recursive: true });
+  writeFileSync(join(e.evals, 'batch', 'done'), 'a file where the directory goes');
+  const r = await paid(e, timed(batchApi()));
+  assert.ok(r.err.includes('cannot move the job to batch/done'), r.err);
+  assert.equal(r.lines.at(-1), 'judged 1: key 1; errors 0; left 0; empty 0; gone 0');
+  assert.equal(r.code, 1);
+});
+
+// A first run that leaves its batch pending, then a second run (over `second`) that collects it, every answer the same failure.
+async function collectAndAskAgain(e, failure, second = () => {}) {
+  const state = { ended: false };
+  const api = batchApi({ ended: () => state.ended, answer: () => failure });
+  const c = clockAt();
+  await paid(e, { fetch: api.fetch, ...c });
+  state.ended = true;
+  second();
+  const r = await paid(e, { fetch: api.fetch, ...c });
+  return { r, api };
+}
+
+test('a session that fails in the collected batch and again in the new one counts as one error', async () => {
+  for (const [failure, type] of [[ANSWER(PASS, 'refusal'), 'unusable'], [ERRORED, 'overloaded_error']]) {
+    const e = paidFixture();
+    const { r, api } = await collectAndAskAgain(e, failure);
+    assert.equal(api.posts.length, 2);
+    assert.equal(r.lines.at(-1), 'judged 0: none; errors 1; left 1; empty 0; gone 0', type);
+    // Both batches say their types, the collected one too; nothing of an error body is printed.
+    assert.equal(r.err.split(`triqual eval judge: batch errors: ${type} 1\n`).length - 1, 2, r.err);
+    assert.ok(!r.err.includes('BODY-MARK'), r.err);
+  }
+});
+
+test('a collected failure whose session is not in this call stays counted', async () => {
+  const e = paidFixture({ sessions: ['s1', 's2'] });
+  const { r } = await collectAndAskAgain(e, ERRORED, () => writeFileSync(e.sessionsFile, 's2\n'));
+  assert.equal(r.lines.at(-1), 'judged 0: none; errors 2; left 1; empty 0; gone 0');
+  assert.ok(r.err.includes('triqual eval judge: batch errors: overloaded_error 2\n'), r.err);
+});
+
+test('a collected failure stays counted when the run stops before it sends the session again', async () => {
+  const e = paidFixture();
+  const { r, api } = await collectAndAskAgain(e, ERRORED, () => writeFileSync(e.env.TRIQUAL_EVAL_AUTH_FILE, JSON.stringify({ chain: PAID })));
+  assert.equal(api.posts.length, 1);
+  assert.equal(r.lines.at(-1), 'judged 0: none; errors 1; left 1; empty 0; gone 0');
+});
+
+test('the batch error line names each type with its count, and a batch with no error prints none', async () => {
+  const e = paidFixture({ sessions: ['s1', 's2', 's3'] });
+  const answers = [ERRORED, ANSWER(PASS, 'max_tokens'), ERRORED];
+  const r = await paid(e, timed(batchApi({ answer: (req) => answers[Number(req.custom_id.slice(1))] })));
+  assert.ok(r.err.includes('triqual eval judge: batch errors: overloaded_error 2, unusable 1\n'), r.err);
+  const clean = await paid(paidFixture(), timed(batchApi()));
+  assert.equal(clean.err, '');
 });
 
 test('the dispatcher lists judge', async () => {

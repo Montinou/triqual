@@ -3,12 +3,17 @@
 import { appendFileSync, chmodSync, closeSync, fstatSync, openSync, readSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { isLimit } from './eval-auth.mjs';
-import { spawnCapture } from './eval-judge.mjs';
+import { callCost, spawnCapture, uncachedEnv } from './eval-judge.mjs';
 import { ensureDir } from './eval-paths.mjs';
 import { readJsonl } from './eval-store.mjs';
 import { judgeExcluded } from './eval-taxonomy.mjs';
 
 const ERROR_CHARS = 200;
+
+// A command whose calls go through the CLI refuses --paid, and this is what `skills` and `review propose` print for a
+// chain of paid entries only.
+export const PAID_REFUSED = '--paid is not available here: the cost of a call through the CLI cannot be capped';
+export const NEVER_PAID_NOTE = 'every credential entry is paid, and a paid entry is never used here';
 
 // The final result object of `claude -p --output-format json` stdout: an object, or the last result in an array.
 function parseResult(stdout) {
@@ -18,20 +23,20 @@ function parseResult(stdout) {
   return v !== null && typeof v === 'object' && !Array.isArray(v) ? v : null;
 }
 
-// One model call. { answer: object } | { limit: true } | { error: string }. `answer` is the structured output of the
+// One model call. { answer: object, usage, usd } | { limit: true } | { error: string }. `answer` is the structured output of the
 // final result; without one the outcome is { error: 'no valid structured output' }. `spawn(bin, args, { input, env, cwd })` resolves
 // { code, stdout, stderr }; stdout alone is parsed.
 export async function askModel({ model, input, schema, spawn = spawnCapture, env, cwd, bin = 'claude' }) {
   const args = ['-p', '--no-session-persistence', '--model', model, '--output-format', 'json', '--json-schema', JSON.stringify(schema),
     '--setting-sources', 'project', '--strict-mcp-config', '--tools', ''];
   let out;
-  try { out = await spawn(bin, args, { input, env, cwd }); } catch { return { error: 'the model could not be started' }; }
+  try { out = await spawn(bin, args, { input, env: uncachedEnv(env), cwd }); } catch { return { error: 'the model could not be started' }; }
   const result = parseResult(String(out?.stdout ?? ''));
   if (result === null) return { error: out?.spawnError ? 'the model could not be started' : 'unparseable output' };
   if (isLimit(result)) return { limit: true };
   if (result.is_error === true) return { error: String(result.result ?? '').slice(0, ERROR_CHARS) };
   const so = result.structured_output;
-  if (so !== null && typeof so === 'object' && !Array.isArray(so)) return { answer: so };
+  if (so !== null && typeof so === 'object' && !Array.isArray(so)) return { answer: so, ...callCost(result) };
   return { error: 'no valid structured output' };
 }
 

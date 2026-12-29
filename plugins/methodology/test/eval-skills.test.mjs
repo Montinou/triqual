@@ -6,7 +6,7 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CREDENTIAL_VARS, PAID_NOTE } from '../cli/lib/eval-auth.mjs';
+import { CREDENTIAL_VARS } from '../cli/lib/eval-auth.mjs';
 import { runSuite, suiteErrors, suiteLimited, toUnits } from '../cli/lib/eval-skills.mjs';
 import { main } from '../cli/eval-skills.mjs';
 
@@ -22,7 +22,9 @@ const SECRET_TWO = J('fixture', 'second', 'token', '9876543210');
 // The variables the fake `claude` reports: the credentials, the provider selectors and the arm marker.
 const WATCHED = [...CREDENTIAL_VARS, 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY', 'TRIQUAL_EVAL_ARM'];
 const FIRST_VAR = CREDENTIAL_VARS[0];
-const SECOND_VAR = CREDENTIAL_VARS[1];
+
+const REFUSED = '--paid is not available here: the cost of a call through the CLI cannot be capped';
+const NEVER = 'every credential entry is paid, and a paid entry is never used here';
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'cm-evskills-'));
 
@@ -357,7 +359,7 @@ test('every entry limited: exit 1 and no arm file', async () => {
   const e = fixture({
     chain: [
       { name: 'one', env: { CLAUDE_CODE_OAUTH_TOKEN: SECRET_ONE } },
-      { name: 'two', env: { ANTHROPIC_API_KEY: SECRET_TWO } },
+      { name: 'two', env: { ANTHROPIC_API_KEY: SECRET_TWO }, paid: false },
     ],
     mode: 'limit-all',
   });
@@ -406,7 +408,23 @@ test('suiteErrors counts the runs with a non-null error that is not a limit', ()
   assert.equal(suiteErrors(agg), 1);
 });
 
-test('a paid entry is skipped without --paid and used with it', async () => {
+test('--paid exits 2 with the refusal and starts no suite; --help comes first and says a paid entry is never used', async () => {
+  const e = fixture();
+  try {
+    const r = await run(e, ['--experiment', 's1', '--paid']);
+    assert.equal(r.code, 2);
+    assert.ok(r.err.includes(REFUSED), r.err);
+    assert.equal(calls(e).length, 0);
+    assert.equal(existsSync(e.armFile('s1', 'a')), false);
+
+    const help = await run(e, ['--paid', '--help']);
+    assert.equal(help.code, 0);
+    assert.doesNotMatch(help.out, /\[--paid\]/);
+    assert.match(help.out, /A chain entry marked "paid": true in that file is never used here\./);
+  } finally { rmSync(e.dir, { recursive: true, force: true }); }
+});
+
+test('a chain of paid entries only: no suite, exit 1, and the note does not say to pass --paid', async () => {
   const e = fixture({
     chain: [{ name: 'paid-one', env: { ANTHROPIC_API_KEY: SECRET_ONE }, paid: true }],
   });
@@ -416,16 +434,8 @@ test('a paid entry is skipped without --paid and used with it', async () => {
     assert.equal(calls(e).length, 0);
     assert.equal(existsSync(e.armFile('s1', 'a')), false);
     assert.equal(existsSync(e.armFile('s1', 'b')), false);
-    assert.equal((skipped.out + skipped.err).includes(PAID_NOTE), true);
-
-    const used = await run(e, ['--experiment', 's1', '--paid']);
-    assert.equal(used.code, 0, used.err);
-    assert.equal(calls(e).length, 2);
-    for (const c of calls(e)) assert.equal(c.env[SECOND_VAR], SECRET_ONE);
-    for (const arm of ['a', 'b']) {
-      const doc = JSON.parse(readFileSync(e.armFile('s1', arm), 'utf8'));
-      assert.equal(doc.auth, 'paid-one');
-    }
+    assert.ok(skipped.err.includes(NEVER), skipped.err);
+    assert.equal(skipped.err.includes('pass --paid'), false, skipped.err);
   } finally { rmSync(e.dir, { recursive: true, force: true }); }
 });
 
@@ -444,7 +454,7 @@ test('the fixture secret is in no output', async () => {
   const eLimit = fixture({
     chain: [
       { name: 'one', env: { CLAUDE_CODE_OAUTH_TOKEN: SECRET_ONE } },
-      { name: 'two', env: { ANTHROPIC_API_KEY: SECRET_TWO } },
+      { name: 'two', env: { ANTHROPIC_API_KEY: SECRET_TWO }, paid: false },
     ],
     mode: 'limit-all',
   });

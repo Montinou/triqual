@@ -12,19 +12,25 @@ export const EST_JUDGE_OUTPUT_TOKENS = 1000;
 
 const tokens = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
 
-const priceOf = (model, prices) => {
+export const priceOf = (model, prices) => {
   if (typeof model !== 'string') return null;
   return prices[model] ?? prices[model.replace(/-\d{8}$/, '').replace(/\[.*\]$/, '')] ?? null;
 };
 
 // The USD of one usage object ({ input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens }) of
-// `model`, cache creation at the 5-minute write price; null for a model that `prices` does not list.
-export function priceUsage(usage, model, prices = PRICES) {
+// `model`, cache creation at the 5-minute write price; null for a model that `prices` does not list. A prompt (input plus
+// both cache counts) over `long.over` takes the `long` prices for the whole call; `batch` halves the sum.
+export function priceUsage(usage, model, prices = PRICES, { batch = false } = {}) {
   const p = priceOf(model, prices);
   if (p === null) return null;
   const u = usage ?? {};
-  return (tokens(u.input_tokens) * p.input + tokens(u.output_tokens) * p.output
-    + tokens(u.cache_read_input_tokens) * p.cacheRead + tokens(u.cache_creation_input_tokens) * p.cacheWrite5m) / 1e6;
+  const input = tokens(u.input_tokens);
+  const read = tokens(u.cache_read_input_tokens);
+  const written = tokens(u.cache_creation_input_tokens);
+  const tier = p.long && input + read + written > p.long.over ? p.long : p;
+  const usd = (input * tier.input + tokens(u.output_tokens) * tier.output
+    + read * tier.cacheRead + written * tier.cacheWrite5m) / 1e6;
+  return batch ? usd / 2 : usd;
 }
 
 // The estimate of a round. `slices` is [{ sliceId, prefixChars }], `arms` the arms object: control runs k times as `control` and
