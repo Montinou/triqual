@@ -155,8 +155,8 @@ test('plugin versions are the ones this release ships', () => {
   assert.deepEqual(versions, {
     'progress-tracking': '0.13.0',
     'workflow-gate': '0.5.0',
-    roles: '0.13.0',
-    methodology: '1.24.0',
+    roles: '0.13.1',
+    methodology: '1.24.1',
     'memory-report': '0.5.0',
   });
   assert.equal(readJson('plugins/methodology-codex/.codex-plugin/plugin.json').version, '0.2.0');

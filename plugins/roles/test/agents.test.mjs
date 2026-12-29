@@ -157,16 +157,19 @@ test('verification text never tells an agent to run the full suite, and the impl
     }
   }
   // Pin the new rule itself: each file carries a phrase that only the focused-verification text contains.
+  // Since 2026-12-29 it stops at the task's own test files: the tests of the modules that import them took most of a run.
+  const own = [/run only the test files the brief names for the task and the ones you wrote or changed, one file per command/, /takes more than a minute, run only its tests that cover the change/, /Never run the tests of other modules or the full suite \(CI runs them\)/];
   const pinned = {
-    'tdd-implementer.md': [/`Test:` paths/, /never the full suite/],
-    'complex-implementer.md': [/`Test:` paths/, /never the full suite/],
-    'implementer-prompt.md': [/`Test:` paths/, /never the full suite/],
-    'review-fixer.md': [/focused tests covering the amended code/, /never the full suite/],
-    'safety-reviewer.md': [/`Test:` paths/, /never flag a missing full suite run/i],
+    'tdd-implementer.md': own,
+    'complex-implementer.md': own,
+    'implementer-prompt.md': own,
+    'review-fixer.md': [/re-run only the tests covering the amended code, one file per command/, /never the tests of other modules or the full suite/],
+    'safety-reviewer.md': [/the test files the brief names and the ones the author wrote or changed/, /never flag a missing run of other modules' tests or of the full suite/i],
   };
   for (const [name, patterns] of Object.entries(pinned)) {
     const flat = files[name].replace(/\s+/g, ' ');
     for (const re of patterns) assert.match(flat, re, `${name}: missing the focused-verification phrase ${re}`);
+    assert.doesNotMatch(flat, /modules that import/, `${name}: still sends the agent to the tests of other modules`);
   }
 });
 

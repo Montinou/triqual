@@ -56,9 +56,12 @@ Subagent (<task role>):
     **While you work:** If you encounter something unexpected or unclear, **ask questions**.
     It's always OK to pause and clarify. Don't guess or make assumptions.
 
-    Verification is focused: run the task's `Test:` paths plus the tests of
-    modules that import what changed, and typecheck and lint scoped to the
-    touched files; never the full suite (CI runs it).
+    Verification is focused: run only the test files the brief names for the
+    task and the ones you wrote or changed, one file per command; when a file
+    takes more than a minute, run only its tests that cover the change
+    (`--test-name-pattern` or the runner's equivalent). Never run the tests of
+    other modules or the full suite (CI runs them); name in the report what
+    you left to CI. Run the typecheck and lint scoped to the touched files.
 
     Keep one behavior and about 150 changed product lines per task. Before expanding outside the declared Files, adding a second behavior, or reaching about 300 changed lines (tests included), report NEEDS_CONTEXT; a finished, green, single-behavior task with a modest overage is reviewed normally.
 

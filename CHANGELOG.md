@@ -3,6 +3,12 @@
 What changed in each plugin, newest first. The plugin version in each entry is the one the release sets in its
 `plugin.json`; the plugins table in the [README](README.md) shows what the marketplace carries now.
 
+## methodology 1.24.1, roles 0.13.1
+
+- roles: an implementer runs only its own tests. `tdd-implementer` and `complex-implementer` run the test files the brief names and the ones they wrote or changed, one file per command, and of a file that takes more than a minute only the tests that cover the change. They no longer run the tests of the modules that import what changed: CI runs those and the full suite, and the report names what was left to it. `review-fixer` follows the same rule for the code it amends, and `safety-reviewer` no longer expects the tests of other modules as evidence.
+- methodology: the implementer prompt of `executing-plans` and the `test-driven-development` skill state the same rule.
+- Measured before the change shipped: `tdd-implementer` with this text ran the 48 fair cases of the matrix at effort `high`, 47 of 48 passed with Sonnet 5.6 and 47 of 48 with Opus 5.6, the same case failing in both. The earlier text ran only 3 of those cases at that effort, so this shows that the new text works, not that it is better.
+
 ## methodology 1.24.0
 
 - methodology: each judgment, referee ruling and proposed label records `usage` (token counts) and `usd`, the price of the call at API prices (on a subscription entry an equivalent, not a charge), and the report of an `eval improve` round adds them up under `cost`. The one-call questions that go through the `claude` CLI run with prompt caching off: they were billed for a cache write that nothing read again. The eval estimates price a Haiku 5.5 prompt over 100K tokens at its second tier.
