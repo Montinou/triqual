@@ -1044,6 +1044,43 @@ test('a paid unit has neither key nor token in its environment, the key on the l
   assert.equal(JSON.stringify([seen[0].args, seen[0].options.env, c.argv]).includes('paid-key'), false);
 });
 
+test('--unit-usd sets the limit a paid unit is given and what it reserves', async () => {
+  chain([keyEntry, sub('pro')], { paidWeeklyCapUsd: 11 });
+  const tooMuch = await run({ ...payOne, 'unit-usd': '15' });
+  assert.equal(tooMuch.code, 1, tooMuch.out);
+  assert.match(tooMuch.stderr, /spend cap reached: 0 of 11 USD this week/);
+  assert.equal(calls().length, 0);
+  assert.equal((await run({ ...payOne, 'unit-usd': '7.5' })).code, 0);
+  const [c] = calls();
+  assert.equal(c.argv[c.argv.indexOf('--max-budget-usd') + 1], '7.5');
+  // 7.5 and one more response of Sonnet: 200,000 tokens as a cache write (0.5) and 32,000 output tokens (0.32)
+  assert.deepEqual(ledgerRows(), [['reserve', 8.32], ['settle', 0.5]]);
+});
+
+test('--unit-minutes sets the time limit of the agent', async () => {
+  const { seen, spy } = spawnSpy();
+  assert.equal((await run({ ...one, 'unit-minutes': '120' }, { spawn: spy })).code, 0);
+  assert.equal(JSON.parse(seen[0].args.at(-1)).ms, 7_200_000);
+  assert.equal(seen[0].options.timeoutMs, 7_800_000);
+});
+
+test('a unit limit that is no usable amount is a usage error, and --unit-usd needs --paid', async () => {
+  chain([keyEntry, sub('pro')], { paidWeeklyCapUsd: 11 });
+  for (const [flags, pattern] of [
+    [{ ...payOne, 'unit-usd': '0' }, /--unit-usd needs a positive amount/],
+    [{ ...payOne, 'unit-usd': 'lots' }, /--unit-usd needs a positive amount/],
+    [{ ...one, 'unit-usd': '5' }, /--unit-usd needs --paid/],
+    [{ ...one, 'unit-minutes': '0' }, /--unit-minutes needs a number of minutes up to 1440/],
+    // past this a timer would overflow and end the agent at once
+    [{ ...one, 'unit-minutes': '1441' }, /--unit-minutes needs a number of minutes up to 1440/],
+  ]) {
+    const r = await run(flags);
+    assert.equal(r.code, 2, r.out);
+    assert.match(r.stderr, pattern);
+  }
+  assert.equal(calls().length, 0);
+});
+
 test('without --paid the agent gets none of the paid arguments and variables, and its token on the launcher stdin', async () => {
   const { seen, spy } = spawnSpy();
   assert.equal((await run(one, { spawn: spy })).code, 0);

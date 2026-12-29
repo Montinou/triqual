@@ -48,6 +48,7 @@ const MODEL_ID = /^claude-[a-z]+-\d{1,2}(-\d{1,2})?$/;
 const ROLE_NAME = /^[a-z]+(-[a-z]+)*$/;
 const RUN_RANGE = /^([1-9]\d{0,2})-([1-9]\d{0,2})$/;
 const TIMEOUT_SECONDS = 2400;
+const MAX_TIMEOUT_SECONDS = 86_400;
 const PROBE_TIMEOUT_MS = 60_000;
 const GIT_TIMEOUT_MS = 60_000;
 // The launcher's backstop beyond the agent's own limit.
@@ -63,7 +64,7 @@ const PAID_VAR = 'ANTHROPIC_API_KEY';
 const SUBSCRIPTION_VAR = 'CLAUDE_CODE_OAUTH_TOKEN';
 const credentialVar = (paid) => (paid ? PAID_VAR : SUBSCRIPTION_VAR);
 const HERE = dirname(fileURLToPath(import.meta.url));
-// A paid unit: the CLI's own limit in USD, a window of 200,000 input tokens as a cache write and 32,000 output tokens, which
+// A paid unit: the CLI's own limit in USD (when the caller sets none), a window of 200,000 input tokens as a cache write and 32,000 output tokens, which
 // the reserve covers with the limit, and the environment that keeps the CLI within them.
 export const UNIT_BUDGET_USD = 3;
 const UNIT_BYTES = 200_000;
@@ -181,7 +182,7 @@ const real = (path) => {
 };
 const clip = (s) => (String(s).length > 60 ? `${String(s).slice(0, 60)}...` : String(s));
 // What a unit reserves: its limit and one more response, the most the CLI can add after its check.
-const unitUsd = (model) => UNIT_BUDGET_USD + upperBoundUsd({ bytes: UNIT_BYTES, model, maxOutput: UNIT_OUTPUT, cached: true });
+const unitUsd = (model, budgetUsd) => budgetUsd + upperBoundUsd({ bytes: UNIT_BYTES, model, maxOutput: UNIT_OUTPUT, cached: true });
 // An amount in a message; `unknown` for a ledger that cannot be read.
 const usdText = (usd) => (usd === null ? 'unknown' : String(Number(usd.toFixed(4))));
 // A reply without both token counts reports no cost that can be trusted: its reserve stands, and it is never settled at 0.
@@ -260,7 +261,7 @@ function redact(file, credential) {
   if (text.includes(credential)) writeFileSync(file, text.replaceAll(credential, '[credential removed]'), { mode: 0o600 });
 }
 
-function parseOptions({ role, models, efforts, runs, concurrency }) {
+function parseOptions({ role, models, efforts, runs, concurrency, budgetUsd, timeoutSeconds }) {
   if (typeof role !== 'string' || !ROLE_NAME.test(role)) return { error: '--role needs a role name' };
   const list = (value) => [...new Set((value ?? []).filter(Boolean))];
   const ids = list(models);
@@ -273,6 +274,8 @@ function parseOptions({ role, models, efforts, runs, concurrency }) {
   const [from, to] = range ? [Number(range[1]), Number(range[2])] : [1, 0];
   if (from > to) return { error: '--runs needs <from>-<to>, such as 1-3' };
   if (!Number.isSafeInteger(concurrency) || concurrency < 1) return { error: '--concurrency needs a positive integer' };
+  if (!Number.isFinite(budgetUsd) || budgetUsd <= 0) return { error: '--unit-usd needs a positive amount' };
+  if (!(timeoutSeconds > 0 && timeoutSeconds <= MAX_TIMEOUT_SECONDS)) return { error: '--unit-minutes needs a number of minutes up to 1440' };
   const combos = ids.flatMap((model) => levels.map((effort) => ({ model, effort })));
   return { combos, runNumbers: Array.from({ length: to - from + 1 }, (_, i) => from + i) };
 }
@@ -300,12 +303,12 @@ function shortOf(room, authFile) {
 export async function runMatrix({
   role, models, efforts, roleFile, cases: caseIds, runs = '1-1', concurrency = 3, dryRun = false, evals, env = process.env,
   home, cwd = process.cwd(), spawn = spawnCapture, sandbox = { available: sandboxAvailable, wrap: sandboxed },
-  timeoutSeconds = TIMEOUT_SECONDS, paid = false, now = () => new Date(),
+  timeoutSeconds = TIMEOUT_SECONDS, budgetUsd = UNIT_BUDGET_USD, paid = false, now = () => new Date(),
 }) {
   const usage = (message) => ({ code: 2, summary: { message } });
   const refuse = (message) => ({ code: 1, summary: { message } });
 
-  const options = parseOptions({ role, models, efforts, runs, concurrency });
+  const options = parseOptions({ role, models, efforts, runs, concurrency, budgetUsd, timeoutSeconds });
   if (options.error) return usage(options.error);
   const file = roleFile === undefined ? defaultRoleFile(role, cwd) : resolve(cwd, roleFile);
   let roleText;
@@ -373,7 +376,7 @@ export async function runMatrix({
   if (paid) {
     try {
       const pendingNow = unitsFor(cases).filter(isPending);
-      if (pendingNow.length > 0) room = { ...capLeft({ authFile, now }), need: Math.min(...pendingNow.map((u) => unitUsd(u.id.model))) };
+      if (pendingNow.length > 0) room = { ...capLeft({ authFile, now }), need: Math.min(...pendingNow.map((u) => unitUsd(u.id.model, budgetUsd))) };
     } catch (err) { return refuse(err.message); }
   }
   const refusal = room === null ? null : shortOf(room, authFile);
@@ -518,7 +521,7 @@ export async function runMatrix({
   const spend = {
     authFile,
     command: 'matrix run',
-    estimate: (unit) => unitUsd(unit.id.model),
+    estimate: (unit) => unitUsd(unit.id.model, budgetUsd),
     cost: (result) => (result.unstarted === true ? 0 : result.usd ?? null),
     now,
   };
@@ -577,7 +580,7 @@ export async function runMatrix({
     // A paid agent gets the key from a file its key helper prints and removes; the file is written right before the launch.
     const keyFile = join(unit.root, 'api-key');
     if (paid) writeFileSync(keyFile, mask, { mode: 0o600 });
-    const limits = paid ? { budgetUsd: UNIT_BUDGET_USD, settings: helperSettings(keyFile) } : {};
+    const limits = paid ? { budgetUsd, settings: helperSettings(keyFile) } : {};
     const argv = sandbox.wrap([claudeBin, ...claudeArgs({ role, agents, model: id.model, effort: id.effort, pluginDir, ...limits })], { profileFile });
     const spec = JSON.stringify({ argv, input: ready.input, output, ms: timeoutSeconds * 1000 });
     const launchEnv = paid ? { ...envFor(unit), ...PAID_ENV } : envFor(unit, mask);

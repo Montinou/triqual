@@ -718,20 +718,20 @@ A fairness label is set by `screen`: to have a case judged again, remove its `fa
 - `matrix run --paid` uses the API-key entry and the cap, never the subscription: a paid entry with `ANTHROPIC_API_KEY`
   and no `ANTHROPIC_BASE_URL`,
   and `"paidWeeklyCapUsd"`. It is not a batch: it runs live agent sessions. Each unit has a
-  limit of 3 USD (`--max-budget-usd`), a context window of 200,000 tokens and 32,000 output tokens, and before it starts
-  it reserves those 3 USD plus an upper bound of one more request. When the week has no room for a unit the run ends with
+  limit of 3 USD (`--unit-usd <n>` sets another), a context window of 200,000 tokens and 32,000 output tokens, and before it starts
+  it reserves that limit plus an upper bound of one more request, so a high limit needs that much room in the week. When the week has no room for a unit the run ends with
   `spend cap reached: <spent> of <cap> USD this week; run again to finish`. With two models it can end while a unit of
   the cheaper one would still fit; running that model alone with `--models` uses the room left. A run that cannot pay for
   one unit refuses before any clone, and `--dry-run --paid` prints the room left.
 - A graded run is a line of `results.jsonl` with an outcome: `pass`; `tests-failed` (the hidden tests fail, or their command
   hits its time limit); `no-change` (the agent changed nothing that counts, that is nothing outside the setup, hidden-test
-  and support files; a failure in every rate); `timeout` (the agent reached its 40-minute limit after a model answered; a
+  and support files; a failure in every rate); `timeout` (the agent reached its time limit after a model answered; a
   failure in every rate); `refusal`; or `budget` (with `--paid`, the unit reached its own limit: it is not a `pass`, and
   `report` counts it in its own column). Each graded row also carries `status` (the first of the words `DONE`, `DONE_WITH_CONCERNS`, `BLOCKED` and `NEEDS_CONTEXT` in the agent's final text, or null) and `fair` (the case's label as the run read it: true, false or null). A case whose command names only some of its commit's test files grades part of its task.
 - A unit that does not grade is a line of `errors.jsonl` with a class, and a later run tries it again: `setup` (the setup
   or the clone failed), `serving` (an error from the API, or a time-out before any model answered), `model-mismatch` (another
   model answered than the one asked for) or `output-limit` (the output was cut at the token limit). Recorded units are skipped.
-- Time limits: the agent gets 2400 seconds; the repository's `setup` command gets its `timeoutSeconds` (default 600); the
+- Time limits: the agent gets 40 minutes (`--unit-minutes <m>` sets another, at most 1440); the repository's `setup` command gets its `timeoutSeconds` (default 600); the
   hidden tests get 600 seconds.
 - Each unit's stream output is kept at `<evals>/matrix/transcripts/<sha256>.jsonl`, where the name is the sha256 of the JSON
   array `[role, roleHash, model, effort, case, run]`. The unit's credential (the OAuth token, or with `--paid` the API
