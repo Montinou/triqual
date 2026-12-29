@@ -2,7 +2,7 @@
 // is checked on such a clone (the oracle and null check, stored in its case.json), so that a case the cleaning breaks is not
 // run. Each attempt of a unit gets a new root, a one-commit clone, the repository's setup, the agent under the sandbox profile
 // and the grade inside the same profile; a graded run is a row of results.jsonl and anything that is not the model's doing is a
-// row of errors.jsonl. Only subscription entries are used.
+// row of errors.jsonl. Only subscription entries are used, or with `paid` the API-key entry, each unit reserved in the weekly cap.
 // The messages it returns hold counts, ids and names, never case or transcript text. node: built-ins only.
 //
 // Setup, cloning and grading are synchronous, so they block this process while other agents run. Each agent therefore runs
@@ -18,8 +18,10 @@ import { tmpdir, userInfo } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  AuthError, ChainExhausted, LIMIT_NOTE, authPath, childEnv, isLimit, loadChain, withChain,
+  AuthError, ChainExhausted, LIMIT_NOTE, SpendStop, apiKeyEntry, authPath, childEnv, isLimit, loadChain, spendNote, usableChain,
+  withChain,
 } from './eval-auth.mjs';
+import { capLeft, upperBoundUsd } from './eval-spend.mjs';
 import { spawnCapture } from './eval-judge.mjs';
 import {
   agentsJson, claudeArgs, fillPrompt, hasEmptyToken, methodologyPluginDir, modelOk, sandboxNote, subscriptionEntries, writeShim,
@@ -56,11 +58,23 @@ const LOCK_TRIES = 30;
 const STORED_CHECKS = ['pass', 'passes-at-base', 'fails-at-original'];
 // The names of a settings `env` entry that would move a run to another credential or endpoint.
 const PROVIDER_SETTING = /^(ANTHROPIC_|CLAUDE_CODE_USE_|CLAUDE_CODE_OAUTH_TOKEN$)/;
+// The environment variable that carries the credential: the API key of a paid run, else the subscription's token.
+const PAID_VAR = 'ANTHROPIC_API_KEY';
+const SUBSCRIPTION_VAR = 'CLAUDE_CODE_OAUTH_TOKEN';
+const credentialVar = (paid) => (paid ? PAID_VAR : SUBSCRIPTION_VAR);
 const HERE = dirname(fileURLToPath(import.meta.url));
+// A paid unit: the CLI's own limit in USD, a window of 200,000 input tokens as a cache write and 32,000 output tokens, which
+// the reserve covers with the limit, and the environment that keeps the CLI within them.
+export const UNIT_BUDGET_USD = 3;
+const UNIT_BYTES = 200_000;
+const UNIT_OUTPUT = 32_000;
+const PAID_ENV = {
+  CLAUDE_CODE_DISABLE_1M_CONTEXT: '1', CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(UNIT_OUTPUT), CLAUDE_CODE_API_KEY_HELPER_TTL_MS: '86400000',
+};
 
 // Run by node with one JSON argument: starts `argv` as the leader of its own process group with stdin from the file `input`,
-// writes its stdout into the file `output` (0600) one whole line at a time, with the CLAUDE_CODE_OAUTH_TOKEN of its
-// environment replaced, and prints { code, timedOut } or { spawnError }. At `ms`, and again when the
+// writes its stdout into the file `output` (0600) one whole line at a time, with the text read from its own stdin replaced
+// (the credential, which is in no argument and no environment), and prints { code, timedOut } or { spawnError }. At `ms`, and again when the
 // leader exits, it stops and then kills what it can prove descends from the agent: Claude Code starts each shell command in
 // a group of its own, so killing the agent's group is not enough. It reads the process table every 200 ms; a process is
 // proven by its parent, or by a group a proven process was in, and stays known by pid and start time after it is
@@ -72,8 +86,8 @@ const spec = JSON.parse(process.argv[1]);
 const input = fs.openSync(spec.input, 'r');
 const output = fs.openSync(spec.output, 'w', 0o600);
 fs.fchmodSync(output, 0o600);
-const oauth = process.env.CLAUDE_CODE_OAUTH_TOKEN;
-const write = (text) => fs.writeFileSync(output, oauth ? text.split(oauth).join('[credential removed]') : text);
+const mask = fs.readFileSync(0, 'utf8');
+const write = (text) => fs.writeFileSync(output, mask ? text.split(mask).join('[credential removed]') : text);
 const child = spawn(spec.argv[0], spec.argv.slice(1), { detached: true, stdio: [input, 'pipe', 'ignore'] });
 // A token holds no newline, so a whole line holds all of it or none; the unfinished line is kept here.
 let partial = [];
@@ -166,6 +180,16 @@ const real = (path) => {
   try { return realpathSync(path); } catch { return null; }
 };
 const clip = (s) => (String(s).length > 60 ? `${String(s).slice(0, 60)}...` : String(s));
+// What a unit reserves: its limit and one more response, the most the CLI can add after its check.
+const unitUsd = (model) => UNIT_BUDGET_USD + upperBoundUsd({ bytes: UNIT_BYTES, model, maxOutput: UNIT_OUTPUT, cached: true });
+// An amount in a message; `unknown` for a ledger that cannot be read.
+const usdText = (usd) => (usd === null ? 'unknown' : String(Number(usd.toFixed(4))));
+// A reply without both token counts reports no cost that can be trusted: its reserve stands, and it is never settled at 0.
+const usageKnown = (usage) => Number.isFinite(usage?.input_tokens) && Number.isFinite(usage?.output_tokens);
+// A path as one word of a shell command.
+const shellWord = (path) => `'${path.replaceAll("'", "'\\''")}'`;
+// The settings of a paid run: the agent's key helper prints the key file and removes it, so the key is read once.
+const helperSettings = (file) => JSON.stringify({ apiKeyHelper: `cat ${shellWord(file)} && rm -f ${shellWord(file)}` });
 
 // plugins/roles/agents/<role>.md of the first git top level that holds it: of this command's directory, else of `cwd`.
 function defaultRoleFile(role, cwd) {
@@ -231,7 +255,7 @@ function providerSetting(clone) {
 
 // Replaces every occurrence of `credential` in the file, if there is one: the agent can print what it was given.
 function redact(file, credential) {
-  if (!existsSync(file)) return;
+  if (!credential || !existsSync(file)) return;
   const text = readFileSync(file, 'utf8');
   if (text.includes(credential)) writeFileSync(file, text.replaceAll(credential, '[credential removed]'), { mode: 0o600 });
 }
@@ -266,10 +290,17 @@ function unitsOf({ role, hash, cases, combos, runNumbers }) {
 
 const tally = (map, key) => { map[key] = (map[key] ?? 0) + 1; };
 
+// Why a unit that reserves `room.need` cannot start with the room `room` describes (capLeft and that reserve), or null.
+function shortOf(room, authFile) {
+  if (room.cap === null) return spendNote({ reason: 'no-cap' }, authFile);
+  if (room.spent === null || room.left < room.need) return spendNote({ reason: 'cap', cap: room.cap, spent: room.spent }, authFile);
+  return null;
+}
+
 export async function runMatrix({
   role, models, efforts, roleFile, cases: caseIds, runs = '1-1', concurrency = 3, dryRun = false, evals, env = process.env,
   home, cwd = process.cwd(), spawn = spawnCapture, sandbox = { available: sandboxAvailable, wrap: sandboxed },
-  timeoutSeconds = TIMEOUT_SECONDS,
+  timeoutSeconds = TIMEOUT_SECONDS, paid = false, now = () => new Date(),
 }) {
   const usage = (message) => ({ code: 2, summary: { message } });
   const refuse = (message) => ({ code: 1, summary: { message } });
@@ -335,6 +366,20 @@ export async function runMatrix({
     else due.push({ kase, entry, key });
   }
 
+  // With --paid and a unit left: the cap, what it has spent and the room left, against the smallest reserve of the units left.
+  // Asked before any clone or check, so a run that cannot pay for one unit makes none.
+  const authFile = authPath(env, home);
+  let room = null;
+  if (paid) {
+    try {
+      const pendingNow = unitsFor(cases).filter(isPending);
+      if (pendingNow.length > 0) room = { ...capLeft({ authFile, now }), need: Math.min(...pendingNow.map((u) => unitUsd(u.id.model))) };
+    } catch (err) { return refuse(err.message); }
+  }
+  const refusal = room === null ? null : shortOf(room, authFile);
+  const roomLine = room === null || room.cap === null
+    ? undefined : `room left ${usdText(room.spent === null ? null : room.left)} of ${usdText(room.cap)} USD this week`;
+
   // The cases that run are those whose check passed or that have none. Returns the units and their counts.
   const settle = () => {
     const failed = {};
@@ -354,8 +399,8 @@ export async function runMatrix({
     const perRepo = {};
     for (const kase of cases) tally(perRepo, kase.repoName);
     const noiseFloor = 1 / Math.sqrt(cases.length * options.runNumbers.length);
-    const message = left.join('; ') || undefined;
-    return { code: 0, summary: { ...summary, cases: perRepo, noiseFloor, message } };
+    const message = [left.join('; '), refusal].filter(Boolean).join('; ') || undefined;
+    return { code: 0, summary: { ...summary, cases: perRepo, noiseFloor, message, spend: roomLine } };
   };
   if (dryRun && due.length === 0) return dryReport();
 
@@ -364,17 +409,25 @@ export async function runMatrix({
   let chain = [];
   if (!dryRun) {
     try {
-      chain = subscriptionEntries(loadChain(authPath(env, home)));
-      if (hasEmptyToken(chain, home)) return refuse('a credential entry has an empty token');
+      const all = loadChain(authFile);
+      // With --paid, the one entry that may call the API (never a subscription); else the subscriptions.
+      const key = paid ? apiKeyEntry(usableChain(all, { paid: true, sessions: false })) : null;
+      chain = paid ? (key === null ? [] : [key]) : subscriptionEntries(all);
+      const name = credentialVar(paid);
+      if (hasEmptyToken(chain, home, name)) return refuse('a credential entry has an empty token');
     } catch (err) {
       if (err instanceof AuthError) return refuse(err.message);
       throw err;
     }
-    if (chain.length === 0) return refuse('no subscription entry in the credential chain (only CLAUDE_CODE_OAUTH_TOKEN entries that are not paid)');
+    if (chain.length === 0) {
+      const none = 'no subscription entry in the credential chain (only CLAUDE_CODE_OAUTH_TOKEN entries that are not paid)';
+      return refuse(paid ? 'no paid entry with an Anthropic API key' : none);
+    }
   }
   if (pluginDir === null || !existsSync(pluginDir)) return refuse('the methodology plugin is not installed at user scope');
   const claudeBin = findClaude(env);
   if (claudeBin === null && !dryRun) return refuse('claude is not on PATH');
+  if (refusal !== null && !dryRun) return refuse(refusal);
 
   // The preferences and the files of the account's own home must be closed, whatever HOME says.
   const accountHome = userInfo().homedir;
@@ -461,7 +514,15 @@ export async function runMatrix({
     } catch { /* not stored */ }
   };
 
-  const chained = withChain(chain, (job, entry) => job.attempt(entry));
+  // A paid attempt is reserved first. A unit that ended before its agent started costs 0; any other, what its result reports.
+  const spend = {
+    authFile,
+    command: 'matrix run',
+    estimate: (unit) => unitUsd(unit.id.model),
+    cost: (result) => (result.unstarted === true ? 0 : result.usd ?? null),
+    now,
+  };
+  const chained = withChain(chain, (job, entry) => job.attempt(entry), { spend });
   // Which case was not run for which setting, once each.
   const barred = new Set();
 
@@ -502,23 +563,34 @@ export async function runMatrix({
       rmSync(file, { force: true });
     }
     const ready = prepare(kase, unit);
-    if (ready === null) return { ...none, class: 'setup' };
+    if (ready === null) return { ...none, class: 'setup', unstarted: true };
     // Checked after setup, which can write these files.
     const setting = providerSetting(unit.clone);
     if (setting !== null) {
       barred.add(`case ${id.case}: ${setting}`);
-      return { ...none, class: 'setup' };
+      return { ...none, class: 'setup', unstarted: true };
     }
 
     const agents = agentsJson(roleText, role, id);
-    const argv = sandbox.wrap([claudeBin, ...claudeArgs({ role, agents, model: id.model, effort: id.effort, pluginDir })], { profileFile });
-    const oauth = childEnv(entry, {}, { home }).CLAUDE_CODE_OAUTH_TOKEN;
+    // The credential of this entry: the key of a paid run, else the subscription's token. It reaches the launcher on its stdin only.
+    const mask = childEnv(entry, {}, { home })[credentialVar(paid)] ?? '';
+    // A paid agent gets the key from a file its key helper prints and removes; the file is written right before the launch.
+    const keyFile = join(unit.root, 'api-key');
+    if (paid) writeFileSync(keyFile, mask, { mode: 0o600 });
+    const limits = paid ? { budgetUsd: UNIT_BUDGET_USD, settings: helperSettings(keyFile) } : {};
+    const argv = sandbox.wrap([claudeBin, ...claudeArgs({ role, agents, model: id.model, effort: id.effort, pluginDir, ...limits })], { profileFile });
     const spec = JSON.stringify({ argv, input: ready.input, output, ms: timeoutSeconds * 1000 });
-    const launched = await spawn(process.execPath, ['-e', LAUNCHER, spec], {
-      env: envFor(unit, oauth), cwd: unit.clone, timeoutMs: timeoutSeconds * 1000 + LAUNCHER_MARGIN_MS,
-    });
+    const launchEnv = paid ? { ...envFor(unit), ...PAID_ENV } : envFor(unit, mask);
+    let launched;
+    try {
+      launched = await spawn(process.execPath, ['-e', LAUNCHER, spec], {
+        env: launchEnv, cwd: unit.clone, timeoutMs: timeoutSeconds * 1000 + LAUNCHER_MARGIN_MS, input: mask,
+      });
+    } finally {
+      rmSync(keyFile, { force: true });
+    }
     // Before anything reads the transcript or fails on what the launcher said.
-    redact(output, oauth);
+    redact(output, mask);
     let ended;
     try { ended = JSON.parse(launched.stdout); } catch { throw new Stop('the agent launcher failed'); }
     if (ended.spawnError) throw new Stop(`the agent could not be started (${ended.spawnError})`);
@@ -533,15 +605,19 @@ export async function runMatrix({
       if (wrongModel(Object.fromEntries(modelsSeen.map((m) => [m, {}])))) return { ...none, modelsSeen, class: 'model-mismatch' };
       return { ...none, modelsSeen, seconds: timeoutSeconds, outcome: 'timeout' };
     }
-    if (isLimit(result)) return { limit: true };
     const figures = {
       modelsSeen,
       usage: result.usage ?? null,
-      usd: result.total_cost_usd ?? null,
+      usd: usageKnown(result.usage) ? result.total_cost_usd ?? null : null,
       seconds: typeof result.duration_ms === 'number' ? result.duration_ms / 1000 : null,
       turns: result.num_turns ?? null,
       resultText: result.result ?? null,
     };
+    // The budget stop is read before the limit and the serving error, which would make it an error that is paid for again on a rerun.
+    if (result.subtype === 'error_max_budget_usd') {
+      return wrongModel(result.modelUsage ?? {}) ? { ...figures, class: 'model-mismatch' } : { ...figures, outcome: 'budget' };
+    }
+    if (isLimit(result)) return { limit: true, usd: figures.usd };
     const stop = result.stop_reason;
     if (result.is_error === true && stop !== 'max_tokens' && stop !== 'refusal') return { ...figures, class: 'serving' };
     if (wrongModel(result.modelUsage ?? {})) return { ...figures, class: 'model-mismatch' };
@@ -553,7 +629,7 @@ export async function runMatrix({
       graded = gradeRun({
         repo: ready.source, clone: unit.clone, cloneBase: ready.base, kase: { ...kase, setupPaths: ready.setupPaths },
         // The tests run on what the agent wrote, and the agent can write what it was given.
-        env: envFor(unit), unit, profileFile, wrap: sandbox.wrap, outputFile: testOutput, mask: oauth,
+        env: envFor(unit), unit, profileFile, wrap: sandbox.wrap, outputFile: testOutput, mask,
       }).outcome;
     } catch {
       graded = 'setup-failed';
@@ -592,7 +668,7 @@ export async function runMatrix({
         drop(box.dir);
       }
     };
-    const { result, entry } = await chained.run({ attempt });
+    const { result, entry } = await chained.run({ id: job.id, attempt });
     const { outcome, class: errorClass, modelsSeen, usage: used, usd, seconds, turns, resultText } = result;
     const row = {
       v: 1, at: new Date().toISOString(), role, roleHash: hash, pluginVersion, claudeVersion, model: job.id.model, modelsSeen,
@@ -629,20 +705,35 @@ export async function runMatrix({
 
     let next = 0;
     let failure = null;
+    // The units a worker gave back at the cap: the others take them before the next unit of the list.
+    const back = [];
     const worker = async () => {
-      while (failure === null && next < pending.length) {
-        const job = pending[next];
-        next += 1;
-        try { await runUnit(job); } catch (err) { failure ??= err; }
+      while (failure === null) {
+        const job = back.shift() ?? (next < pending.length ? pending[next++] : undefined);
+        if (job === undefined) return;
+        try { await runUnit(job); } catch (err) {
+          if (err instanceof SpendStop && err.reason === 'cap') { back.push(job); return; }
+          failure ??= err;
+        }
       }
     };
     await Promise.all(Array.from({ length: Math.min(concurrency, pending.length) }, worker));
+    const unrun = back.length + pending.length - next;
     if (failure instanceof ChainExhausted) summary.message = `${LIMIT_NOTE} (tried: ${failure.tried.join(', ')}); run again to finish`;
     else if (failure instanceof Stop || failure instanceof AuthError) summary.message = failure.message;
+    else if (failure instanceof SpendStop) summary.message = spendNote(failure, authFile);
     else if (failure !== null) summary.message = `a unit failed (${failure?.code ?? failure?.name ?? 'error'})`;
+    else if (unrun > 0) {
+      const after = capLeft({ authFile, now });
+      summary.message = `${spendNote({ reason: 'cap', cap: after.cap, spent: after.spent }, authFile)}; run again to finish`;
+    }
+    if (paid) {
+      const after = capLeft({ authFile, now });
+      summary.spend = `usd ${usdText(after.spent)} of ${usdText(after.cap)}`;
+    }
     const skipped = barred.size > 0 ? `not run, ${[...barred].join('; ')}` : null;
     summary.message = [summary.message, skipped, ...left].filter(Boolean).join('; ') || undefined;
-    return { code: failure === null ? 0 : 1, summary };
+    return { code: failure === null && unrun === 0 ? 0 : 1, summary };
   } finally {
     drop(runRoot);
   }

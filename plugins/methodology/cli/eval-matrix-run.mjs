@@ -13,7 +13,7 @@ export const SUMMARY = 'run a role over models x efforts on the replay cases (ma
 const USAGE = [
   'usage:',
   '  triqual eval matrix run --role <R> --models <id,...> --efforts <level,...> [--role-file <path>] [--cases <id,...>]',
-  '                          [--runs <from-to>] [--concurrency <c>] [--dry-run]',
+  '                          [--runs <from-to>] [--concurrency <c>] [--dry-run] [--paid]',
   '      Runs role <R> on each replay case for every model and effort, sandboxed (macOS sandbox-exec), and grades it with the',
   '      hidden tests. A graded run is a line of <evals dir>/matrix/results.jsonl; setup failures, serving errors, another model',
   '      and output cut at the token limit go to errors.jsonl and are tried again on a rerun. Recorded units are skipped.',
@@ -24,7 +24,11 @@ const USAGE = [
   '      Before its first unit a case is checked on such a clone (the tests fail at base and pass at the original); one that does',
   '      not pass is not run and is printed with the result. --dry-run prints the units, the cases per repository and the noise',
   '      floor and starts no agent; it runs the checks too, about a minute per case, once.',
-  '      Only subscription entries of the credential chain are used; there is no paid option.',
+  '      Without --paid only subscription entries of the credential chain are used. --paid charges the units to its entry with an',
+  '      Anthropic API key (paid) instead: each unit is limited to 3 USD (--max-budget-usd) and 32,000 output tokens, and reserves',
+  '      its cost in paidWeeklyCapUsd of eval-auth.json before it starts; the run stops before a unit that would pass the cap and',
+  '      says how much is left. At effort max the unit limit cut 11 of 19 Opus 5.6 units on record. A unit that reaches 32,000',
+  '      output tokens in one response is an output-limit error, paid for again on a rerun.',
   '  triqual eval matrix run --help',
   '',
 ].join('\n');
@@ -33,10 +37,11 @@ const FLAGS = ['role', 'models', 'efforts', 'role-file', 'cases', 'runs', 'concu
 const clip = (s) => (s.length > 40 ? `${s.slice(0, 40)}...` : s);
 
 function parseArgs(argv) {
-  const opts = { dryRun: false };
+  const opts = { dryRun: false, paid: false };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--dry-run') { opts.dryRun = true; continue; }
+    if (arg === '--paid') { opts.paid = true; continue; }
     const m = /^--([a-z-]+)(?:=(.*))?$/s.exec(arg);
     if (!m || !FLAGS.includes(m[1])) return { error: `unknown argument ${clip(arg)}` };
     const value = m[2] ?? argv[++i];
@@ -49,13 +54,14 @@ function parseArgs(argv) {
 const counts = (map) => Object.keys(map).sort().map((k) => `${k} ${map[k]}`).join(', ') || 'none';
 
 function report(summary) {
+  const spend = summary.spend ? `${summary.spend}\n` : '';
   if (summary.cases) {
     const cases = Object.keys(summary.cases).sort().map((repo) => `cases ${repo} ${summary.cases[repo]}\n`).join('');
-    return `units ${summary.units}, already done ${summary.done}\n${cases}noise floor ${summary.noiseFloor.toFixed(3)}\n`;
+    return `units ${summary.units}, already done ${summary.done}\n${cases}noise floor ${summary.noiseFloor.toFixed(3)}\n${spend}`;
   }
   if (!summary.results) return '';
   const recorded = [summary.results, summary.errors].flatMap(Object.values).reduce((a, b) => a + b, 0);
-  return `units ${summary.units}: run ${recorded}, already done ${summary.done}\nresults ${counts(summary.results)}\nerrors ${counts(summary.errors)}\n`;
+  return `units ${summary.units}: run ${recorded}, already done ${summary.done}\nresults ${counts(summary.results)}\nerrors ${counts(summary.errors)}\n${spend}`;
 }
 
 export async function main(argv, {
@@ -78,6 +84,7 @@ export async function main(argv, {
     runs: opts.runs,
     concurrency: opts.concurrency === undefined ? undefined : Number(opts.concurrency),
     dryRun: opts.dryRun,
+    paid: opts.paid,
     evals: evalsDir(env, home),
     env,
     home,

@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync }
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import {
-  agentsJson, methodologyPluginDir, claudeArgs, fillPrompt, sandboxNote, writeShim, modelOk, subscriptionEntries,
+  agentsJson, methodologyPluginDir, claudeArgs, fillPrompt, hasEmptyToken, sandboxNote, writeShim, modelOk, subscriptionEntries,
 } from '../cli/lib/eval-matrix-agent.mjs';
 import { agentEnv, sandboxAvailable, sandboxProfile, sandboxed, unitDirs } from '../cli/lib/eval-matrix-sandbox.mjs';
 
@@ -66,6 +66,24 @@ test('claudeArgs carries the isolation flags and the model', () => {
 });
 
 test('the agent streams json', () => assert.match(claudeArgs(a).join(' '), /--output-format stream-json --verbose/));
+
+test('claudeArgs adds the budget and the settings only when they are given', () => {
+  const args = claudeArgs({ ...a, budgetUsd: 3, settings: '{"apiKeyHelper":"helper"}' });
+  assert.equal(args[args.indexOf('--max-budget-usd') + 1], '3');
+  assert.equal(args[args.indexOf('--settings') + 1], '{"apiKeyHelper":"helper"}');
+  const plain = claudeArgs(a);
+  assert.equal(plain.includes('--max-budget-usd') || plain.includes('--settings'), false);
+});
+
+test('hasEmptyToken looks at the variable it is given, and at the OAuth token by default', () => {
+  const home = '/invented/home';
+  const key = [{ name: 'api', env: { ANTHROPIC_API_KEY: 'k' }, paid: true }];
+  assert.equal(hasEmptyToken(key, home, 'ANTHROPIC_API_KEY'), false);
+  assert.equal(hasEmptyToken([{ name: 'api', env: { ANTHROPIC_API_KEY: '' }, paid: true }], home, 'ANTHROPIC_API_KEY'), true);
+  assert.equal(hasEmptyToken(key, home), true);
+  assert.equal(hasEmptyToken([{ name: 'pro', env: { CLAUDE_CODE_OAUTH_TOKEN: 'v' }, paid: false }], home), false);
+  assert.equal(hasEmptyToken([{ name: 'pro', env: { CLAUDE_CODE_OAUTH_TOKEN: '' }, paid: false }], home), true);
+});
 
 test('fillPrompt', () => {
   assert.equal(fillPrompt('{{WORK}}/a {{CASE}}/files/b {{WORK}}', { work: '/w', caseDir: '/c' }), '/w/a /c/files/b /w');

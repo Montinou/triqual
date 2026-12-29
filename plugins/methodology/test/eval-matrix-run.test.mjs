@@ -14,6 +14,7 @@ import { sandboxNote } from '../cli/lib/eval-matrix-agent.mjs';
 import { casesDir, loadCases, writeCaseJson } from '../cli/lib/eval-matrix-cases.mjs';
 import { readErrors, readResults, roleHash, testOutputPath, transcriptPath } from '../cli/lib/eval-matrix-results.mjs';
 import { loadReplayRepos, replayReposPath } from '../cli/lib/eval-matrix-repos.mjs';
+import { spawnCapture } from '../cli/lib/eval-judge.mjs';
 import { cleanCheckKey } from '../cli/lib/eval-matrix-run.mjs';
 import { sandboxAvailable } from '../cli/lib/eval-matrix-sandbox.mjs';
 import { personalNames } from '../cli/lib/eval-renders.mjs';
@@ -59,12 +60,12 @@ log({
   shim: fs.readFileSync(path.join(process.env.PATH.split(':')[0], 'triqual'), 'utf8'),
 });
 const emit = (line) => process.stdout.write(JSON.stringify(line) + '\\n');
-const used = mode === 'other-model' ? 'claude-opus-5-5' : model;
+const used = mode === 'other-model' || mode === 'budget-other-model' ? 'claude-opus-5-5' : model;
 emit({ type: 'system', subtype: 'init' });
 if (mode !== 'stall') emit({ type: 'assistant', message: { model: used, content: [{ type: 'text', text: 'SECRET-BRIEF-MARKER' }] } });
 const result = (extra = {}) => emit({
   type: 'result', is_error: false, stop_reason: 'end_turn', result: 'SECRET-BRIEF-MARKER', modelUsage: { [used]: {} },
-  usage: { input_tokens: 10, output_tokens: 5 }, total_cost_usd: 0.5, num_turns: 3, duration_ms: 1500, ...extra,
+  usage: { input_tokens: 10, output_tokens: 5 }, total_cost_usd: plan.usd ?? 0.5, num_turns: 3, duration_ms: 1500, ...extra,
 });
 const original = () => fs.writeFileSync('src/b.mjs', 'export function mul(a, b) { return a * b; }\\n');
 // What Claude Code's Bash tool does: a command in its own process group. It ends on its own after 15 s.
@@ -100,7 +101,19 @@ else if (mode === 'max-tokens') { original(); result({ stop_reason: 'max_tokens'
 else if (mode === 'no-usage') { original(); result({ modelUsage: undefined }); }
 else if (mode === 'nothing') result();
 else if (mode === 'blocked') result({ result: 'BLOCKED: the file is missing' });
-else { original(); result(); }
+else if (mode === 'bare-usage') { original(); result({ usage: plan.usage, total_cost_usd: 0 }); }
+else if (mode === 'limit-bare-usage') result({ is_error: true, api_error: 'usage_limit_reached', result: "You've hit your limit", usage: plan.usage, total_cost_usd: 0 });
+else if (mode === 'budget' || mode === 'budget-other-model') result({ subtype: 'error_max_budget_usd', is_error: true });
+else if (mode === 'limit-cost') result({ is_error: true, api_error: 'usage_limit_reached', result: "You've hit your limit", modelUsage: {}, total_cost_usd: 0.7 });
+else if (mode === 'helper') {
+  // Asks the key helper of its settings twice, as Claude Code would, logs what each call printed and prints it into the stream.
+  const ask = () => require('node:child_process').spawnSync('/bin/sh', ['-c', JSON.parse(arg('--settings')).apiKeyHelper], { encoding: 'utf8' }).stdout;
+  const got = [ask(), ask()];
+  log({ helper: got });
+  emit({ type: 'user', message: { content: [{ type: 'tool_result', content: 'HELPER ' + got.join(' AGAIN ') }] } });
+  original();
+  result();
+} else { original(); result(); }
 `;
 
 const git = (cwd, ...args) => {
@@ -183,7 +196,7 @@ const addCase = (id, over = {}) => {
   }));
 };
 const plan = (p) => put(join(fakeDir, 'plan.json'), JSON.stringify(p));
-const chain = (entries) => put(f.env.TRIQUAL_EVAL_AUTH_FILE, JSON.stringify({ chain: entries }));
+const chain = (entries, top = {}) => put(f.env.TRIQUAL_EVAL_AUTH_FILE, JSON.stringify({ ...top, chain: entries }));
 const OAUTH_VAR = 'CLAUDE_CODE_OAUTH_TOKEN';
 const sub = (name) => ({ name, env: { [OAUTH_VAR]: `tok-${name}` } });
 // A stored check is current for one entry, so the cases that have one are stamped for the new one.
@@ -438,7 +451,6 @@ test('no usable subscription entry, no sandbox or an alias is refused before any
   await refused({ models: 'sonnet' }, {}, 2, /full model id/);
   await refused({ models: 'claude-sonnet' }, {}, 2, /full model id/);
   await refused({ efforts: 'huge' }, {}, 2, /effort/);
-  await refused({ paid: true }, {}, 2, /unknown argument/);
   await refused({ runs: '2-1' }, {}, 2, /--runs/);
   await refused({ concurrency: '0' }, {}, 2, /--concurrency/);
   await refused({ cases: 'nope' }, {}, 2, /unknown case nope/);
@@ -974,4 +986,168 @@ test('dry-run checks what a run would check, needs no claude and no credential, 
   assert.equal('cleanCheck' in caseDoc('case-u'), false);
   assert.equal(calls().length, 0);
   assert.equal(existsSync(join(f.evals, 'matrix')), false);
+});
+
+// --paid: the API-key entry, the weekly cap and the ledger. The stub's cost of a unit is `usd` of its plan (0.5 by default).
+const keyEntry = { name: 'api', paid: true, env: { ANTHROPIC_API_KEY: 'paid-key' } };
+const payOne = { ...one, paid: true };
+const ledger = () => lines(join(f.dir, 'eval-spend.jsonl')).map((l) => JSON.parse(l));
+const ledgerRows = () => ledger().map((l) => [l.kind, Number(l.usd.toFixed(4))]);
+const spawnSpy = () => {
+  const seen = [];
+  const spy = (bin, args, options) => { seen.push({ args, options }); return spawnCapture(bin, args, options); };
+  return { seen, spy };
+};
+
+test('--paid is refused before any clone without an API-key entry, a cap, a key or room for a unit', async () => {
+  const refused = async (top, entries, pattern, flags = payOne) => {
+    chain(entries, top);
+    const r = await run(flags);
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.stderr, pattern);
+    assert.equal(clonesMade(), 0);
+    assert.equal(calls().length, 0);
+  };
+  await refused({ paidWeeklyCapUsd: 11 }, [sub('pro')], /no paid entry with an Anthropic API key/);
+  await refused({ paidWeeklyCapUsd: 11 }, [{ name: 'api', paid: true, env: { ANTHROPIC_API_KEY: '' } }], /a credential entry has an empty token/);
+  await refused({}, [keyEntry, sub('pro')], /no spend cap: set "paidWeeklyCapUsd" in /);
+  await refused({ paidWeeklyCapUsd: 3 }, [keyEntry, sub('pro')], /spend cap reached: 0 of 3 USD this week/);
+  await refused({ paidWeeklyCapUsd: 11 }, [keyEntry, sub('pro')], /no price for model: claude-sonnet-4-5/, { ...payOne, models: 'claude-sonnet-4-5' });
+});
+
+test('--dry-run --paid prints the room left and ends nothing, with a cap or without one', async () => {
+  chain([keyEntry, sub('pro')], { paidWeeklyCapUsd: 3 });
+  const short = await run({ ...payOne, 'dry-run': true });
+  assert.equal(short.code, 0, short.out);
+  assert.match(short.stdout, /^room left 3 of 3 USD this week$/m);
+  chain([keyEntry, sub('pro')], { paidWeeklyCapUsd: 11 });
+  assert.match((await run({ ...payOne, 'dry-run': true })).stdout, /^room left 11 of 11 USD this week$/m);
+  chain([keyEntry, sub('pro')]);
+  const none = await run({ ...payOne, 'dry-run': true });
+  assert.equal(none.code, 0, none.out);
+  assert.match(none.stderr, /no spend cap: set "paidWeeklyCapUsd"/);
+  assert.equal(calls().length, 0);
+  assert.equal(existsSync(join(f.evals, 'matrix')), false);
+});
+
+test('a paid unit has neither key nor token in its environment, the key on the launcher stdin, and the limits it is given', async () => {
+  chain([keyEntry, sub('pro')], { paidWeeklyCapUsd: 11 });
+  const { seen, spy } = spawnSpy();
+  const r = await run(payOne, { spawn: spy });
+  assert.equal(r.code, 0, r.out);
+  const [c] = calls();
+  for (const key of ['ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN']) assert.equal(key in c.env, false, key);
+  assert.equal(c.argv[c.argv.indexOf('--max-budget-usd') + 1], '3');
+  const limits = ['CLAUDE_CODE_DISABLE_1M_CONTEXT', 'CLAUDE_CODE_MAX_OUTPUT_TOKENS', 'CLAUDE_CODE_API_KEY_HELPER_TTL_MS'];
+  assert.deepEqual(limits.map((key) => c.env[key]), ['1', '32000', '86400000']);
+  assert.equal(seen[0].options.input, 'paid-key');
+  assert.equal(JSON.stringify([seen[0].args, seen[0].options.env, c.argv]).includes('paid-key'), false);
+});
+
+test('without --paid the agent gets none of the paid arguments and variables, and its token on the launcher stdin', async () => {
+  const { seen, spy } = spawnSpy();
+  assert.equal((await run(one, { spawn: spy })).code, 0);
+  const [c] = calls();
+  assert.equal(c.argv.includes('--max-budget-usd') || c.argv.includes('--settings'), false);
+  for (const key of ['CLAUDE_CODE_DISABLE_1M_CONTEXT', 'CLAUDE_CODE_MAX_OUTPUT_TOKENS', 'CLAUDE_CODE_API_KEY_HELPER_TTL_MS']) {
+    assert.equal(key in c.env, false, key);
+  }
+  assert.equal(c.env.CLAUDE_CODE_OAUTH_TOKEN, 'tok-pro');
+  assert.equal(seen[0].options.input, 'tok-pro');
+});
+
+test('the agent reads the key once from its key helper, and the key is masked wherever it is printed', async () => {
+  chain([keyEntry, sub('pro')], { paidWeeklyCapUsd: 11 });
+  plan({ byCase: { 'case-a': 'helper' } });
+  addCase('case-a', { testCommand: 'echo printed paid-key; node --test test/b.test.mjs' });
+  const r = await run(payOne);
+  assert.equal(r.code, 0, r.out);
+  assert.doesNotMatch(r.out, /paid-key/);
+  assert.deepEqual(claudeLog().find((x) => x.helper)?.helper, ['paid-key', '']);
+  const [kept] = transcripts();
+  const text = readFileSync(kept, 'utf8');
+  assert.doesNotMatch(text, /paid-key/);
+  assert.match(text, /\[credential removed\]/);
+  const id = { role: 'tdd-implementer', roleHash: roleHash(ROLE_TEXT), model: S, effort: 'low', case: 'case-a', run: 1 };
+  assert.match(readFileSync(testOutputPath(f.evals, id), 'utf8'), /^printed \[credential removed\]$/m);
+  assert.deepEqual(readResults(f.evals).map((x) => x.outcome), ['pass']);
+});
+
+test('the key file is gone before the grade when the agent never asked for the key', async () => {
+  chain([keyEntry, sub('pro')], { paidWeeklyCapUsd: 11 });
+  addCase('case-a', { testCommand: 'test ! -e ../api-key && node --test test/b.test.mjs' });
+  const r = await run(payOne);
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(readResults(f.evals).map((x) => x.outcome), ['pass']);
+});
+
+test('a capped run stops with the room it has, never settles past the cap, and says how to finish', async () => {
+  chain([keyEntry, sub('pro')], { paidWeeklyCapUsd: 11 });
+  plan({ usd: 1 });
+  const flags = { models: S, efforts: 'low', runs: '1-5', concurrency: 3, paid: true };
+  const r = await run(flags);
+  assert.equal(r.code, 1, r.out);
+  assert.equal(readResults(f.evals).length, 8);
+  assert.match(r.stderr, /spend cap reached: 8 of 11 USD this week; run again to finish/);
+  assert.match(r.stdout, /^usd 8 of 11$/m);
+  assert.equal(ledger().filter((l) => l.kind === 'settle').reduce((t, l) => t + l.usd, 0), 8);
+
+  rmSync(join(f.evals, 'matrix'), { recursive: true, force: true });
+  rmSync(join(f.dir, 'eval-spend.jsonl'));
+  const fits = await run({ ...flags, runs: '1-4' });
+  assert.equal(fits.code, 0, fits.out);
+  assert.equal(readResults(f.evals).length, 8);
+  assert.match(fits.stdout, /^usd 8 of 11$/m);
+});
+
+test('a unit that stops at its budget is a budget row and is not run again; another model is a model-mismatch', async () => {
+  chain([keyEntry, sub('pro')], { paidWeeklyCapUsd: 11 });
+  plan({ byCase: { 'case-a': 'budget' } });
+  assert.equal((await run(payOne)).code, 0);
+  const [row] = readResults(f.evals);
+  assert.deepEqual([row.outcome, row.usd, row.usage], ['budget', 0.5, { input_tokens: 10, output_tokens: 5 }]);
+  const before = calls().length;
+  assert.equal((await run(payOne)).code, 0);
+  assert.equal(calls().length, before);
+
+  rmSync(join(f.evals, 'matrix'), { recursive: true, force: true });
+  plan({ byCase: { 'case-a': 'budget-other-model' } });
+  assert.equal((await run(payOne)).code, 0);
+  assert.deepEqual(readErrors(f.evals).map((e) => [e.class, e.modelsSeen]), [['model-mismatch', ['claude-opus-5-5']]]);
+});
+
+test('the ledger settles a limit at its cost, a unit whose setup fails at 0, and a timeout keeps its reserve', async () => {
+  chain([keyEntry, sub('pro')], { paidWeeklyCapUsd: 11 });
+  plan({ byCase: { 'case-a': 'limit-cost' } });
+  const limited = await run(payOne);
+  assert.equal(limited.code, 1, limited.out);
+  assert.match(limited.stderr, /every credential entry hit a usage limit \(tried: api\)/);
+  assert.deepEqual(ledgerRows(), [['reserve', 3.82], ['settle', 0.7]]);
+
+  rmSync(join(f.dir, 'eval-spend.jsonl'));
+  repos({ setup: 'false' });
+  plan({});
+  assert.equal((await run(payOne)).code, 0);
+  assert.deepEqual(ledgerRows(), [['reserve', 3.82], ['settle', 0]]);
+
+  rmSync(join(f.dir, 'eval-spend.jsonl'));
+  repos(SETUP());
+  plan({ byCase: { 'case-a': 'hang' } });
+  assert.equal((await run(payOne, { timeoutSeconds: 2 })).code, 0);
+  assert.deepEqual(ledgerRows(), [['reserve', 3.82]]);
+});
+
+test('a reply without both token counts keeps its reserve, also on a limit, and is never settled at 0', async () => {
+  chain([keyEntry, sub('pro')], { paidWeeklyCapUsd: 11 });
+  const shapes = [{}, { service_tier: 'standard' }, { input_tokens: null, output_tokens: null }, { input_tokens: 10 }, { output_tokens: 5 }];
+  for (const usage of shapes) {
+    for (const [mode, code] of [['bare-usage', 0], ['limit-bare-usage', 1]]) {
+      rmSync(join(f.dir, 'eval-spend.jsonl'), { force: true });
+      rmSync(join(f.evals, 'matrix'), { recursive: true, force: true });
+      plan({ usage, byCase: { 'case-a': mode } });
+      const where = `${mode} ${JSON.stringify(usage)}`;
+      assert.equal((await run(payOne)).code, code, where);
+      assert.deepEqual(ledgerRows(), [['reserve', 3.82]], where);
+    }
+  }
 });
