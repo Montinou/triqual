@@ -6,8 +6,9 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { appendPrivate, askModel } from './eval-ask.mjs';
-import { childEnv, withChain } from './eval-auth.mjs';
+import { batchAnswer, collectBatch, runBatch } from './eval-batch.mjs';
+import { appendPrivate, askModel, NEVER_PAID_NOTE } from './eval-ask.mjs';
+import { apiKeyEntry, childEnv, spendNote, usableChain, withChain } from './eval-auth.mjs';
 import { hasEmptyToken, methodologyPluginDir, subscriptionEntries } from './eval-matrix-agent.mjs';
 import { readJsonl } from './eval-store.mjs';
 import { loadCases, namesLostBrief, writeCaseJson } from './eval-matrix-cases.mjs';
@@ -17,10 +18,14 @@ import { validateCase } from './eval-matrix-grade.mjs';
 import { gitEnv, isExcluded, runShell, sourceRepo } from './eval-matrix-repos.mjs';
 import { briefPaths } from './eval-matrix-text.mjs';
 import { agentEnv, installDirs, sandboxAvailable, sandboxPath, sandboxProfile, sandboxed, unitDirs } from './eval-matrix-sandbox.mjs';
+import { capLeft } from './eval-spend.mjs';
 
 export const SCREEN_MODEL = 'claude-fable-5-2';
 // A case whose diff (added plus removed lines, the excluded paths not counted) is larger than this is not asked: it is skipped.
 export const SCREEN_MAX_CHANGED = 800;
+// The output cap of one question on the batch path.
+const BATCH_MAX_TOKENS = 8000;
+const NO_API_KEY = 'no paid entry with an Anthropic API key';
 
 const GIT_TIMEOUT_MS = 60_000;
 const GIT_MAX_BUFFER = 256 * 1024 * 1024;
@@ -112,9 +117,6 @@ function git(repo, args) {
   return r.stdout;
 }
 
-// What the model reads, as { title, text }: the brief, with the tracked files it names as they are at base, the hidden tests,
-// the original diff and the base version of the files it touches. git applies the exclude list as literal paths, as the clone
-// did, so nothing at or under one of them is read.
 // The git command and the revision range of a case's diff: what the model reads and what the size limit counts.
 function diffArgs(kase, entry) {
   const diff = ['diff', '--no-renames', '--no-ext-diff', '--no-textconv', '--no-color'];
@@ -122,6 +124,9 @@ function diffArgs(kase, entry) {
   return { diff, range };
 }
 
+// What the model reads, as { title, text }: the brief, with the tracked files it names as they are at base, the hidden tests,
+// the original diff and the base version of the files it touches. git applies the exclude list as literal paths, as the clone
+// did, so nothing at or under one of them is read.
 function caseParts(kase, { repo, entry }) {
   const { diff, range } = diffArgs(kase, entry);
   const rows = git(repo, [...diff, '--name-status', '-z', ...range]).split('\0');
@@ -171,26 +176,148 @@ function fairness({ verdict, quotes }, material) {
 }
 
 const sha256 = (text) => createHash('sha256').update(text).digest('hex');
+const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+// An answer in the schema's shape: a verdict of the enum, quotes that are strings and a why.
+const isAnswer = (a) => isObject(a) && SCHEMA.properties.verdict.enum.includes(a.verdict)
+  && Array.isArray(a.quotes) && a.quotes.every((q) => typeof q === 'string') && typeof a.why === 'string';
+// A case that is sent as stored: its brief is there and cleaning leaves it as it is.
+const sendable = (kase, clean, pluginDir) => !changedByCleaning(kase, clean) && !namesLostBrief(kase.prompt, pluginDir);
+
+// The added plus removed lines of a case, or null when its diff cannot be read.
+function linesOf(kase, repos) {
+  try {
+    const source = sourceOf(kase, repos);
+    return source ? changedLines(kase, source) : null;
+  } catch {
+    return null;
+  }
+}
+
+// The request of one question on the batch path: the model, the schema as the output format, the question as the message.
+const paramsOf = (model, input) => ({
+  model, max_tokens: BATCH_MAX_TOKENS, output_config: { format: { type: 'json_schema', schema: SCHEMA } },
+  messages: [{ role: 'user', content: input }],
+});
+
+// The subscription entries a call may use; throws without one (a paid entry is never asked) or with an empty token.
+function subscriptionsOf(chain, env, home) {
+  const entries = subscriptionEntries(chain);
+  if (entries.length === 0) throw new Error(NEVER_PAID_NOTE);
+  if (hasEmptyToken(entries, env.HOME || home)) throw new Error('a credential entry has an empty token');
+  return entries;
+}
+
+// What the paid path needs before a check or a question: a weekly cap, and a paid entry that may call the API.
+function paidPreflight(chain, authFile, now) {
+  if (capLeft({ authFile, now }).cap === null) throw new Error(spendNote({ reason: 'no-cap' }, authFile));
+  if (apiKeyEntry(usableChain(chain, { paid: true, sessions: false })) === null) throw new Error(NO_API_KEY);
+}
+
+// One call of the model per question on the subscription entries; a limit moves to the next entry (withChain).
+function askerOf(entries, { model, spawn, env, home }) {
+  return withChain(entries, async (input, entry) => {
+    const cwd = mkdtempSync(join(tmpdir(), 'eval-matrix-screen-ask-'));
+    try {
+      return await askModel({
+        model, input, schema: SCHEMA, spawn, cwd, env: childEnv(entry, env, { home: env.HOME || home }),
+        bin: env.TRIQUAL_CLAUDE_BIN || 'claude',
+      });
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+}
+
+// The fields a command reports after its answers: the answers with no usable output, the units not answered, the batch's stop
+// and note, and on the paid path the cap and the spend after the run (null otherwise).
+function tailOf({ errors = 0, left = 0, stop = null, note = null }, { paid, authFile, now }) {
+  const { cap, spent } = paid ? capLeft({ authFile, now }) : { cap: null, spent: null };
+  return { errors, left, stop, note, cap, spent };
+}
+
+// Stores one answer of a case: its label (`fair`, `fairWhy`, unless `compare`) when the verdict is decided, and one log line.
+// Returns the verdict.
+function record(kase, { answer, material, question, role, model, logFile, now, compare, batch, usage, usd, auth }) {
+  const fair = fairness(answer, material);
+  const verdict = fair === null ? 'unknown' : fair ? 'fair' : 'unfair';
+  if (!compare && fair !== null) store(kase, { fair, fairWhy: String(answer.why ?? '') });
+  appendPrivate(logFile, {
+    v: 1, at: now().toISOString(), role, case: kase.id, model, verdict, question, compare,
+    ...(compare ? { stored: kase.fair } : {}), usage, usd, auth, ...(batch === undefined ? {} : { batch }),
+  });
+  return verdict;
+}
+
+// The onResult of the batch library. The case is read from disk when its answer comes in, since the batch may have waited for
+// an hour: a unit's answer is stored only when its case still holds the question the batch was sent with, and a case already
+// logged for this batch is not written again. It never throws: a failure is an unusable answer, and a case that cannot be
+// read or stored is recorded in `failed`.
+function batchHandler({ out, evals, repos, clean, role, model, logFile, now, compare }) {
+  const logged = new Map(readJsonl(logFile).rows.filter((r) => typeof r.batch === 'string').map((r) => [`${r.case}|${r.batch}`, r.verdict]));
+  const failed = (id) => {
+    out.failed.push(id);
+    return false;
+  };
+  return (meta, got) => {
+    try {
+      const kase = loadCases(evals, { role }).find((c) => c.id === meta.case);
+      const question = kase ? screenQuestion(kase, { repos, clean }) : null;
+      if (question === null || sha256(question.input) !== meta.question) return failed(meta.case);
+      const key = `${meta.case}|${got.batchId}`;
+      if (!logged.has(key)) {
+        const { ended, value } = batchAnswer(got.message);
+        if (!ended || !isAnswer(value)) return failed(meta.case);
+        logged.set(key, record(kase, {
+          answer: value, material: question.material, question: meta.question, role, model, logFile, now, compare,
+          batch: got.batchId, usage: got.usage, usd: got.usd, auth: got.entry,
+        }));
+      }
+      out[logged.get(key)].push(meta.case);
+      return true;
+    } catch {
+      out.failed.push(meta.case);
+      return false;
+    }
+  };
+}
+
+// The paid path's start, shared by both commands: the job of `name` is collected first. Its stop is the command's outcome
+// (`{ stopped }`); otherwise the paid entry and the cap are checked and the collect's errors are returned. The units the
+// collect left unanswered are not counted here: a command asks them again in its own batch, whose `left` counts them.
+async function collectFirst({ evals, name, chain, authFile, onResult, fetch, home, sleep, now, paid }) {
+  const job = await collectBatch({ evals, name, chain, authFile, onResult, fetch, home, sleep, now });
+  if (job !== null && job.stop !== null) return { stopped: tailOf(job, { paid, authFile, now }) };
+  paidPreflight(chain, authFile, now);
+  return { errors: job?.errors ?? 0 };
+}
 
 // Screens the role's cases and returns the ids per outcome: `checked` went through the oracle and null check, `failed` did not
 // pass it or could not be asked, `skipped` has a diff over SCREEN_MAX_CHANGED lines, and `fair`, `unfair` and `unknown` are the
 // model's answers of this call. Each answer is logged to <evals>/matrix/screen.jsonl, and an `unknown` logged for the same case,
-// model and question is not asked again. Only subscription entries of `chain` are used; throws without one, without a sandbox,
-// or (ChainExhausted) when all of them hit a limit.
-export async function screenCases({ role, evals, repos, env, home, chain, spawn, sandbox = SANDBOX, now = () => new Date() }) {
+// model and question is not asked again. Without `paid` the questions go one call each on a subscription entry of `chain`
+// (throws without one, without a sandbox, or with ChainExhausted when all of them hit a limit). With `paid` they go as one batch
+// of the paid entry, named by the role and model; the batch is collected first, and a stop ends the command there.
+export async function screenCases({ role, model = SCREEN_MODEL, evals, repos, env, home, chain, spawn, sandbox = SANDBOX, now = () => new Date(), paid = false, authFile, fetch, sleep }) {
   if (!sandbox.available()) throw new Error('no sandbox: /usr/bin/sandbox-exec is needed');
-  const entries = subscriptionEntries(chain);
-  if (entries.length === 0) throw new Error('the credential chain has no subscription entry (a paid entry is never used)');
-  if (hasEmptyToken(entries, env.HOME || home)) throw new Error('a credential entry has an empty token');
+  const entries = paid ? [] : subscriptionsOf(chain, env, home);
   // What the model reads is cleaned as one text; a names list that cannot be read throws here, before any case is loaded.
   const clean = cleanerOf(evals);
   const out = { checked: [], failed: [], fair: [], unfair: [], unknown: [], skipped: [] };
+  const logFile = join(evals, 'matrix', 'screen.jsonl');
+  const name = `screen-${role}-${model}`;
+  const onResult = paid ? batchHandler({ out, evals, repos, clean, role, model, logFile, now, compare: false }) : null;
+  let errors = 0;
+  if (paid) {
+    const first = await collectFirst({ evals, name, chain, authFile, onResult, fetch, home, sleep, now, paid });
+    if (first.stopped) return { out, ...first.stopped };
+    ({ errors } = first);
+  }
+  // The cases are read after the collect, so a label it stored is seen and a case edited during the wait is read as it is now.
   // A case whose brief is not there, or that cleaning would change, cannot be sent as it is: it is neither checked nor asked,
   // and stays as it was. A case file that cannot be read throws (the read error stops the screen).
   const pluginDir = methodologyPluginDir(env.HOME || home);
   const cases = loadCases(evals, { role }).filter((kase) => {
-    const changed = changedByCleaning(kase, clean);
-    if (!changed && !namesLostBrief(kase.prompt, pluginDir)) return true;
+    if (sendable(kase, clean, pluginDir)) return true;
     out.failed.push(kase.id);
     return false;
   });
@@ -216,27 +343,12 @@ export async function screenCases({ role, evals, repos, env, home, chain, spawn,
     rmSync(runRoot, { recursive: true, force: true });
   }
 
-  const asker = withChain(entries, async (input, entry) => {
-    const cwd = mkdtempSync(join(tmpdir(), 'eval-matrix-screen-ask-'));
-    try {
-      return await askModel({
-        model: SCREEN_MODEL, input, schema: SCHEMA, spawn, cwd, env: childEnv(entry, env, { home: env.HOME || home }),
-        bin: env.TRIQUAL_CLAUDE_BIN || 'claude',
-      });
-    } finally {
-      rmSync(cwd, { recursive: true, force: true });
-    }
-  });
-  const logFile = join(evals, 'matrix', 'screen.jsonl');
   const logged = readJsonl(logFile).rows;
   const isLoggedUnknown = (kase, question) => logged.some((row) => row.compare === false && row.verdict === 'unknown'
-    && row.case === kase.id && row.model === SCREEN_MODEL && row.question === question);
+    && row.case === kase.id && row.model === model && row.question === question);
+  const items = [];
   for (const kase of cases.filter((c) => c.check === 'pass' && typeof c.fair !== 'boolean')) {
-    let lines = null;
-    try {
-      const source = sourceOf(kase, repos);
-      lines = source && changedLines(kase, source);
-    } catch { /* counted as failed */ }
+    const lines = linesOf(kase, repos);
     if (lines > SCREEN_MAX_CHANGED) {
       out.skipped.push(kase.id);
       continue;
@@ -247,21 +359,116 @@ export async function screenCases({ role, evals, repos, env, home, chain, spawn,
       continue;
     }
     const hash = sha256(question.input);
-    if (isLoggedUnknown(kase, hash)) continue;
+    if (!isLoggedUnknown(kase, hash)) items.push({ kase, question, hash });
+  }
+
+  if (paid) {
+    const units = items.map(({ kase, question, hash }) => ({ meta: { case: kase.id, question: hash }, params: paramsOf(model, question.input) }));
+    const r = await runBatch({ evals, name, command: 'screen', chain, sessions: false, authFile, model, units, onResult, fetch, home, sleep, now });
+    return { out, ...tailOf({ errors: errors + r.errors, left: r.left, stop: r.stop, note: r.note }, { paid, authFile, now }) };
+  }
+  const asker = askerOf(entries, { model, spawn, env, home });
+  for (const { kase, question, hash } of items) {
     const { result, entry } = await asker.run(question.input);
-    const answer = result.answer;
-    if (!answer) {
+    if (!isAnswer(result.answer)) {
       out.failed.push(kase.id);
+      errors += 1;
       continue;
     }
-    const fair = fairness(answer, question.material);
-    const verdict = fair === null ? 'unknown' : fair ? 'fair' : 'unfair';
-    if (fair !== null) store(kase, { fair, fairWhy: String(answer.why ?? '') });
-    out[verdict].push(kase.id);
-    appendPrivate(logFile, {
-      v: 1, at: now().toISOString(), role, case: kase.id, model: SCREEN_MODEL, verdict, question: hash, compare: false,
+    out[record(kase, {
+      answer: result.answer, material: question.material, question: hash, role, model, logFile, now, compare: false,
       usage: result.usage ?? null, usd: result.usd ?? null, auth: entry.name,
-    });
+    })].push(kase.id);
   }
-  return out;
+  return { out, ...tailOf({ errors }, { paid, authFile, now }) };
+}
+
+// The comparison of the model with the stored labels. Each listed case of the role that is eligible (its check passes, its label
+// is a boolean, its diff is within SCREEN_MAX_CHANGED lines and its question can be sent) is asked once unless a line for it
+// exists, and the answer is logged with `compare` and `stored`. The counts are read from those lines after the run: `fair` is
+// the stored-fair cases answered fair, `unfair` the stored-unfair cases answered unfair. It passes when nothing is left, the
+// unfair share is at least 0.95 and the fair share at least 0.80, both over a non-empty count. No check runs and no case file
+// is written. With the batch the questions go as one batch named for the comparison; the rest is the same.
+export async function compareCases({ role, model = SCREEN_MODEL, ids, evals, repos, env, home, chain, spawn, now = () => new Date(), paid = false, authFile, fetch, sleep }) {
+  const entries = paid ? [] : subscriptionsOf(chain, env, home);
+  const clean = cleanerOf(evals);
+  const pluginDir = methodologyPluginDir(env.HOME || home);
+  const logFile = join(evals, 'matrix', 'screen.jsonl');
+  const name = `compare-${role}-${model}`;
+  const out = { fair: [], unfair: [], unknown: [], failed: [] };
+  const onResult = paid ? batchHandler({ out, evals, repos, clean, role, model, logFile, now, compare: true }) : null;
+  let errors = 0;
+  let stop = null;
+  let note = null;
+  if (paid) {
+    const first = await collectFirst({ evals, name, chain, authFile, onResult, fetch, home, sleep, now, paid });
+    if (first.stopped) return { report: null, ...first.stopped };
+    ({ errors } = first);
+  }
+  // The cases are read after the collect, as in screenCases.
+  const byId = new Map(loadCases(evals, { role }).map((c) => [c.id, c]));
+
+  const questionOf = (kase) => {
+    if (!kase || kase.check !== 'pass' || typeof kase.fair !== 'boolean' || !sendable(kase, clean, pluginDir)) return null;
+    const lines = linesOf(kase, repos);
+    return lines === null || lines > SCREEN_MAX_CHANGED ? null : screenQuestion(kase, { repos, clean });
+  };
+  const before = readJsonl(logFile).rows;
+  const eligible = [];
+  const items = [];
+  let notEligible = 0;
+  for (const id of [...new Set(ids)]) {
+    const kase = byId.get(id);
+    const question = questionOf(kase);
+    if (question === null) {
+      notEligible += 1;
+      continue;
+    }
+    const hash = sha256(question.input);
+    eligible.push({ kase, hash });
+    if (!before.some((r) => r.compare === true && r.model === model && r.case === id && r.question === hash)) items.push({ kase, question, hash });
+  }
+
+  if (paid) {
+    const units = items.map(({ kase, question, hash }) => ({ meta: { case: kase.id, question: hash }, params: paramsOf(model, question.input) }));
+    const r = await runBatch({ evals, name, command: 'compare', chain, sessions: false, authFile, model, units, onResult, fetch, home, sleep, now });
+    errors += r.errors;
+    ({ stop, note } = r);
+  } else {
+    const asker = askerOf(entries, { model, spawn, env, home });
+    for (const { kase, question, hash } of items) {
+      const { result, entry } = await asker.run(question.input);
+      if (!isAnswer(result.answer)) {
+        errors += 1;
+        continue;
+      }
+      record(kase, {
+        answer: result.answer, material: question.material, question: hash, role, model, logFile, now, compare: true,
+        usage: result.usage ?? null, usd: result.usd ?? null, auth: entry.name,
+      });
+    }
+  }
+
+  const rows = readJsonl(logFile).rows.filter((r) => r.compare === true && r.model === model);
+  const c = { a: 0, b: 0, c: 0, d: 0, unknown: 0, left: 0 };
+  for (const { kase, hash } of eligible) {
+    const row = rows.find((r) => r.case === kase.id && r.question === hash);
+    if (row === undefined) {
+      c.left += 1;
+      continue;
+    }
+    if (kase.fair) {
+      c.b += 1;
+      if (row.verdict === 'fair') c.a += 1;
+    } else {
+      c.d += 1;
+      if (row.verdict === 'unfair') c.c += 1;
+    }
+    if (row.verdict === 'unknown') c.unknown += 1;
+  }
+  const report = {
+    fair: [c.a, c.b], unfair: [c.c, c.d], unknown: c.unknown, left: c.left, notEligible,
+    passes: c.left === 0 && c.b > 0 && c.d > 0 && c.c / c.d >= 0.95 && c.a / c.b >= 0.8,
+  };
+  return { report, ...tailOf({ errors, left: c.left, stop, note }, { paid, authFile, now }) };
 }
