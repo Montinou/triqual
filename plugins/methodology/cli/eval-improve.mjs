@@ -19,7 +19,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { LIMIT_NOTE, PAID_NOTE } from './lib/eval-auth.mjs';
-import { NEVER_PAID_NOTE, PAID_REFUSED, appendPrivate, sampleSessions } from './lib/eval-ask.mjs';
+import { NEVER_PAID_NOTE, appendPrivate, sampleSessions } from './lib/eval-ask.mjs';
 import { checkVersion } from './lib/eval-checks.mjs';
 import { JudgePromptError, spawnCapture } from './lib/eval-judge.mjs';
 import { reviseList, verdictsOf } from './lib/eval-improve.mjs';
@@ -67,7 +67,10 @@ const USAGE = [
   '        7 scores every category (appended to <evals>/scores.jsonl) and validates every judge category;',
   '        8 the failure rates by month and by methodology version.',
   '      A sample session with nothing to judge is skipped by steps 4 to 6: it is not an error and does not fail the round.',
-  '      --paid is refused in this version: no step uses a credential entry marked "paid". Writes',
+  '      --paid sends the judge and referee calls as Message Batches on the paid entry cleared for session text (the',
+  '      spend cap applies; the text leaves for the API). A step with a batch not yet ended is named in failed and',
+  '      collected by the next run. The proposals stay on the subscription. Without --paid no step uses a credential',
+  '      entry marked "paid". Writes',
   '      <evals>/rounds/<YYYY-MM-DDTHHMMSSZ>.json (0600) with at, pluginVersion, added, kept (renders written this',
   '      round), empty (sample sessions with nothing to judge), gone (sample sessions, not under judgeExclude, with neither a',
   '      readable transcript nor a kept render: each counts once), proposed, judged, refereed,',
@@ -152,7 +155,6 @@ export async function main(argv, {
   if (argv.includes('--help') || argv.includes('-h')) { stdout.write(USAGE); return 0; }
   const { opts, error } = parseArgs(argv);
   if (error) return usage(error);
-  if (opts.paid) return usage(PAID_REFUSED);
 
   const clock = typeof now === 'function' ? now : () => now;
   const home = env.HOME || homedir();
@@ -238,14 +240,15 @@ export async function main(argv, {
   // (5) the verdicts
   await call('check', cmd.check, []);
   let judged = 0;
+  const paidArgs = opts.paid ? ['--paid'] : []; // the judge and referee steps only; the proposals stay on the subscription
   for (const id of judgeIds) {
-    const s = await call(`judge ${id}`, cmd.judge, ['--category', id, '--sessions', sampleFile]);
+    const s = await call(`judge ${id}`, cmd.judge, ['--category', id, '--sessions', sampleFile, ...paidArgs]);
     judged += count(lastLine(s.out), 'judged');
     errors += count(lastLine(s.out), 'errors');
   }
 
   // (6) the rulings
-  const ruled = await call('referee', cmd.referee, []);
+  const ruled = await call('referee', cmd.referee, paidArgs);
   const refereed = count(lastLine(ruled.out), 'refereed');
   errors += count(lastLine(ruled.out), 'errors');
 
@@ -294,7 +297,8 @@ export async function main(argv, {
   // The summary: the lines around the categories are fixed, the category lines take what is left of MAX_LINES.
   const head = [`added ${added}, proposed ${proposed}, judged ${judged}, refereed ${refereed}, errors ${errors}, limits ${limits}, gone ${gone}`];
   if (kept > 0 || empty > 0) head.push(`renders: kept ${kept}, empty ${empty}`);
-  if (paidOnly) head.push(PAID_NOTE);
+  // --paid helps only the judge and referee steps: a chain of paid entries that only the proposals met is not said to need it.
+  if (steps.some((s) => s.name !== 'review propose' && s.err.includes(PAID_NOTE))) head.push(PAID_NOTE);
   if (failed.length > 0) head.push(`steps that returned non-zero: ${failed.join(', ')}`);
   const tail = [`revise: ${revise.length === 0 ? 'none' : revise.join(', ')}`, LABELS_NOTE, `report: ${file}`];
   const room = MAX_LINES - head.length - tail.length;
