@@ -2,7 +2,8 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
-  existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync,
+  existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync,
+  writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, dirname, join } from 'node:path';
@@ -198,4 +199,115 @@ test('with dir, the throwaway repository is built beside it, not in the system t
   // A failed clone takes the parents it made with it.
   assert.throws(() => cloneAt(repo, 'f'.repeat(40), { dir: join(privateTmp, 'gone', 'nested', 'clone') }), /^Error: clone failed$/);
   assert.equal(existsSync(join(privateTmp, 'gone')), false);
+});
+
+// A stand-in for the cleaner: it replaces one marker word, knows one made-up name and records the paths it is given.
+const MARKER = 'plumbago';
+const NAME = 'Zelmira Quintanar';
+const cleaner = (paths = []) => ({
+  text: (text, path) => {
+    paths.push(path);
+    return text.replaceAll(MARKER, 'redacted');
+  },
+  hasName: (text) => text.includes(NAME),
+});
+
+// A repository of one commit in the private temp root: `files` maps a path to its content, `links` a path to its target.
+function fixture(label, files, { links = {}, executable = [] } = {}) {
+  const dir = join(privateTmp, label);
+  mkdirSync(dir);
+  git(dir, 'init', '-q', '-b', 'main');
+  for (const [name, body] of Object.entries(files)) {
+    mkdirSync(dirname(join(dir, name)), { recursive: true });
+    writeFileSync(join(dir, name), body, { mode: executable.includes(name) ? 0o755 : 0o644 });
+  }
+  for (const [name, target] of Object.entries(links)) symlinkSync(target, join(dir, name));
+  git(dir, 'add', '-A');
+  return { dir, sha: commitStaged(dir) };
+}
+
+function commitStaged(dir) {
+  git(dir, '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'feat: fixture');
+  return git(dir, 'rev-parse', 'HEAD').trim();
+}
+
+const everyObject = (dir) => git(dir, 'cat-file', '--batch-all-objects', '--batch');
+
+test('with clean, a text file holds the cleaned text, no object holds the original, and modes are kept', () => {
+  const source = fixture('clean-text', {
+    'a.txt': `${MARKER} one\n`, 'run.sh': `#!/bin/sh\n# ${MARKER}\n`, 'keep.txt': 'kept\n',
+  }, { executable: ['run.sh'] });
+  const { dir, base } = cloneAt(source.dir, source.sha, { clean: cleaner() });
+  try {
+    assert.equal(readFileSync(join(dir, 'a.txt'), 'utf8'), 'redacted one\n');
+    assert.equal(readFileSync(join(dir, 'keep.txt'), 'utf8'), 'kept\n');
+    assert.ok(!everyObject(dir).includes(MARKER));
+    assert.equal(git(dir, 'rev-list', '--count', '--all').trim(), '1');
+    assert.equal(git(dir, 'rev-parse', 'HEAD').trim(), base);
+    assert.equal(statSync(join(dir, 'run.sh')).mode & 0o100, 0o100);
+    assert.match(git(dir, 'ls-files', '-s', 'run.sh'), /^100755 /);
+    assert.equal(git(dir, 'status', '--porcelain'), '');
+  } finally { removeClone(dir); }
+});
+
+test('with clean, a binary file, a file that is not UTF-8 and a symbolic link are unchanged', () => {
+  const binary = Buffer.from(`${MARKER}\0tail\n`);
+  const latin = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(`${MARKER}\n`)]);
+  const target = `${MARKER}-target`;
+  const source = fixture('clean-unchanged', { 'nul.bin': binary, 'latin.txt': latin, 'text.txt': `${MARKER}\n` }, { links: { link: target } });
+  const paths = [];
+  const { dir } = cloneAt(source.dir, source.sha, { clean: cleaner(paths) });
+  try {
+    assert.equal(readFileSync(join(dir, 'text.txt'), 'utf8'), 'redacted\n');
+    assert.deepEqual(readFileSync(join(dir, 'nul.bin')), binary);
+    assert.deepEqual(readFileSync(join(dir, 'latin.txt')), latin);
+    assert.equal(readlinkSync(join(dir, 'link')), target);
+    assert.deepEqual(paths, ['text.txt']);
+  } finally { removeClone(dir); }
+});
+
+test('clean.text gets the path from the repository root, spaces and non-ASCII letters included', () => {
+  const nested = 'deep/dir with space/se\u00f1al.txt';
+  const source = fixture('clean-paths', { 'a.txt': 'a\n', [nested]: `${MARKER}\n` });
+  const paths = [];
+  const { dir } = cloneAt(source.dir, source.sha, { clean: cleaner(paths) });
+  try {
+    assert.deepEqual(paths.toSorted(), ['a.txt', nested]);
+    assert.equal(readFileSync(join(dir, nested), 'utf8'), 'redacted\n');
+    assert.equal(git(dir, 'status', '--porcelain'), '');
+  } finally { removeClone(dir); }
+});
+
+test('with clean, a name in a tracked path or a link target is "clone failed", unless the path is excluded', () => {
+  const byPath = fixture('name-path', { 'a.txt': 'a\n', [`notes/${NAME}.txt`]: 'n\n' });
+  const byTarget = fixture('name-target', { 'a.txt': 'a\n' }, { links: { link: `notes/${NAME}` } });
+  for (const [source, excluded] of [[byPath, 'notes'], [byTarget, 'link']]) {
+    const count = replayDirs();
+    assert.throws(() => cloneAt(source.dir, source.sha, { clean: cleaner() }), /^Error: clone failed$/);
+    assert.equal(replayDirs(), count);
+    const { dir } = cloneAt(source.dir, source.sha, { exclude: [excluded], clean: cleaner() });
+    try {
+      assert.equal(existsSync(join(dir, 'a.txt')), true);
+    } finally { removeClone(dir); }
+  }
+});
+
+test('with clean, a tracked submodule entry does not fail the clone', () => {
+  const source = fixture('clean-submodule', { 'a.txt': `${MARKER}\n` });
+  git(source.dir, 'update-index', '--add', '--cacheinfo', `160000,${source.sha},sub`);
+  const sha = commitStaged(source.dir);
+  const { dir } = cloneAt(source.dir, sha, { clean: cleaner() });
+  try {
+    assert.equal(readFileSync(join(dir, 'a.txt'), 'utf8'), 'redacted\n');
+    assert.equal(git(dir, 'ls-files', '-s', 'sub').trim(), `160000 ${source.sha} 0\tsub`);
+  } finally { removeClone(dir); }
+});
+
+test('with clean, a file of 2 MB is cleaned', () => {
+  const rest = `${'x'.repeat(2 * 1024 * 1024)}\n`;
+  const source = fixture('clean-big', { 'big.txt': `${MARKER}\n${rest}` });
+  const { dir } = cloneAt(source.dir, source.sha, { clean: cleaner() });
+  try {
+    assert.equal(readFileSync(join(dir, 'big.txt'), 'utf8'), `redacted\n${rest}`);
+  } finally { removeClone(dir); }
 });

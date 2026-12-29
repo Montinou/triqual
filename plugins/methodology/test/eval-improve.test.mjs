@@ -190,18 +190,53 @@ test('no call carries the paid entry variable', async () => {
   assert.equal(reportOf(f).limits, true);
 });
 
-test('--paid exits 2 with the refusal, makes no call and writes no report; --help keeps it and says it is refused', async () => {
+test('--paid goes to the judge and referee steps and not to review propose; a judge that returns 1 is named in failed', async () => {
   const f = fixture();
-  const s = stub();
-  const r = await run(f, ['--paid'], s.spawn);
-  assert.equal(r.code, 2);
-  assert.ok(r.err.includes('--paid is not available here: the cost of a call through the CLI cannot be capped'), r.err);
-  assert.equal(s.calls.length, 0);
-  assert.deepEqual(reports(f), []);
-  const help = await run(f, ['--paid', '--help'], s.spawn);
-  assert.equal(help.code, 0);
-  assert.match(help.out, /triqual eval improve \[--more <k>\] \[--paid\]/);
-  assert.match(help.out, /--paid is refused in this version/);
+  const seen = { review: [], judge: [], referee: [] };
+  const commands = {
+    review: async (argv) => { seen.review.push(argv); return 0; },
+    judge: async (argv) => { seen.judge.push(argv); return 1; },
+    referee: async (argv) => { seen.referee.push(argv); return 0; },
+  };
+  const r = await run(f, ['--paid'], stub().spawn, { commands });
+  assert.equal(r.code, 3, r.err);
+  assert.equal(seen.judge.length, 1);
+  assert.ok(seen.judge[0].includes('--paid'), seen.judge[0].join(' '));
+  assert.equal(seen.referee.length, 1);
+  assert.deepEqual(seen.referee[0], ['--paid']);
+  const propose = seen.review.find((a) => a[0] === 'propose');
+  assert.ok(propose && !propose.includes('--paid'), String(propose));
+  assert.ok(reportOf(f).failed.includes('judge stalls'), reportOf(f).failed.join());
+  assert.ok(r.out.includes('steps that returned non-zero: judge stalls'), r.out);
+});
+
+test('--paid writes to stderr what each failed judge and referee step wrote there, each line after the step\'s name', async () => {
+  const step = (code, note) => async (argv, { stderr }) => { stderr.write(note); return code; };
+  const commands = (refereeCode) => ({
+    review: step(1, 'a proposal note\n'),
+    judge: step(1, 'first note\n\nsecond note\n'),
+    referee: step(refereeCode, 'a referee note\n'),
+  });
+  const judgeLines = 'judge stalls: first note\njudge stalls: second note\n';
+  const f = fixture();
+  const r = await run(f, ['--paid'], stub().spawn, { commands: commands(1) });
+  assert.equal(r.err, `${judgeLines}referee: a referee note\n`);
+  assert.ok(!r.out.includes(' note'), r.out);
+  assert.deepEqual(Object.keys(reportOf(f)).sort(), KEYS);
+  const passed = await run(fixture(), ['--paid'], stub().spawn, { commands: commands(0) });
+  assert.equal(passed.err, judgeLines, 'a step that returns 0 adds nothing');
+  const unpaid = await run(fixture(), [], stub().spawn, { commands: commands(1) });
+  assert.equal(unpaid.err, '');
+});
+
+test('the summary does not say pass --paid when only the proposal step met a chain of paid entries', async () => {
+  const f = fixture({ chain: [{ name: 'only-paid', env: { ANTHROPIC_API_KEY: 'api-tok' }, paid: true }] });
+  writeFileSync(join(f.evals, 'taxonomy.json'), JSON.stringify({ ...TAXONOMY, categories: TAXONOMY.categories.filter((c) => c.check === 'code') }));
+  const r = await run(f, [], stub().spawn);
+  assert.equal(r.code, 3, r.err);
+  assert.equal(reportOf(f).paidOnly, true);
+  assert.ok(!r.out.includes(PAID_NOTE), r.out);
+  assert.ok(!r.out.includes('pass --paid'), r.out);
 });
 
 test('a chain of paid entries only, without --paid: no call, limits false, the note in the summary, exit 3', async () => {

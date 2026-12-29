@@ -74,11 +74,11 @@ export function gradeRun({
 }
 
 // A fresh clone of `sha` at unit.clone (any previous one removed) with its setup run there, outside the sandbox and with the grading
-// environment. Returns { base } or { reason } ('clone-failed' or 'setup-failed').
-function prepare(repo, sha, entry, unit, env) {
+// environment. `clean` is cloneAt's. Returns { base } or { reason } ('clone-failed' or 'setup-failed').
+function prepare(repo, sha, entry, unit, env, clean) {
   removeClone(unit.clone);
   try {
-    cloneAt(repo, sha, { exclude: entry.exclude ?? [], dir: unit.clone });
+    cloneAt(repo, sha, { exclude: entry.exclude ?? [], dir: unit.clone, clean });
   } catch {
     return { reason: 'clone-failed' };
   }
@@ -88,20 +88,23 @@ function prepare(repo, sha, entry, unit, env) {
 // The two checks that keep a case, each in its own fresh clone. Null check: base, with the original's hidden tests and support files
 // restored, must fail the test command. Oracle check: original must pass it. Returns 'pass', 'passes-at-base', 'fails-at-original',
 // 'clone-failed' or 'setup-failed', and 'timeout' or 'launch-failed' (no exit code) when a test run decided nothing about the case.
+// With `clean` (cloneAt's), both clones are cleaned and both run the source repository's hidden tests and support files.
 // The clone is removed when the check returns.
-export function validateCase({ repo, kase, entry, env, unit, profileFile, wrap, timeoutSeconds = DEFAULT_TIMEOUT_SECONDS }) {
+export function validateCase({ repo, kase, entry, env, unit, profileFile, wrap, timeoutSeconds = DEFAULT_TIMEOUT_SECONDS, clean }) {
   const box = sandboxed({ env, unit, profileFile, wrap });
   const tests = [...(kase.hiddenTests ?? []), ...(kase.supportFiles ?? [])];
   const undecided = (r) => (r.timedOut ? 'timeout' : r.code === null ? 'launch-failed' : null);
   try {
-    const atBase = prepare(repo, kase.base, entry, unit, env);
+    const atBase = prepare(repo, kase.base, entry, unit, env, clean);
     if (atBase.reason) return atBase.reason;
     if (!restoreFiles(repo, kase.original, tests, unit.clone)) return 'clone-failed';
     const nullRun = runTests(unit.clone, kase, box, timeoutSeconds);
     if (undecided(nullRun)) return undecided(nullRun);
     if (nullRun.ok) return 'passes-at-base';
-    const atOriginal = prepare(repo, kase.original, entry, unit, env);
+    const atOriginal = prepare(repo, kase.original, entry, unit, env, clean);
     if (atOriginal.reason) return atOriginal.reason;
+    // A cleaned clone holds cleaned hidden tests and support files: the oracle runs the source repository's, as the null check does.
+    if (clean && !restoreFiles(repo, kase.original, tests, unit.clone)) return 'clone-failed';
     const oracle = runTests(unit.clone, kase, box, timeoutSeconds);
     return undecided(oracle) ?? (oracle.ok ? 'pass' : 'fails-at-original');
   } finally {

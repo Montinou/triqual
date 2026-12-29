@@ -272,3 +272,37 @@ test('validateCase: a test run that times out or never launches is its own reaso
   assert.equal(check('true', { wrap: () => [join(scratch, 'no-such-program')] }), 'launch-failed');
   assert.equal(check('test -f src/b.mjs && kill -9 $$'), 'launch-failed'); // killed by a signal: no exit code
 });
+
+// A stand-in for the cleaner: `change` rewrites a file's text, and the paths it was given are recorded.
+const cleanerOf = (change, paths = []) => ({
+  text: (text, path) => {
+    paths.push(path);
+    return change(text, path);
+  },
+  hasName: () => false,
+});
+
+test('validateCase: with clean, the hidden test and the support files come from the source repository in both clones', () => {
+  const paths = [];
+  // Either change alone would make the oracle run fail.
+  const clean = cleanerOf((text) => text.replace('mul(a, b), product', 'mul(a, b), 0').replace('"product": 6', '"product": 7'), paths);
+  const entry = { setup: 'true', timeoutSeconds: 60 };
+  const args = { repo, kase: kaseWithSupport, entry, env: process.env, unit: { clone: join(scratch, 'v7'), ...unit }, wrap: direct, clean };
+  assert.equal(validateCase(args), 'pass');
+  assert.ok(paths.includes('test/b.test.mjs') && paths.includes('fixtures/h.json'), 'the clone was cleaned');
+});
+test('validateCase: with a clean that breaks the source of the original, the case is fails-at-original', () => {
+  const clean = cleanerOf((text, path) => (path === 'src/b.mjs' ? text.replace('a * b', 'a + b') : text));
+  const entry = { setup: 'true', timeoutSeconds: 60 };
+  const args = { repo, kase, entry, env: process.env, unit: { clone: join(scratch, 'v8'), ...unit }, wrap: direct, clean };
+  assert.equal(validateCase(args), 'fails-at-original');
+});
+test('validateCase: with clean, a restore that fails on the second clone is clone-failed', () => {
+  const outside = join(scratch, 'outside-validate');
+  mkdirSync(outside);
+  // Only the original has src/b.mjs: there, setup makes `test` a link that leaves the clone.
+  const entry = { setup: `if test -f src/b.mjs; then rm -rf test && ln -s '${outside}' test; fi`, timeoutSeconds: 60 };
+  const args = { repo, kase, entry, env: process.env, unit: { clone: join(scratch, 'v9'), ...unit }, wrap: direct, clean: cleanerOf((text) => text) };
+  assert.equal(validateCase(args), 'clone-failed');
+  assert.equal(existsSync(join(outside, 'b.test.mjs')), false);
+});
