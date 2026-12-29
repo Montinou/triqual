@@ -107,7 +107,7 @@ const answer = (verdict, quotes = [], why = 'because') => ({ type: 'result', str
 const LIMIT = { type: 'result', is_error: true, api_error: 'usage_limit_reached' };
 
 // Runs the command with a stub `claude` that replies in order (the last reply repeats) and a sandbox that records each wrap.
-async function screen(fx, { replies = [answer('fair')], sandbox, now, argv = ['--role', 'tdd-implementer'], fetch, sleep } = {}) {
+async function screen(fx, { replies = [answer('fair')], sandbox, now, argv = ['--role', 'tdd-implementer'], fetch, sleep, home } = {}) {
   const calls = [];
   const wraps = [];
   const spawn = async (bin, args, { input, env, cwd }) => {
@@ -124,7 +124,7 @@ async function screen(fx, { replies = [answer('fair')], sandbox, now, argv = ['-
   const out = { text: '', write(chunk) { this.text += chunk; } };
   const err = { text: '', write(chunk) { this.text += chunk; } };
   const code = await main(argv, {
-    env: fx.env, home: fx.home, stdout: out, stderr: err, spawn, sandbox: sandbox ?? recorder, now, fetch, sleep,
+    env: fx.env, home: home ?? fx.home, stdout: out, stderr: err, spawn, sandbox: sandbox ?? recorder, now, fetch, sleep,
   });
   return { code, calls, wraps, out: out.text, err: err.text };
 }
@@ -551,8 +551,9 @@ function clockAt(start = '2026-12-29T10:00:00Z') {
   return { now: () => new Date(t), sleep: async (ms) => { t += ms; } };
 }
 
-// A reply of EXPIRED in a list of replies is a request whose result is expired, not a message.
+// A reply of EXPIRED or ERRORED in a list of replies is a request with that result, not a message.
 const EXPIRED = { type: 'expired' };
+const ERRORED = { type: 'errored', error: { error: { type: 'invalid_request_error' } } };
 
 // The Message Batches endpoints as a fake fetch. The POST records its requests and takes the next list of `batches` as its
 // replies, message by message in request order (a request past the list gets a fair answer). A GET of the batch answers
@@ -569,7 +570,7 @@ function batchApi(batches = []) {
     if (url.endsWith('/results')) {
       const lines = api.posts.at(-1).map((req, i) => JSON.stringify({
         custom_id: req.custom_id,
-        result: api.replies[i] === EXPIRED ? { type: 'expired' } : { type: 'succeeded', message: api.replies[i] ?? verdictMessage('fair') },
+        result: [EXPIRED, ERRORED].includes(api.replies[i]) ? api.replies[i] : { type: 'succeeded', message: api.replies[i] ?? verdictMessage('fair') },
       }));
       return new Response(lines.join('\n'), { status: 200 });
     }
@@ -662,7 +663,7 @@ test('a case whose prompt changed or whose directory was deleted after the submi
   api.status = 'ended';
   const second = await screen(fx, { argv: PAID, fetch: api.fetch, ...clockAt() });
   assert.equal(api.posts.length, 2);
-  assert.match(second.out, /^failed 2: case-1, case-2$/m);
+  assert.match(second.out, /^failed 1: case-2$/m);
   assert.match(second.out, /^fair 1: case-3$/m);
   assert.match(second.out, /^unknown 1: case-1$/m);
   assert.equal(second.code, 1);
@@ -814,4 +815,141 @@ test('--compare --paid asks the listed cases as one batch named for the comparis
     ['case-1', true, true, BATCH_ID], ['case-2', true, false, BATCH_ID],
   ]);
   assert.equal(fx.read('case-1').fair, true);
+  assert.deepEqual(readdirSync(join(fx.evals, 'batch', 'done')), [`compare-tdd-implementer-${SCREEN_MODEL}-${BATCH_ID}.json`]);
+});
+
+test('--compare does not pass when only 15 of the 20 stored-fair cases are answered fair, though 19 of 20 unfair are', async () => {
+  const cases = [...Array.from({ length: 20 }, () => ({ check: 'pass', fair: true })), ...Array.from({ length: 20 }, () => ({ check: 'pass', fair: false }))];
+  const fx = fixture({ cases });
+  const ids = cases.map((_, i) => `case-${i + 1}`);
+  const list = join(fx.dir, 'ids.txt');
+  write(list, `${ids.join('\n')}\n`);
+  const replies = ids.map((_, i) => {
+    if (i < 20) return i < 15 ? answer('fair') : answer('unfair', [QUOTE]);
+    return i === 20 ? answer('fair') : answer('unfair', [QUOTE]);
+  });
+  const r = await screen(fx, { replies, argv: compareArgs(list) });
+  assert.match(r.out, /^compare claude-fable-5-2: fair 15\/20; unfair 19\/20; unknown 0; left 0; not eligible 0$/m);
+  assert.match(r.out, /^does not pass$/m);
+});
+
+test('a label set while the batch waited stays with its why: the answer is only logged, with its verdict', async () => {
+  const fx = fixture({ chain: [API], cap: 5 });
+  const api = batchApi();
+  api.status = 'in_progress';
+  await screen(fx, { argv: PAID, fetch: api.fetch, ...clockAt() });
+  write(fx.file('case-1'), JSON.stringify({ ...fx.read(), fair: false, fairWhy: 'by hand' }));
+  api.status = 'ended';
+  const r = await screen(fx, { argv: PAID, fetch: api.fetch, ...clockAt() });
+  assert.equal(r.code, 0, r.err);
+  assert.equal(fx.read().fair, false);
+  assert.equal(fx.read().fairWhy, 'by hand');
+  assert.deepEqual(logRows(fx).map((row) => [row.case, row.verdict, row.batch]), [['case-1', 'fair', BATCH_ID]]);
+});
+
+// Submits a --paid run that stays pending, then ends its batch: the next command with `argv` collects it.
+async function pendingBatch(fx, api, argv = PAID) {
+  api.status = 'in_progress';
+  const r = await screen(fx, { argv, fetch: api.fetch, ...clockAt() });
+  api.status = 'ended';
+  return r;
+}
+
+test('a failed answer of the collected job whose case is asked again is counted by the new batch alone', async () => {
+  const fx = fixture({ cases: [{}, {}], chain: [API], cap: 5 });
+  const api = batchApi([[ERRORED, message('{"verdict":', 'max_tokens')]]);
+  await pendingBatch(fx, api);
+  const r = await screen(fx, { argv: PAID, fetch: api.fetch, ...clockAt() });
+  assert.equal(api.posts.length, 2);
+  assert.match(r.out, /^failed 0$/m);
+  assert.match(r.out, /^fair 2: case-1, case-2$/m);
+  assert.equal(r.err, '');
+  assert.equal(r.code, 0);
+});
+
+test('a failed answer whose case is not asked again stays reported; one that fails again is counted once', async () => {
+  const fx = fixture({ cases: [{}, {}], chain: [API], cap: 5 });
+  const api = batchApi([[message('{"verdict":', 'max_tokens'), ERRORED], [verdictMessage('maybe')]]);
+  await pendingBatch(fx, api);
+  write(fx.file('case-2'), JSON.stringify({ ...fx.read('case-2'), fair: true, fairWhy: 'by hand' }));
+  const r = await screen(fx, { argv: PAID, fetch: api.fetch, ...clockAt() });
+  assert.equal(api.posts.length, 2);
+  assert.equal(api.posts[1].length, 1);
+  assert.match(r.out, /^failed 1: case-1$/m);
+  assert.match(r.err, /: 2 answer\(s\) with no usable output/);
+  assert.equal(r.code, 1);
+});
+
+test('--compare counts a failed answer it asks again by the new batch alone, and keeps one it cannot ask again', async () => {
+  const labelled = [{ check: 'pass', fair: true }, { check: 'pass', fair: true }];
+  for (const [deleted, code, said] of [[false, 0, /^$/], [true, 1, /: 1 answer\(s\) with no usable output/]]) {
+    const fx = fixture({ cases: labelled, chain: [API], cap: 5 });
+    const list = join(fx.dir, 'ids.txt');
+    write(list, 'case-1\ncase-2\n');
+    const argv = [...compareArgs(list), '--paid'];
+    const api = batchApi([[ERRORED, message('{"verdict":', 'max_tokens')]]);
+    await pendingBatch(fx, api, argv);
+    if (deleted) rmSync(dirname(fx.file('case-1')), { recursive: true, force: true });
+    const r = await screen(fx, { argv, fetch: api.fetch, ...clockAt() });
+    assert.equal(api.posts.length, 2);
+    assert.match(r.err, said);
+    assert.equal(r.code, code, r.err);
+  }
+});
+
+test('--paid reads a ~/ key file from HOME, not from the home the sandbox denies', async () => {
+  const fromFile = { file: '~/key-file' };
+  // case-2 is already labelled: the comparison's own case, since the fake API gives every batch the same id.
+  const fx = fixture({ cases: [{}, { check: 'pass', fair: true }], chain: [{ name: 'api', env: { ANTHROPIC_API_KEY: fromFile }, paid: true }], cap: 5 });
+  const account = join(fx.dir, 'account-home');
+  write(join(fx.home, 'key-file'), 'from-env-home\n');
+  write(join(account, 'key-file'), 'from-account-home\n');
+  const api = batchApi();
+  const sent = [];
+  const fetch = (url, init = {}) => {
+    sent.push(init.headers['x-api-key']);
+    return api.fetch(url, init);
+  };
+  const list = join(fx.dir, 'ids.txt');
+  write(list, 'case-2\n');
+  // Each command submits, stays pending and is collected by the next one, so both the collect and the submit are covered.
+  for (const argv of [PAID, [...compareArgs(list), '--paid']]) {
+    api.status = 'in_progress';
+    await screen(fx, { argv, fetch, home: account, ...clockAt() });
+    api.status = 'ended';
+    const r = await screen(fx, { argv, fetch, home: account, ...clockAt() });
+    assert.equal(r.code, 0, r.err);
+  }
+  assert.equal(api.posts.length, 2);
+  assert.deepEqual([...new Set(sent)], ['from-env-home']);
+});
+
+test('the two role names of the same cases share one job, for the screen and the comparison', async () => {
+  // case-2 is already labelled: the comparison's own case, since the fake API gives every batch the same id.
+  const fx = fixture({ cases: [{}, { check: 'pass', fair: true }], chain: [API], cap: 5 });
+  const api = batchApi();
+  const asRole = (role, ...rest) => ['--role', role, ...rest, '--paid'];
+  const list = join(fx.dir, 'ids.txt');
+  write(list, 'case-2\n');
+  for (const [posts, command, rest] of [[1, 'screen', []], [2, 'compare', ['--compare', list]]]) {
+    await pendingBatch(fx, api, asRole('tdd-implementer', ...rest));
+    api.status = 'in_progress';
+    const waiting = await screen(fx, { argv: asRole('complex-implementer', ...rest), fetch: api.fetch, ...clockAt() });
+    assert.equal(api.posts.length, posts, command);
+    assert.match(waiting.err, /batch msgbatch_1 pending/);
+    api.status = 'ended';
+    const r = await screen(fx, { argv: asRole('complex-implementer', ...rest), fetch: api.fetch, ...clockAt() });
+    assert.equal(api.posts.length, posts, command);
+    assert.equal(r.code, 0, r.err);
+    assert.ok(existsSync(join(fx.evals, 'batch', 'done', `${command}-tdd-implementer-${SCREEN_MODEL}-${BATCH_ID}.json`)), command);
+  }
+  assert.deepEqual(logRows(fx).map((row) => [row.case, row.role]), [['case-1', 'complex-implementer'], ['case-2', 'complex-implementer']]);
+});
+
+test('--model is accepted by its exact listed name only', async () => {
+  for (const model of ['constructor', 'claude-fable-5-2[1m]', 'claude-fable-5-2-20261001']) {
+    const bad = await screen(fixture(), { argv: ['--role', 'tdd-implementer', '--model', model] });
+    assert.equal(bad.code, 2, model);
+    assert.deepEqual([bad.wraps.length, bad.calls.length], [0, 0], model);
+  }
 });

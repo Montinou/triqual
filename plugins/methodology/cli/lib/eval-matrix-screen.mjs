@@ -6,12 +6,13 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { batchAnswer, collectBatch, runBatch } from './eval-batch.mjs';
+import * as api from './eval-api.mjs';
+import { batchAnswer, collectBatch, jobFile, runBatch } from './eval-batch.mjs';
 import { appendPrivate, askModel, NEVER_PAID_NOTE } from './eval-ask.mjs';
 import { apiKeyEntry, childEnv, spendNote, usableChain, withChain } from './eval-auth.mjs';
 import { hasEmptyToken, methodologyPluginDir, subscriptionEntries } from './eval-matrix-agent.mjs';
 import { readJsonl } from './eval-store.mjs';
-import { loadCases, namesLostBrief, writeCaseJson } from './eval-matrix-cases.mjs';
+import { caseRole, loadCases, namesLostBrief, writeCaseJson } from './eval-matrix-cases.mjs';
 import { changedByCleaning, cleanerOf } from './eval-matrix-clean.mjs';
 import { existsAt } from './eval-matrix-git.mjs';
 import { validateCase } from './eval-matrix-grade.mjs';
@@ -235,12 +236,12 @@ function tailOf({ errors = 0, left = 0, stop = null, note = null }, { paid, auth
   return { errors, left, stop, note, cap, spent };
 }
 
-// Stores one answer of a case: its label (`fair`, `fairWhy`, unless `compare`) when the verdict is decided, and one log line.
-// Returns the verdict.
+// Stores one answer of a case: its label (`fair`, `fairWhy`, unless `compare`) when the verdict is decided and the case has
+// none (one set while a batch waited stays), and one log line. Returns the verdict.
 function record(kase, { answer, material, question, role, model, logFile, now, compare, batch, usage, usd, auth }) {
   const fair = fairness(answer, material);
   const verdict = fair === null ? 'unknown' : fair ? 'fair' : 'unfair';
-  if (!compare && fair !== null) store(kase, { fair, fairWhy: String(answer.why ?? '') });
+  if (!compare && fair !== null && typeof kase.fair !== 'boolean') store(kase, { fair, fairWhy: String(answer.why ?? '') });
   appendPrivate(logFile, {
     v: 1, at: now().toISOString(), role, case: kase.id, model, verdict, question, compare,
     ...(compare ? { stored: kase.fair } : {}), usage, usd, auth, ...(batch === undefined ? {} : { batch }),
@@ -282,13 +283,35 @@ function batchHandler({ out, evals, repos, clean, role, model, logFile, now, com
 }
 
 // The paid path's start, shared by both commands: the job of `name` is collected first. Its stop is the command's outcome
-// (`{ stopped }`); otherwise the paid entry and the cap are checked and the collect's errors are returned. The units the
-// collect left unanswered are not counted here: a command asks them again in its own batch, whose `left` counts them.
-async function collectFirst({ evals, name, chain, authFile, onResult, fetch, home, sleep, now, paid }) {
-  const job = await collectBatch({ evals, name, chain, authFile, onResult, fetch, home, sleep, now });
-  if (job !== null && job.stop !== null) return { stopped: tailOf(job, { paid, authFile, now }) };
+// (`{ stopped }`); otherwise the paid entry and the cap are checked, and the collect's errors are returned with `unusable`,
+// the case of each of them (an errored result, or an answer `onResult` did not take). The units the collect left unanswered
+// are not counted here: a command asks them again in its own batch, whose `left` counts them.
+async function collectFirst({ evals, name, chain, authFile, onResult, fetch, home, sleep, now }) {
+  // The units are read before the collect moves the job: a result names its unit's id only.
+  let units = [];
+  try {
+    ({ units } = JSON.parse(readFileSync(jobFile(evals, name), 'utf8')));
+  } catch { /* no job, or one the collect reports */ }
+  const errored = new Set();
+  const refused = new Set();
+  const client = {
+    ...api,
+    batchResults: async (...args) => {
+      const got = await api.batchResults(...args);
+      for (const r of got.results ?? []) if (r.type === 'errored') errored.add(r.id);
+      return got;
+    },
+  };
+  const take = (meta, got) => {
+    const taken = onResult(meta, got);
+    if (!taken) refused.add(meta.case);
+    return taken;
+  };
+  const job = await collectBatch({ evals, name, chain, authFile, onResult: take, fetch, home, sleep, now, client });
+  if (job !== null && job.stop !== null) return { stopped: tailOf(job, { paid: true, authFile, now }) };
   paidPreflight(chain, authFile, now);
-  return { errors: job?.errors ?? 0 };
+  const unusable = units.filter((u) => errored.has(u.id) || refused.has(u.meta.case)).map((u) => u.meta.case);
+  return { errors: job?.errors ?? 0, unusable };
 }
 
 // Screens the role's cases and returns the ids per outcome: `checked` went through the oracle and null check, `failed` did not
@@ -296,7 +319,8 @@ async function collectFirst({ evals, name, chain, authFile, onResult, fetch, hom
 // model's answers of this call. Each answer is logged to <evals>/matrix/screen.jsonl, and an `unknown` logged for the same case,
 // model and question is not asked again. Without `paid` the questions go one call each on a subscription entry of `chain`
 // (throws without one, without a sandbox, or with ChainExhausted when all of them hit a limit). With `paid` they go as one batch
-// of the paid entry, named by the role and model; the batch is collected first, and a stop ends the command there.
+// of the paid entry, named by the case store's role and the model; the batch is collected first, and a stop ends the command
+// there. A failed answer of the collected batch whose case is asked again is left to the new batch to count.
 export async function screenCases({ role, model = SCREEN_MODEL, evals, repos, env, home, chain, spawn, sandbox = SANDBOX, now = () => new Date(), paid = false, authFile, fetch, sleep }) {
   if (!sandbox.available()) throw new Error('no sandbox: /usr/bin/sandbox-exec is needed');
   const entries = paid ? [] : subscriptionsOf(chain, env, home);
@@ -304,13 +328,14 @@ export async function screenCases({ role, model = SCREEN_MODEL, evals, repos, en
   const clean = cleanerOf(evals);
   const out = { checked: [], failed: [], fair: [], unfair: [], unknown: [], skipped: [] };
   const logFile = join(evals, 'matrix', 'screen.jsonl');
-  const name = `screen-${role}-${model}`;
+  const name = `screen-${caseRole(role)}-${model}`;
   const onResult = paid ? batchHandler({ out, evals, repos, clean, role, model, logFile, now, compare: false }) : null;
   let errors = 0;
+  let unusable = [];
   if (paid) {
-    const first = await collectFirst({ evals, name, chain, authFile, onResult, fetch, home, sleep, now, paid });
+    const first = await collectFirst({ evals, name, chain, authFile, onResult, fetch, home: env.HOME || home, sleep, now });
     if (first.stopped) return { out, ...first.stopped };
-    ({ errors } = first);
+    ({ errors, unusable } = first);
   }
   // The cases are read after the collect, so a label it stored is seen and a case edited during the wait is read as it is now.
   // A case whose brief is not there, or that cleaning would change, cannot be sent as it is: it is neither checked nor asked,
@@ -363,8 +388,11 @@ export async function screenCases({ role, model = SCREEN_MODEL, evals, repos, en
   }
 
   if (paid) {
+    const asked = new Set(items.map(({ kase }) => kase.id));
+    errors -= unusable.filter((id) => asked.has(id)).length;
+    out.failed = out.failed.filter((id) => !asked.has(id));
     const units = items.map(({ kase, question, hash }) => ({ meta: { case: kase.id, question: hash }, params: paramsOf(model, question.input) }));
-    const r = await runBatch({ evals, name, command: 'screen', chain, sessions: false, authFile, model, units, onResult, fetch, home, sleep, now });
+    const r = await runBatch({ evals, name, command: 'screen', chain, sessions: false, authFile, model, units, onResult, fetch, home: env.HOME || home, sleep, now });
     return { out, ...tailOf({ errors: errors + r.errors, left: r.left, stop: r.stop, note: r.note }, { paid, authFile, now }) };
   }
   const asker = askerOf(entries, { model, spawn, env, home });
@@ -394,16 +422,17 @@ export async function compareCases({ role, model = SCREEN_MODEL, ids, evals, rep
   const clean = cleanerOf(evals);
   const pluginDir = methodologyPluginDir(env.HOME || home);
   const logFile = join(evals, 'matrix', 'screen.jsonl');
-  const name = `compare-${role}-${model}`;
+  const name = `compare-${caseRole(role)}-${model}`;
   const out = { fair: [], unfair: [], unknown: [], failed: [] };
   const onResult = paid ? batchHandler({ out, evals, repos, clean, role, model, logFile, now, compare: true }) : null;
   let errors = 0;
+  let unusable = [];
   let stop = null;
   let note = null;
   if (paid) {
-    const first = await collectFirst({ evals, name, chain, authFile, onResult, fetch, home, sleep, now, paid });
+    const first = await collectFirst({ evals, name, chain, authFile, onResult, fetch, home: env.HOME || home, sleep, now });
     if (first.stopped) return { report: null, ...first.stopped };
-    ({ errors } = first);
+    ({ errors, unusable } = first);
   }
   // The cases are read after the collect, as in screenCases.
   const byId = new Map(loadCases(evals, { role }).map((c) => [c.id, c]));
@@ -430,8 +459,10 @@ export async function compareCases({ role, model = SCREEN_MODEL, ids, evals, rep
   }
 
   if (paid) {
+    const asked = new Set(items.map(({ kase }) => kase.id));
+    errors -= unusable.filter((id) => asked.has(id)).length;
     const units = items.map(({ kase, question, hash }) => ({ meta: { case: kase.id, question: hash }, params: paramsOf(model, question.input) }));
-    const r = await runBatch({ evals, name, command: 'compare', chain, sessions: false, authFile, model, units, onResult, fetch, home, sleep, now });
+    const r = await runBatch({ evals, name, command: 'compare', chain, sessions: false, authFile, model, units, onResult, fetch, home: env.HOME || home, sleep, now });
     errors += r.errors;
     ({ stop, note } = r);
   } else {

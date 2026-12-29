@@ -9,7 +9,6 @@ import { PRICES } from './lib/eval-plans.mjs';
 import { loadReplayRepos, replayReposPath } from './lib/eval-matrix-repos.mjs';
 import { SCREEN_MODEL, compareCases, screenCases } from './lib/eval-matrix-screen.mjs';
 import { evalsDir } from './lib/eval-paths.mjs';
-import { priceOf } from './lib/eval-slices-budget.mjs';
 
 export const SUMMARY = 'check the replay cases of a role and whether each one is fair';
 
@@ -68,7 +67,7 @@ export async function main(argv, {
     stderr.write(`triqual eval matrix screen: --role <R> is required; --model <id>, --compare <file> and --paid are the only other arguments\n${USAGE}`);
     return 2;
   }
-  if (priceOf(opts.model, PRICES) === null) {
+  if (!Object.hasOwn(PRICES, opts.model)) {
     stderr.write('triqual eval matrix screen: --model names a model that prices.json does not list\n');
     return 2;
   }
