@@ -201,7 +201,8 @@ test('the test-driven-development skill verifies focused, never the project\'s f
   const tdd = flat(readSkillText(join(SKILLS, 'test-driven-development')));
   assert.doesNotMatch(tdd, /run the project's test command \(bare `pytest`/, 'the skill still tells the implementer to run the full test command');
   assert.doesNotMatch(tdd, /"Other tests" means the project's suite/, 'the skill still defines other tests as the project\'s suite');
-  assert.ok(tdd.includes('`Test:` paths') && tdd.includes('modules that import what changed') && tdd.includes('typecheck and lint scoped to the touched files'), 'the skill does not state the focused verification rule');
+  assert.ok(tdd.includes('the test files the task names and the ones you wrote or changed') && tdd.includes('typecheck and lint scoped to the touched files'), 'the skill does not state the focused verification rule');
+  assert.doesNotMatch(tdd, /modules that import/, 'the skill still sends the implementer to the tests of other modules');
   assert.ok(tdd.includes('CI runs the full suite'), 'the skill does not say CI runs the full suite');
 });
 

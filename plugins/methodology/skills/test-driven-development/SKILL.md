@@ -188,11 +188,14 @@ Confirm:
 
 **Other tests fail?** Fix now.
 
-**"Other tests" means the tests your change can break, not the full
-suite.** Before you call the change done, run the task's `Test:` paths,
-the tests of modules that import what changed, and typecheck and lint
-scoped to the touched files. Never the project's full test command
-(bare `pytest`, `npm test`, `cargo test`); CI runs the full suite.
+**"Other tests" means the rest of the test files you worked in, not the
+full suite.** Before you call the change done, run the test files the
+task names and the ones you wrote or changed, one file per command, and
+typecheck and lint scoped to the touched files. When a file takes more
+than a minute, run only its tests that cover the change. Never the
+tests of other modules or the project's full test command (bare
+`pytest`, `npm test`, `cargo test`); CI runs the full suite. Name what
+you left to CI in your report.
 Any failure that run shows, including one you didn't cause, goes in
 your report by name; a red test you watched scroll past and didn't
 mention is a report falsified by omission.
