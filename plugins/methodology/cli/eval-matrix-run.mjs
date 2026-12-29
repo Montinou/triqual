@@ -13,27 +13,30 @@ export const SUMMARY = 'run a role over models x efforts on the replay cases (ma
 const USAGE = [
   'usage:',
   '  triqual eval matrix run --role <R> --models <id,...> --efforts <level,...> [--role-file <path>] [--cases <id,...>]',
-  '                          [--runs <from-to>] [--concurrency <c>] [--dry-run] [--paid]',
+  '                          [--runs <from-to>] [--concurrency <c>] [--unit-minutes <m>] [--dry-run]',
+  '                          [--paid [--unit-usd <n>]]',
   '      Runs role <R> on each replay case for every model and effort, sandboxed (macOS sandbox-exec), and grades it with the',
   '      hidden tests. A graded run is a line of <evals dir>/matrix/results.jsonl; setup failures, serving errors, another model',
   '      and output cut at the token limit go to errors.jsonl and are tried again on a rerun. Recorded units are skipped.',
   '      A model is a full id (claude-<family>-<version>), never an alias. Efforts: low, medium, high, xhigh, max.',
   '      --role-file defaults to plugins/roles/agents/<R>.md of the checkout; --cases to every fair case with a passing',
-  '      check (the others are counted); --runs to 1-1; --concurrency to 3. A case whose prompt names a brief that is not',
-  '      there is not run and its id is printed. The text files of every clone are cleaned of credentials and personal data.',
+  '      check (the others are counted); --runs to 1-1; --concurrency to 3; --unit-minutes, the time limit of the agent, to',
+  '      40 (at most 1440). A case whose prompt names a brief that is not there is not run and its id is printed. The text files of',
+  '      every clone are cleaned of credentials and personal data.',
   '      Before its first unit a case is checked on such a clone (the tests fail at base and pass at the original); one that does',
   '      not pass is not run and is printed with the result. --dry-run prints the units, the cases per repository and the noise',
   '      floor and starts no agent; it runs the checks too, about a minute per case, once.',
   '      Without --paid only subscription entries of the credential chain are used. --paid charges the units to its entry with an',
-  '      Anthropic API key (paid) instead: each unit is limited to 3 USD (--max-budget-usd) and 32,000 output tokens, and reserves',
+  '      Anthropic API key (paid) instead: each unit is limited to --unit-usd (3 USD by default) and 32,000 output tokens, and reserves',
   '      its cost in paidWeeklyCapUsd of eval-auth.json before it starts; the run stops before a unit that would pass the cap and',
-  '      says how much is left. At effort max the unit limit cut 11 of 19 Opus 5.6 units on record. A unit that reaches 32,000',
-  '      output tokens in one response is an output-limit error, paid for again on a rerun.',
+  '      says how much is left. At effort max the 3 USD limit cut 11 of 19 Opus 5.6 units on record. A unit that reaches',
+  '      its cost or time limit is recorded and skipped by a rerun: to try it under a higher one, pass new --runs numbers. One that',
+  '      reaches 32,000 output tokens in one response is an output-limit error, paid for again on a rerun.',
   '  triqual eval matrix run --help',
   '',
 ].join('\n');
 
-const FLAGS = ['role', 'models', 'efforts', 'role-file', 'cases', 'runs', 'concurrency'];
+const FLAGS = ['role', 'models', 'efforts', 'role-file', 'cases', 'runs', 'concurrency', 'unit-usd', 'unit-minutes'];
 const clip = (s) => (s.length > 40 ? `${s.slice(0, 40)}...` : s);
 
 function parseArgs(argv) {
@@ -72,6 +75,7 @@ export async function main(argv, {
   const { opts, error } = parseArgs(argv);
   if (error) return usage(error);
   for (const flag of ['role', 'models', 'efforts']) if (opts[flag] === undefined) return usage(`--${flag} is needed`);
+  if (opts['unit-usd'] !== undefined && !opts.paid) return usage('--unit-usd needs --paid');
 
   const home = env.HOME || homedir();
   const list = (value) => value?.split(',').map((s) => s.trim()).filter(Boolean);
@@ -91,7 +95,8 @@ export async function main(argv, {
     cwd,
     spawn,
     sandbox,
-    timeoutSeconds,
+    timeoutSeconds: opts['unit-minutes'] === undefined ? timeoutSeconds : Number(opts['unit-minutes']) * 60,
+    budgetUsd: opts['unit-usd'] === undefined ? undefined : Number(opts['unit-usd']),
   });
   if (code === 2) return usage(summary.message);
   stdout.write(report(summary));

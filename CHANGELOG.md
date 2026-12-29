@@ -3,6 +3,10 @@
 What changed in each plugin, newest first. The plugin version in each entry is the one the release sets in its
 `plugin.json`; the plugins table in the [README](README.md) shows what the marketplace carries now.
 
+## methodology 1.25.0
+
+- methodology: `triqual eval matrix run` takes `--unit-usd <n>` (with `--paid`) and `--unit-minutes <m>`, the cost and the time one unit may use. The defaults stay at 3 USD and 40 minutes. A case that builds a whole feature needs more. A unit that reaches either limit counts as not passed and is not run again: a higher limit needs new `--runs` numbers. Each result row now carries the limits it ran under (`unitSeconds`, and `unitUsd` when paid). A paid unit reserves its limit in the weekly cap before it starts, so a high limit needs that much room.
+
 ## methodology 1.24.1, roles 0.13.1
 
 - roles: an implementer runs only its own tests. `tdd-implementer` and `complex-implementer` run the test files the brief names and the ones they wrote or changed, one file per command, and of a file that takes more than a minute only the tests that cover the change. They no longer run the tests of the modules that import what changed: CI runs those and the full suite, and the report names what was left to it. `review-fixer` follows the same rule for the code it amends, and `safety-reviewer` no longer expects the tests of other modules as evidence.

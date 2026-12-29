@@ -291,7 +291,7 @@ test('2 models x 2 efforts x 2 cases write 8 rows and 8 transcripts, and a rerun
   assert.deepEqual(row, {
     v: 1, role: 'tdd-implementer', roleHash: roleHash(ROLE_TEXT), pluginVersion: '7.7.7', claudeVersion: '9.9.9 (Claude Code)',
     model: S, modelsSeen: [S], effort: 'low', case: 'case-a', run: 1, account: 'pro', outcome: 'pass', status: null, fair: true,
-    usage: { input_tokens: 10, output_tokens: 5 }, usd: 0.5, seconds: 1.5, turns: 3, attempts: 1, cleaned: true,
+    usage: { input_tokens: 10, output_tokens: 5 }, usd: 0.5, seconds: 1.5, turns: 3, attempts: 1, cleaned: true, unitSeconds: 2400,
   });
   assert.equal(readErrors(f.evals).length, 0);
   // fresh units, removed afterwards, and clones beside no other clone
@@ -1042,6 +1042,47 @@ test('a paid unit has neither key nor token in its environment, the key on the l
   assert.deepEqual(limits.map((key) => c.env[key]), ['1', '32000', '86400000']);
   assert.equal(seen[0].options.input, 'paid-key');
   assert.equal(JSON.stringify([seen[0].args, seen[0].options.env, c.argv]).includes('paid-key'), false);
+});
+
+test('--unit-usd sets the limit a paid unit is given and what it reserves', async () => {
+  chain([keyEntry, sub('pro')], { paidWeeklyCapUsd: 11 });
+  const tooMuch = await run({ ...payOne, 'unit-usd': '15' });
+  assert.equal(tooMuch.code, 1, tooMuch.out);
+  assert.match(tooMuch.stderr, /spend cap reached: 0 of 11 USD this week; a unit reserves 15\.82 USD/);
+  assert.equal(clonesMade(), 0);
+  assert.equal(calls().length, 0);
+  assert.equal((await run({ ...payOne, 'unit-usd': '7.5' })).code, 0);
+  const [c] = calls();
+  assert.equal(c.argv[c.argv.indexOf('--max-budget-usd') + 1], '7.5');
+  // 7.5 and one more response of Sonnet: 200,000 tokens as a cache write (0.5) and 32,000 output tokens (0.32)
+  assert.deepEqual(ledgerRows(), [['reserve', 8.32], ['settle', 0.5]]);
+  assert.equal(readResults(f.evals)[0].unitUsd, 7.5);
+});
+
+test('--unit-minutes sets the time limit of the agent', async () => {
+  const { seen, spy } = spawnSpy();
+  assert.equal((await run({ ...one, 'unit-minutes': '120' }, { spawn: spy })).code, 0);
+  assert.equal(JSON.parse(seen[0].args.at(-1)).ms, 7_200_000);
+  assert.equal(seen[0].options.timeoutMs, 7_800_000);
+  const [row] = readResults(f.evals);
+  assert.deepEqual([row.unitSeconds, 'unitUsd' in row], [7200, false]);
+});
+
+test('a unit limit that is no usable amount is a usage error, and --unit-usd needs --paid', async () => {
+  chain([keyEntry, sub('pro')], { paidWeeklyCapUsd: 11 });
+  for (const [flags, pattern] of [
+    [{ ...payOne, 'unit-usd': '0' }, /--unit-usd needs a positive amount/],
+    [{ ...payOne, 'unit-usd': 'lots' }, /--unit-usd needs a positive amount/],
+    [{ ...one, 'unit-usd': '5' }, /--unit-usd needs --paid/],
+    [{ ...one, 'unit-minutes': '0' }, /--unit-minutes needs a number of minutes up to 1440/],
+    // a day: the time a paid run's key helper is not asked again
+    [{ ...one, 'unit-minutes': '1441' }, /--unit-minutes needs a number of minutes up to 1440/],
+  ]) {
+    const r = await run(flags);
+    assert.equal(r.code, 2, r.out);
+    assert.match(r.stderr, pattern);
+  }
+  assert.equal(calls().length, 0);
 });
 
 test('without --paid the agent gets none of the paid arguments and variables, and its token on the launcher stdin', async () => {
